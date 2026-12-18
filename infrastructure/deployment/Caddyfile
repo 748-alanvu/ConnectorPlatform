@@ -1,0 +1,13 @@
+# /etc/caddy/Caddyfile — Connector Platform V2.0 (Oracle Cloud VM 1 OCPU / 1 GB RAM)
+# Replace api.connector.domain.internal with your production HTTPS domain (port 443 required by Zalo OA)
+
+api.connector.domain.internal {
+    request_body {
+        max_size 1MB
+    }
+    reverse_proxy 127.0.0.1:3000 {
+        transport http {
+            response_header_timeout 15s
+        }
+    }
+}

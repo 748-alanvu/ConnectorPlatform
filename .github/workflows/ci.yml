@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: connector_platform_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Typecheck (Strict Mode)
+        run: pnpm typecheck
+
+      - name: Build production bundles (NEVER run build on Oracle VM)
+        run: pnpm build
+
+      - name: Run Unit Tests
+        run: pnpm test:unit
+
+      - name: Run Migration & Negative RLS Security Tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/connector_platform_test
+        run: |
+          pnpm test:integration
+          pnpm test:security
+
+      - name: Upload Prebuilt Deployment Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: connector-platform-dist
+          path: |
+            package.json
+            pnpm-workspace.yaml
+            pnpm-lock.yaml
+            apps/*/package.json
+            apps/*/dist
+            packages/*/package.json
+            packages/*/dist
+            connectors/*/package.json
+            connectors/*/dist
+            infrastructure/
+          retention-days: 7

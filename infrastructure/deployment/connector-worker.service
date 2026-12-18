@@ -1,0 +1,22 @@
+[Unit]
+Description=Connector Platform Async Queue Worker (connector-worker)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/connector-platform
+EnvironmentFile=-/opt/connector-platform/.env
+Environment=NODE_ENV=production
+Environment=WORKER_CONCURRENCY=1
+ExecStart=/usr/bin/node --max-old-space-size=256 apps/worker/dist/main.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+# OQ-10: Soft throttle at 300M, hard cgroup cap at 350M to prevent premature SIGKILL before V8 GC
+MemoryHigh=300M
+MemoryMax=350M
+
+[Install]
+WantedBy=multi-user.target

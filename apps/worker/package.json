@@ -1,0 +1,32 @@
+{
+  "name": "@connector-platform/worker",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@connector-platform/canonical-events": "workspace:*",
+    "@connector-platform/connector-core": "workspace:*",
+    "@connector-platform/connector-facebook": "workspace:*",
+    "@connector-platform/connector-tiktok": "workspace:*",
+    "@connector-platform/connector-zalo-oa": "workspace:*",
+    "@connector-platform/contracts": "workspace:*",
+    "@connector-platform/credentials": "workspace:*",
+    "@connector-platform/database": "workspace:*",
+    "@connector-platform/observability": "workspace:*",
+    "@connector-platform/queue": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist",
+    "start": "node --max-old-space-size=256 dist/main.js"
+  }
+}

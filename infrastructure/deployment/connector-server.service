@@ -1,0 +1,23 @@
+[Unit]
+Description=Connector Platform API and Webhook Server (connector-server)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/connector-platform
+EnvironmentFile=-/opt/connector-platform/.env
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Environment=HOST=127.0.0.1
+ExecStart=/usr/bin/node --max-old-space-size=300 apps/api/dist/main.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# OQ-10: Soft throttle at 350M, hard cgroup cap at 420M to prevent premature SIGKILL before V8 GC
+MemoryHigh=350M
+MemoryMax=420M
+
+[Install]
+WantedBy=multi-user.target

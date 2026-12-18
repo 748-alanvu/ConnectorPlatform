@@ -1,0 +1,75 @@
+name: Deploy to Oracle Cloud VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build and deploy"
+        required: false
+        default: "main"
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install & Build Backend/Worker on GitHub Runner (Zero Build on VM, Vercel apps excluded)
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' typecheck
+          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' build
+          pnpm test:unit
+
+      - name: Package Release Tarball
+        run: |
+          tar -czf release.tar.gz \
+            package.json pnpm-workspace.yaml pnpm-lock.yaml \
+            apps/api/package.json apps/api/dist \
+            apps/webhook-gateway/package.json apps/webhook-gateway/dist \
+            apps/worker/package.json apps/worker/dist \
+            packages/*/package.json packages/*/dist \
+            connectors/*/package.json connectors/*/dist \
+            infrastructure/
+
+      - name: Deploy Artifact via SSH (Requires PO SSH Secrets per OQ-06)
+        env:
+          VM_HOST: ${{ secrets.ORACLE_VM_HOST }}
+          VM_USER: ${{ secrets.ORACLE_VM_USER }}
+          VM_SSH_KEY: ${{ secrets.ORACLE_VM_SSH_KEY }}
+        run: |
+          if [ -z "$VM_HOST" ] || [ -z "$VM_USER" ] || [ -z "$VM_SSH_KEY" ]; then
+            echo "ORACLE_VM_* secrets not configured yet (OQ-06). Skipping SSH deployment."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts
+          scp release.tar.gz "${VM_USER}@${VM_HOST}:/tmp/release.tar.gz"
+          ssh "${VM_USER}@${VM_HOST}" '
+            set -euo pipefail
+            sudo mkdir -p /opt/connector-platform
+            sudo tar -xzf /tmp/release.tar.gz -C /opt/connector-platform
+            rm -f /tmp/release.tar.gz
+            cd /opt/connector-platform
+            pnpm install --prod --ignore-scripts --filter "@connector-platform/api..." --filter "@connector-platform/worker..." --frozen-lockfile || pnpm install --prod --ignore-scripts --filter "@connector-platform/api..." --filter "@connector-platform/worker..."
+            sudo systemctl daemon-reload
+            sudo systemctl restart connector-server connector-worker
+            sleep 2
+            curl -fsS http://127.0.0.1:3000/healthz
+          '
