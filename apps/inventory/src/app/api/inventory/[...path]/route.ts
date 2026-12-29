@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  ApproveUserSchema,
   BinhAnInventoryService,
   ConfirmOutboundSchema,
   CreateInboundSchema,
@@ -9,15 +10,56 @@ import {
   CreateUserSchema,
   ExecuteRefundSchema,
   InventoryError,
+  RejectUserSchema,
   RoleKeySchema,
   UpdateProductSchema,
   type ActorContext,
   type PermissionCode,
   type RoleKey,
 } from "@connector-platform/inventory";
-import { getInventoryService } from "@/lib/server-store";
+import { readInventorySessionCookie } from "@/lib/auth-session";
+import { getInventoryService, type InventoryBackend } from "@/lib/server-store";
 
-function parseActor(req: NextRequest): ActorContext {
+async function resolveActor(req: NextRequest, service: InventoryBackend): Promise<ActorContext> {
+  const previewHeader = req.headers.get("x-inventory-preview-mode");
+  const session = readInventorySessionCookie(req);
+
+  // When a real OAuth session cookie is present (and not in explicit dev role-preview), enforce live DB user status
+  if (session && previewHeader !== "1") {
+    const liveUser = await service.getUserSessionProfile(session.userId);
+    if (!liveUser) {
+      throw new InventoryError("SESSION_REVOKED", "Phiên đăng nhập không còn hợp lệ.", 401);
+    }
+    if (liveUser.status === "PENDING_APPROVAL") {
+      throw new InventoryError(
+        "ACCOUNT_PENDING_APPROVAL",
+        "Tài khoản đang chờ Admin phê duyệt. Không có quyền truy cập dữ liệu kho.",
+        403,
+      );
+    }
+    if (liveUser.status === "REJECTED") {
+      throw new InventoryError("ACCOUNT_REJECTED", "Tài khoản đã bị từ chối cấp quyền.", 403);
+    }
+    if (liveUser.status === "SUSPENDED") {
+      throw new InventoryError("ACCOUNT_LOCKED", "Tài khoản đã bị tạm khóa.", 401);
+    }
+    if (!liveUser.role) {
+      throw new InventoryError("ROLE_NOT_ASSIGNED", "Tài khoản chưa được gán vai trò.", 403);
+    }
+    if (liveUser.session_version !== session.sessionVersion) {
+      throw new InventoryError(
+        "SESSION_REVOKED",
+        "Vai trò hoặc trạng thái tài khoản đã thay đổi. Vui lòng tải lại trang.",
+        401,
+      );
+    }
+    return {
+      userId: liveUser.id,
+      role: liveUser.role,
+      sessionVersion: liveUser.session_version,
+    };
+  }
+
   const rawRole = (req.headers.get("x-inventory-role") ?? "OWNER").toUpperCase();
   const parsed = RoleKeySchema.safeParse(rawRole);
   const role: RoleKey = parsed.success ? parsed.data : "SALES";
@@ -55,7 +97,7 @@ export async function GET(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = parseActor(req);
+    const actor = await resolveActor(req, service);
     const sp = req.nextUrl.searchParams;
     const [resource, id, sub] = path;
 
@@ -99,6 +141,10 @@ export async function GET(req: NextRequest, context: RouteContext) {
 
     if (resource === "locations") {
       return NextResponse.json({ data: await service.listLocations(actor) });
+    }
+
+    if (resource === "warehouses") {
+      return NextResponse.json({ data: await service.listWarehouses(actor) });
     }
 
     if (resource === "suppliers") {
@@ -173,7 +219,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = parseActor(req);
+    const actor = await resolveActor(req, service);
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const [resource, id, sub] = path;
 
@@ -274,6 +320,28 @@ export async function POST(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: await service.createOutboundSlip(actor, parsed.data) }, { status: 201 });
     }
 
+    if (resource === "users" && id && sub === "approve") {
+      const parsed = ApproveUserSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: "Vui lòng chọn vai trò và kho mặc định để duyệt." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.approveUser(actor, id, parsed.data) });
+    }
+
+    if (resource === "users" && id && sub === "reject") {
+      const parsed = RejectUserSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: "Lý do từ chối không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.rejectUser(actor, id, parsed.data) });
+    }
+
     if (resource === "users") {
       const parsed = CreateUserSchema.safeParse(body);
       if (!parsed.success) {
@@ -295,7 +363,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = parseActor(req);
+    const actor = await resolveActor(req, service);
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const [resource, id, sub] = path;
 
@@ -327,7 +395,8 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "users" && id && sub === "status") {
-      const status = body.status === "LOCKED" ? "LOCKED" : "ACTIVE";
+      const status =
+        body.status === "SUSPENDED" || body.status === "LOCKED" ? "SUSPENDED" : "ACTIVE";
       return NextResponse.json({ data: await service.setUserStatus(actor, id, status) });
     }
 
@@ -355,7 +424,7 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = parseActor(req);
+    const actor = await resolveActor(req, service);
     const [resource, id] = path;
 
     if (resource === "products" && id) {

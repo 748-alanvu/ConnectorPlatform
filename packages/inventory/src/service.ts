@@ -42,6 +42,7 @@ import {
   type StorageLocation,
   type Supplier,
   type UnitConversion,
+  type WarehouseSummary,
 } from "./types.js";
 
 /**
@@ -221,14 +222,37 @@ export class BinhAnInventoryService {
   }
 
   public getActorPermissions(actor: ActorContext): Set<PermissionCode> {
-    // Enforce real-time session freshness & lock check if user exists in store
-    const user = this.users.find((u) => u.id === actor.userId);
+    // Enforce real-time session freshness, active status, and non-null role if user exists
+    const user = this.users.find(
+      (u) => u.id === actor.userId || (u.auth_user_id && u.auth_user_id === actor.userId),
+    );
     if (user) {
-      if (user.status === "LOCKED") {
+      if (user.status === "PENDING_APPROVAL") {
+        throw new InventoryError(
+          "ACCOUNT_PENDING_APPROVAL",
+          "Tài khoản đang chờ Admin phê duyệt và cấp quyền.",
+          403,
+        );
+      }
+      if (user.status === "REJECTED") {
+        throw new InventoryError(
+          "ACCOUNT_REJECTED",
+          "Yêu cầu truy cập của tài khoản đã bị từ chối.",
+          403,
+        );
+      }
+      if (user.status === "SUSPENDED") {
         throw new InventoryError(
           "ACCOUNT_LOCKED",
           "Tài khoản đã bị tạm khóa. Phiên làm việc đã bị thu hồi.",
           401,
+        );
+      }
+      if (!user.role) {
+        throw new InventoryError(
+          "ROLE_NOT_ASSIGNED",
+          "Tài khoản chưa được gán vai trò.",
+          403,
         );
       }
       if (
@@ -1673,15 +1697,184 @@ export class BinhAnInventoryService {
   }
 
   // ---------------------------------------------------------------------------
-  // 7. Users & RBAC Matrix Management (Real-Time Session Revocation)
+  // 7. Users, Google OAuth Pending Approval & RBAC Matrix Management
   // ---------------------------------------------------------------------------
+  public listWarehouses(actor: ActorContext): WarehouseSummary[] {
+    this.getActorPermissions(actor);
+    return [
+      {
+        id: BINH_AN_WAREHOUSE_ID,
+        code: "KHO_BINH_AN",
+        name: "Kho Bình An",
+        is_default: true,
+      },
+    ];
+  }
+
+  public upsertOAuthPendingUser(input: {
+    auth_user_id: string;
+    email: string;
+    full_name?: string;
+    avatar_url?: string | null;
+  }): { user: StaffUser; is_new: boolean } {
+    const normEmail = input.email.trim().toLowerCase();
+    const existing = this.users.find(
+      (u) =>
+        u.auth_user_id === input.auth_user_id ||
+        (u.email && u.email.toLowerCase() === normEmail) ||
+        u.account_identifier.toLowerCase() === normEmail,
+    );
+    if (existing) {
+      if (!existing.auth_user_id) existing.auth_user_id = input.auth_user_id;
+      if (!existing.email) existing.email = normEmail;
+      if (input.avatar_url) existing.avatar_url = input.avatar_url;
+      return { user: structuredClone(existing), is_new: false };
+    }
+
+    const now = new Date().toISOString();
+    const newUser: StaffUser = {
+      id: randomUUID(),
+      auth_user_id: input.auth_user_id,
+      email: normEmail,
+      avatar_url: input.avatar_url ?? null,
+      full_name: input.full_name?.trim() || normEmail.split("@")[0] || normEmail,
+      account_identifier: normEmail,
+      role: null,
+      status: "PENDING_APPROVAL",
+      default_warehouse_id: null,
+      session_version: 1,
+      approved_at: null,
+      rejection_reason: null,
+      version: 1,
+      updated_at: now,
+    };
+    this.users.unshift(newUser);
+
+    this.recordAudit({
+      actor: { userId: newUser.id, role: "SALES" },
+      action_type: "USER_OAUTH_REGISTERED_PENDING",
+      entity_table: "inventory_users",
+      entity_id: newUser.id,
+      new_values: { email: normEmail, auth_user_id: input.auth_user_id, status: "PENDING_APPROVAL" },
+      reason: "Đăng nhập Gmail lần đầu — chờ Admin phê duyệt",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "user.oauth_pending",
+      entityId: newUser.id,
+      entityKey: `user:${newUser.id}`,
+      prefixes: ["users"],
+      version: 1,
+      updated_at: now,
+    });
+
+    return { user: structuredClone(newUser), is_new: true };
+  }
+
+  public getUserSessionProfile(userIdOrAuthId: string): StaffUser | null {
+    const u = this.users.find(
+      (x) => x.id === userIdOrAuthId || (x.auth_user_id && x.auth_user_id === userIdOrAuthId),
+    );
+    return u ? structuredClone(u) : null;
+  }
+
+  public approveUser(
+    actor: ActorContext,
+    userId: string,
+    input: { role: RoleKey; warehouse_id: string; note?: string | null },
+  ): StaffUser {
+    this.assertPerm(actor, "users.manage");
+    const user = this.users.find((u) => u.id === userId);
+    if (!user) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+    }
+    const oldSnap = { status: user.status, role: user.role, session_version: user.session_version };
+    const now = new Date().toISOString();
+    user.role = input.role;
+    user.default_warehouse_id = input.warehouse_id;
+    user.status = "ACTIVE";
+    user.approved_at = now;
+    user.rejection_reason = null;
+    user.session_version += 1;
+    user.version += 1;
+    user.updated_at = now;
+
+    this.recordAudit({
+      actor,
+      action_type: "USER_APPROVED",
+      entity_table: "inventory_users",
+      entity_id: user.id,
+      old_values: oldSnap,
+      new_values: {
+        status: "ACTIVE",
+        role: user.role,
+        default_warehouse_id: user.default_warehouse_id,
+        session_version: user.session_version,
+      },
+      reason: input.note ?? "Phê duyệt tài khoản & cấp quyền",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "user.approved",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: now,
+    });
+    return structuredClone(user);
+  }
+
+  public rejectUser(
+    actor: ActorContext,
+    userId: string,
+    input: { reason?: string | null } = {},
+  ): StaffUser {
+    this.assertPerm(actor, "users.manage");
+    const user = this.users.find((u) => u.id === userId);
+    if (!user) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+    }
+    const oldSnap = { status: user.status, role: user.role, session_version: user.session_version };
+    const now = new Date().toISOString();
+    user.status = "REJECTED";
+    user.role = null;
+    user.rejection_reason = input.reason?.trim() || "Không thuộc danh sách nhân sự được cấp quyền";
+    user.session_version += 1;
+    user.version += 1;
+    user.updated_at = now;
+
+    this.recordAudit({
+      actor,
+      action_type: "USER_REJECTED",
+      entity_table: "inventory_users",
+      entity_id: user.id,
+      old_values: oldSnap,
+      new_values: { status: "REJECTED", session_version: user.session_version },
+      reason: user.rejection_reason,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "user.rejected",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: now,
+    });
+    return structuredClone(user);
+  }
+
   public getRbacMetadata(actor: ActorContext): {
     roles: typeof RBAC_ROLES;
     permissions: typeof RBAC_PERMISSIONS;
     role_permissions: Record<RoleKey, PermissionCode[]>;
     users: StaffUser[];
+    pending_users: StaffUser[];
+    warehouses: WarehouseSummary[];
   } {
     this.assertPerm(actor, "users.manage");
+    const allUsers = this.users.map((u) => structuredClone(u));
     return {
       roles: RBAC_ROLES,
       permissions: RBAC_PERMISSIONS,
@@ -1692,13 +1885,21 @@ export class BinhAnInventoryService {
         WAREHOUSE_STAFF: Array.from(this.rolePermMap.WAREHOUSE_STAFF),
         SALES: Array.from(this.rolePermMap.SALES),
       },
-      users: this.users.map((u) => structuredClone(u)),
+      users: allUsers.filter((u) => u.status !== "PENDING_APPROVAL"),
+      pending_users: allUsers.filter((u) => u.status === "PENDING_APPROVAL"),
+      warehouses: this.listWarehouses(actor),
     };
   }
 
   public createUser(
     actor: ActorContext,
-    input: { full_name: string; account_identifier: string; role: RoleKey },
+    input: {
+      full_name: string;
+      account_identifier: string;
+      email?: string | null;
+      role: RoleKey;
+      default_warehouse_id?: string | null;
+    },
   ): StaffUser {
     this.assertPerm(actor, "users.manage");
     const dup = this.users.find(
@@ -1708,13 +1909,22 @@ export class BinhAnInventoryService {
       throw new InventoryError("DUPLICATE_USER", "Tài khoản đăng nhập đã tồn tại.", 409);
     }
     const now = new Date().toISOString();
+    const email =
+      input.email?.trim().toLowerCase() ||
+      (input.account_identifier.includes("@") ? input.account_identifier.trim().toLowerCase() : null);
     const user: StaffUser = {
       id: `u-${String(this.users.length + 1).padStart(2, "0")}`,
+      auth_user_id: null,
+      email,
+      avatar_url: null,
       full_name: input.full_name.trim(),
       account_identifier: input.account_identifier.trim(),
       role: input.role,
       status: "ACTIVE",
+      default_warehouse_id: input.default_warehouse_id ?? BINH_AN_WAREHOUSE_ID,
       session_version: 1,
+      approved_at: now,
+      rejection_reason: null,
       version: 1,
       updated_at: now,
     };
@@ -1755,25 +1965,30 @@ export class BinhAnInventoryService {
     return structuredClone(user);
   }
 
-  public setUserStatus(actor: ActorContext, userId: string, status: "ACTIVE" | "LOCKED"): StaffUser {
+  public setUserStatus(
+    actor: ActorContext,
+    userId: string,
+    status: "ACTIVE" | "SUSPENDED" | "LOCKED",
+  ): StaffUser {
     this.assertPerm(actor, "users.manage");
+    const normalized: "ACTIVE" | "SUSPENDED" = status === "LOCKED" ? "SUSPENDED" : status;
     const user = this.users.find((u) => u.id === userId);
     if (!user) {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
     }
     const oldStatus = user.status;
-    user.status = status;
+    user.status = normalized;
     user.session_version += 1; // Real-time session revocation!
     user.version += 1;
     user.updated_at = new Date().toISOString();
 
     this.recordAudit({
       actor,
-      action_type: status === "LOCKED" ? "USER_LOCKED" : "USER_UNLOCKED",
+      action_type: normalized === "SUSPENDED" ? "USER_SUSPENDED" : "USER_REACTIVATED",
       entity_table: "inventory_users",
       entity_id: user.id,
       old_values: { status: oldStatus },
-      new_values: { status, session_version: user.session_version },
+      new_values: { status: normalized, session_version: user.session_version },
     });
 
     this.cache.invalidateOnMutation({

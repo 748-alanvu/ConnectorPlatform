@@ -17,6 +17,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0007_inventory_core_schema",
       "0008_inventory_rls_and_rpcs",
       "0009_inventory_seed_rbac_and_catalog",
+      "0010_inventory_oauth_approval",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -93,5 +94,13 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("rpc_get_nxt_report");
     expect(combinedUp).toContain("nxt.view_cost");
     expect(combinedUp).toContain("ORDER BY product_id ASC");
+
+    // Binh An Gmail OAuth & Admin Approval checks (0010)
+    expect(combinedUp).toContain("PENDING_APPROVAL");
+    expect(combinedUp).toContain("inv_is_active_member");
+    expect(combinedUp).toContain("rpc_upsert_oauth_pending_user");
+    expect(combinedUp).toContain("rpc_approve_inventory_user");
+    expect(combinedUp).toContain("rpc_reject_inventory_user");
+    expect(combinedUp).toContain("rpc_update_inventory_user_access");
   });
 });

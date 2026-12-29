@@ -81,7 +81,14 @@ export type PaymentStatus =
   | "REFUNDED";
 
 export type LocationType = "SKU_LOCATION" | "AISLE_RACK_BIN" | "DEFAULT";
-export type UserStatus = "ACTIVE" | "LOCKED";
+export type UserStatus = "PENDING_APPROVAL" | "ACTIVE" | "REJECTED" | "SUSPENDED";
+
+export interface WarehouseSummary {
+  id: string;
+  code: string;
+  name: string;
+  is_default: boolean;
+}
 
 export interface ActorContext {
   userId: string;
@@ -310,11 +317,17 @@ export type NxtRow = NxtRowFull | NxtRowMasked;
 
 export interface StaffUser {
   id: string;
+  auth_user_id: string | null;
+  email: string | null;
+  avatar_url?: string | null;
   full_name: string;
   account_identifier: string;
-  role: RoleKey;
+  role: RoleKey | null;
   status: UserStatus;
+  default_warehouse_id: string | null;
   session_version: number;
+  approved_at?: string | null;
+  rejection_reason?: string | null;
   version: number;
   updated_at: string;
 }
@@ -362,6 +375,9 @@ export type InventoryMutationEventType =
   | "order.deleted"
   | "order.cancelled"
   | "order.refunded"
+  | "user.oauth_pending"
+  | "user.approved"
+  | "user.rejected"
   | "user.role_changed"
   | "user.status_changed"
   | "rbac.updated";

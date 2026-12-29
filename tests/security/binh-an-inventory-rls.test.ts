@@ -266,9 +266,9 @@ describe.skipIf(!DATABASE_URL)(
       );
       expect(beforeLock).toBe(true);
 
-      // Lock user -> bumps session_version to 2 automatically
+      // Suspend user -> bumps session_version to 2 automatically
       await withTenantTransaction(pool, BINH_AN_TENANT_ID, async (client) => {
-        await client.query("UPDATE inventory_users SET status = 'LOCKED' WHERE id = $1", [testStaffId]);
+        await client.query("UPDATE inventory_users SET status = 'SUSPENDED' WHERE id = $1", [testStaffId]);
       });
 
       const afterLock = await withInventoryActorTransaction(
@@ -291,6 +291,189 @@ describe.skipIf(!DATABASE_URL)(
           await client.query("DELETE FROM inventory_users WHERE id = $1", [testStaffId]);
         }),
       ).rejects.toThrow(/USER_HARD_DELETE_FORBIDDEN/);
+    });
+
+    it("blocks PENDING_APPROVAL Gmail users from all inventory tables via RLS and grants exact role/warehouse access after Admin approval", async () => {
+      const pendingAuthUid = randomUUID();
+      const rejectAuthUid = randomUUID();
+      const ts = Date.now();
+      const pendingEmail = `pending.${ts}@gmail.com`;
+      const rejectEmail = `reject.${ts}@gmail.com`;
+      const defaultWhId = "00000000-0000-0000-0000-000000000101";
+
+      // 1. First-time Gmail OAuth login via rpc_upsert_oauth_pending_user
+      const pendingUser = await withTenantTransaction(
+        pool,
+        BINH_AN_TENANT_ID,
+        async (client) => {
+          const res = await client.query<{ payload: { id: string; status: string; role: string | null; session_version: number; is_new: boolean } }>(
+            "SELECT rpc_upsert_oauth_pending_user($1::uuid, $2, $3, NULL) AS payload",
+            [pendingAuthUid, pendingEmail, "Pending Gmail User"],
+          );
+          return res.rows[0]!.payload;
+        },
+        { enforceAppRole: true },
+      );
+      expect(pendingUser.is_new).toBe(true);
+      expect(pendingUser.status).toBe("PENDING_APPROVAL");
+      expect(pendingUser.role).toBeNull();
+      expect(pendingUser.session_version).toBe(1);
+
+      // 2. Under connector_app + Supabase JWT claims for pendingAuthUid: ALL business tables return 0 rows, writes fail RLS, RPC fails FORBIDDEN
+      const pendingClient = await pool.connect();
+      try {
+        await pendingClient.query("BEGIN");
+        await pendingClient.query("SET LOCAL ROLE connector_app");
+        await pendingClient.query("SELECT set_config('request.jwt.claims', $1, true)", [
+          JSON.stringify({ org_id: BINH_AN_TENANT_ID, sub: pendingAuthUid }),
+        ]);
+
+        const isActive = await pendingClient.query<{ ok: boolean }>("SELECT inv_is_active_member() AS ok");
+        expect(isActive.rows[0]?.ok).toBe(false);
+
+        const canViewProd = await pendingClient.query<{ ok: boolean }>("SELECT inv_has_permission('products.view') AS ok");
+        expect(canViewProd.rows[0]?.ok).toBe(false);
+
+        const prods = await pendingClient.query("SELECT id FROM products");
+        expect(prods.rows).toHaveLength(0);
+
+        const orders = await pendingClient.query("SELECT id FROM orders");
+        expect(orders.rows).toHaveLength(0);
+
+        const balances = await pendingClient.query("SELECT product_id FROM stock_balances");
+        expect(balances.rows).toHaveLength(0);
+
+        const docs = await pendingClient.query("SELECT id FROM inventory_documents");
+        expect(docs.rows).toHaveLength(0);
+
+        // Own status row IS visible in inventory_users (and ONLY own row)
+        const selfRows = await pendingClient.query<{ id: string; status: string }>("SELECT id, status FROM inventory_users");
+        expect(selfRows.rows).toHaveLength(1);
+        expect(selfRows.rows[0]?.id).toBe(pendingUser.id);
+        expect(selfRows.rows[0]?.status).toBe("PENDING_APPROVAL");
+
+        // Writing to business table fails RLS
+        await expect(
+          pendingClient.query(
+            `INSERT INTO products (tenant_id, sku_code, name, default_cost) VALUES ($1, 'HACK-PENDING', 'Hacked', 1000)`,
+            [BINH_AN_TENANT_ID],
+          ),
+        ).rejects.toThrow(/row-level security/i);
+        await pendingClient.query("ROLLBACK");
+
+        // Calling NXT RPC as pending user fails FORBIDDEN
+        await pendingClient.query("BEGIN");
+        await pendingClient.query("SET LOCAL ROLE connector_app");
+        await pendingClient.query("SELECT set_config('request.jwt.claims', $1, true)", [
+          JSON.stringify({ org_id: BINH_AN_TENANT_ID, sub: pendingAuthUid }),
+        ]);
+        await expect(pendingClient.query("SELECT * FROM rpc_get_nxt_report(NULL, NULL, NULL)")).rejects.toThrow(
+          /FORBIDDEN/,
+        );
+        await pendingClient.query("ROLLBACK");
+      } finally {
+        pendingClient.release();
+      }
+
+      // 3. Admin approves pendingUser as SALES on default warehouse -> ACTIVE + session_version=2 + USER_APPROVED audit log
+      const approved = await withInventoryActorTransaction(
+        {
+          pool,
+          tenantId: BINH_AN_TENANT_ID,
+          actor: { userId: "owner-rls-probe", role: "OWNER" },
+          txOptions: { enforceAppRole: true },
+        },
+        async (client) => {
+          const res = await client.query<{ payload: { status: string; role: string; default_warehouse_id: string; session_version: number } }>(
+            "SELECT rpc_approve_inventory_user($1::uuid, 'SALES', $2::uuid, NULL, 'Duyệt nhân viên sale mới') AS payload",
+            [pendingUser.id, defaultWhId],
+          );
+          return res.rows[0]!.payload;
+        },
+      );
+      expect(approved.status).toBe("ACTIVE");
+      expect(approved.role).toBe("SALES");
+      expect(approved.default_warehouse_id).toBe(defaultWhId);
+      expect(approved.session_version).toBe(2);
+
+      // 4. Re-query as approved Gmail user via JWT claims -> active member, can view products & create orders, CANNOT view cost
+      const activeClient = await pool.connect();
+      try {
+        await activeClient.query("BEGIN");
+        await activeClient.query("SET LOCAL ROLE connector_app");
+        await activeClient.query("SELECT set_config('request.jwt.claims', $1, true)", [
+          JSON.stringify({ org_id: BINH_AN_TENANT_ID, sub: pendingAuthUid, warehouse_id: defaultWhId }),
+        ]);
+
+        const isActive = await activeClient.query<{ ok: boolean }>("SELECT inv_is_active_member() AS ok");
+        expect(isActive.rows[0]?.ok).toBe(true);
+
+        const permsRes = await activeClient.query<{ can_ord: boolean; can_cost: boolean; can_users: boolean }>(
+          `SELECT inv_has_permission('orders.create') AS can_ord,
+                  inv_has_permission('nxt.view_cost') AS can_cost,
+                  inv_has_permission('users.manage') AS can_users`,
+        );
+        expect(permsRes.rows[0]).toEqual({ can_ord: true, can_cost: false, can_users: false });
+
+        const prods = await activeClient.query("SELECT id FROM products");
+        expect(prods.rows.length).toBeGreaterThan(0);
+
+        const nxt = await activeClient.query<{ unit_cost: string | null; closing_val: string | null }>(
+          "SELECT unit_cost, closing_val FROM rpc_get_nxt_report(NULL, NULL, NULL) LIMIT 3",
+        );
+        expect(nxt.rows.length).toBeGreaterThan(0);
+        for (const r of nxt.rows) {
+          expect(r.unit_cost).toBeNull();
+          expect(r.closing_val).toBeNull();
+        }
+        await activeClient.query("COMMIT");
+      } finally {
+        activeClient.release();
+      }
+
+      // 5. Reject a second pending Gmail user -> REJECTED + session_version bumped + audit log + remains blocked
+      const toReject = await withTenantTransaction(
+        pool,
+        BINH_AN_TENANT_ID,
+        async (client) => {
+          const res = await client.query<{ payload: { id: string } }>(
+            "SELECT rpc_upsert_oauth_pending_user($1::uuid, $2, 'Rejected Probe', NULL) AS payload",
+            [rejectAuthUid, rejectEmail],
+          );
+          return res.rows[0]!.payload;
+        },
+        { enforceAppRole: true },
+      );
+
+      const rejected = await withInventoryActorTransaction(
+        {
+          pool,
+          tenantId: BINH_AN_TENANT_ID,
+          actor: { userId: "owner-rls-probe", role: "OWNER" },
+          txOptions: { enforceAppRole: true },
+        },
+        async (client) => {
+          const res = await client.query<{ payload: { status: string; session_version: number } }>(
+            "SELECT rpc_reject_inventory_user($1::uuid, 'Không thuộc nhân sự kho', NULL) AS payload",
+            [toReject.id],
+          );
+          return res.rows[0]!.payload;
+        },
+      );
+      expect(rejected.status).toBe("REJECTED");
+      expect(rejected.session_version).toBe(2);
+
+      // Verify audit logs written for USER_OAUTH_REGISTERED_PENDING, USER_APPROVED, USER_REJECTED
+      await withTenantTransaction(pool, BINH_AN_TENANT_ID, async (client) => {
+        const logs = await client.query<{ action_type: string }>(
+          `SELECT action_type FROM inventory_audit_logs WHERE entity_id IN ($1::uuid, $2::uuid)`,
+          [pendingUser.id, toReject.id],
+        );
+        const actions = logs.rows.map((r) => r.action_type);
+        expect(actions).toContain("USER_OAUTH_REGISTERED_PENDING");
+        expect(actions).toContain("USER_APPROVED");
+        expect(actions).toContain("USER_REJECTED");
+      });
     });
   },
 );

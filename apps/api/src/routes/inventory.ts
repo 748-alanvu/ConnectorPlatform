@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { createErrorEnvelope } from "@connector-platform/contracts";
 import type { Pool } from "@connector-platform/database";
 import {
+  ApproveUserSchema,
   BINH_AN_TENANT_ID,
   BinhAnInventoryService,
   ConfirmOutboundSchema,
@@ -12,7 +13,9 @@ import {
   CreateUserSchema,
   ExecuteRefundSchema,
   InventoryError,
+  OAuthSyncSchema,
   PgBinhAnInventoryService,
+  RejectUserSchema,
   RoleKeySchema,
   UpdateProductSchema,
   type ActorContext,
@@ -470,7 +473,30 @@ export function registerInventoryRoutes(
     }
   });
 
-  // 6. Users & RBAC
+  // 6. Users, OAuth Approval & RBAC
+  fastify.post("/v1/inventory/auth/oauth-sync", async (request, reply) => {
+    const parsed = OAuthSyncSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Thông tin OAuth Gmail không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const data = await getService(request).upsertOAuthPendingUser(parsed.data);
+      return reply.code(200).send({ data });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/warehouses", async (request, reply) => {
+    try {
+      return reply.code(200).send({ data: await getService(request).listWarehouses(parseActor(request)) });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
   fastify.get("/v1/inventory/users", async (request, reply) => {
     try {
       return reply.code(200).send({ data: await getService(request).getRbacMetadata(parseActor(request)) });
@@ -494,6 +520,38 @@ export function registerInventoryRoutes(
     }
   });
 
+  fastify.post("/v1/inventory/users/:id/approve", async (request, reply) => {
+    const parsed = ApproveUserSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Thiếu vai trò hoặc warehouse_id khi duyệt tài khoản.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const { id } = request.params as { id: string };
+      const approved = await getService(request).approveUser(parseActor(request), id, parsed.data);
+      return reply.code(200).send({ data: approved });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/users/:id/reject", async (request, reply) => {
+    const parsed = RejectUserSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Lý do từ chối không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const { id } = request.params as { id: string };
+      const rejected = await getService(request).rejectUser(parseActor(request), id, parsed.data);
+      return reply.code(200).send({ data: rejected });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
   fastify.patch("/v1/inventory/users/:id/role", async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
@@ -512,9 +570,11 @@ export function registerInventoryRoutes(
   fastify.patch("/v1/inventory/users/:id/status", async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
-      const body = (request.body as { status?: "ACTIVE" | "LOCKED" } | undefined) ?? {};
-      if (body.status !== "ACTIVE" && body.status !== "LOCKED") {
-        return reply.code(400).send(createErrorEnvelope("VALIDATION_ERROR", "Trạng thái phải là ACTIVE hoặc LOCKED.", generateCorrelationId("inv")));
+      const body = (request.body as { status?: "ACTIVE" | "SUSPENDED" | "LOCKED" } | undefined) ?? {};
+      if (body.status !== "ACTIVE" && body.status !== "SUSPENDED" && body.status !== "LOCKED") {
+        return reply.code(400).send(
+          createErrorEnvelope("VALIDATION_ERROR", "Trạng thái phải là ACTIVE hoặc SUSPENDED.", generateCorrelationId("inv")),
+        );
       }
       const updated = await getService(request).setUserStatus(parseActor(request), id, body.status);
       return reply.code(200).send({ data: updated });

@@ -33,6 +33,8 @@ import {
   type StaffUser,
   type StorageLocation,
   type Supplier,
+  type UserStatus,
+  type WarehouseSummary,
 } from "./types.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1412,11 +1414,161 @@ export class PgBinhAnInventoryService {
     );
   }
 
+  public async listWarehouses(actor: ActorContext): Promise<WarehouseSummary[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<WarehouseSummary>(
+        `SELECT id, code, name, is_default FROM warehouses WHERE is_active = TRUE ORDER BY is_default DESC, code ASC`,
+      );
+      return res.rows;
+    });
+  }
+
+  public async upsertOAuthPendingUser(input: {
+    auth_user_id: string;
+    email: string;
+    full_name?: string;
+    avatar_url?: string | null;
+  }): Promise<{ user: StaffUser; is_new: boolean }> {
+    const out = await withTenantTransaction(
+      this.pool,
+      this.tenantId,
+      async (client) => {
+        const res = await client.query<{ result: Record<string, unknown> }>(
+          `SELECT rpc_upsert_oauth_pending_user($1::uuid, $2::varchar, $3::varchar, $4::text) AS result`,
+          [input.auth_user_id, input.email.trim(), input.full_name ?? "", input.avatar_url ?? null],
+        );
+        const r = res.rows[0]!.result;
+        const user: StaffUser = {
+          id: String(r.id),
+          auth_user_id: (r.auth_user_id as string | null) ?? null,
+          email: (r.email as string | null) ?? null,
+          avatar_url: (r.avatar_url as string | null) ?? null,
+          full_name: String(r.full_name ?? ""),
+          account_identifier: String(r.email ?? ""),
+          role: (r.role as RoleKey | null) ?? null,
+          status: r.status as UserStatus,
+          default_warehouse_id: (r.default_warehouse_id as string | null) ?? null,
+          session_version: Number(r.session_version ?? 1),
+          rejection_reason: (r.rejection_reason as string | null) ?? null,
+          version: 1,
+          updated_at: new Date().toISOString(),
+        };
+        return { user, is_new: Boolean(r.is_new) };
+      },
+      { enforceAppRole: this.enforceAppRole },
+    );
+
+    if (out.is_new) {
+      this.cache.invalidateOnMutation({
+        type: "user.oauth_pending",
+        entityId: out.user.id,
+        entityKey: `user:${out.user.id}`,
+        prefixes: ["users"],
+        version: 1,
+        updated_at: out.user.updated_at,
+      });
+    }
+    return out;
+  }
+
+  public async getUserSessionProfile(userIdOrAuthId: string): Promise<StaffUser | null> {
+    if (!UUID_RE.test(userIdOrAuthId)) return null;
+    return withTenantTransaction(
+      this.pool,
+      this.tenantId,
+      async (client) => {
+        await client.query("SELECT set_config('app.current_user_id', $1, true)", [userIdOrAuthId]);
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                  r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                  u.approved_at, u.rejection_reason, u.version, u.updated_at
+           FROM inventory_users u
+           LEFT JOIN roles r ON r.id = u.role_id
+           WHERE u.id = $1::uuid OR u.auth_user_id = $1::uuid
+           LIMIT 1`,
+          [userIdOrAuthId],
+        );
+        const u = res.rows[0];
+        if (!u) return null;
+        return this.mapUserRow(u);
+      },
+      { enforceAppRole: this.enforceAppRole },
+    );
+  }
+
+  public async approveUser(
+    actor: ActorContext,
+    userId: string,
+    input: { role: RoleKey; warehouse_id: string; note?: string | null },
+  ): Promise<StaffUser> {
+    const approved = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `SELECT rpc_approve_inventory_user($1::uuid, $2::varchar, $3::uuid, $4::uuid, $5::text)`,
+        [userId, input.role, input.warehouse_id, actorUuid, input.note ?? null],
+      );
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      return this.mapUserRow(uRes.rows[0]!);
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.approved",
+      entityId: approved.id,
+      entityKey: `user:${approved.id}`,
+      prefixes: ["users", "rbac", `session:${approved.id}`],
+      version: approved.session_version,
+      updated_at: approved.updated_at,
+    });
+    return approved;
+  }
+
+  public async rejectUser(
+    actor: ActorContext,
+    userId: string,
+    input: { reason?: string | null } = {},
+  ): Promise<StaffUser> {
+    const rejected = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `SELECT rpc_reject_inventory_user($1::uuid, $2::text, $3::uuid)`,
+        [userId, input.reason ?? null, actorUuid],
+      );
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      return this.mapUserRow(uRes.rows[0]!);
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.rejected",
+      entityId: rejected.id,
+      entityKey: `user:${rejected.id}`,
+      prefixes: ["users", "rbac", `session:${rejected.id}`],
+      version: rejected.session_version,
+      updated_at: rejected.updated_at,
+    });
+    return rejected;
+  }
+
   public async getRbacMetadata(actor: ActorContext): Promise<{
     roles: typeof RBAC_ROLES;
     permissions: typeof RBAC_PERMISSIONS;
     role_permissions: Record<RoleKey, PermissionCode[]>;
     users: StaffUser[];
+    pending_users: StaffUser[];
+    warehouses: WarehouseSummary[];
   }> {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "users.manage");
@@ -1439,77 +1591,79 @@ export class PgBinhAnInventoryService {
         }
       }
       const userRes = await client.query<Record<string, unknown>>(
-        `SELECT u.id, u.full_name, u.account_identifier, r.code AS role, u.status, u.session_version, u.version, u.updated_at
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
          FROM inventory_users u
-         JOIN roles r ON r.id = u.role_id
-         ORDER BY u.created_at ASC`,
+         LEFT JOIN roles r ON r.id = u.role_id
+         ORDER BY u.created_at DESC`,
       );
+      const whRes = await client.query<WarehouseSummary>(
+        `SELECT id, code, name, is_default FROM warehouses WHERE is_active = TRUE ORDER BY is_default DESC, code ASC`,
+      );
+      const allUsers = userRes.rows.map((u) => this.mapUserRow(u));
       return {
         roles: RBAC_ROLES,
         permissions: RBAC_PERMISSIONS,
         role_permissions: rolePerm,
-        users: userRes.rows.map((u) => ({
-          id: String(u.id),
-          full_name: String(u.full_name),
-          account_identifier: String(u.account_identifier),
-          role: u.role as RoleKey,
-          status: u.status as "ACTIVE" | "LOCKED",
-          session_version: Number(u.session_version),
-          version: Number(u.version),
-          updated_at: new Date(String(u.updated_at)).toISOString(),
-        })),
+        users: allUsers.filter((u) => u.status !== "PENDING_APPROVAL"),
+        pending_users: allUsers.filter((u) => u.status === "PENDING_APPROVAL"),
+        warehouses: whRes.rows,
       };
     });
   }
 
   public async createUser(
     actor: ActorContext,
-    input: { full_name: string; account_identifier: string; role: RoleKey },
+    input: {
+      full_name: string;
+      account_identifier: string;
+      email?: string | null;
+      role: RoleKey;
+      default_warehouse_id?: string | null;
+    },
   ): Promise<StaffUser> {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "users.manage");
       const rRes = await client.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [input.role]);
       if (rRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Vai trò ${input.role} không tồn tại.`, 404);
+      const { warehouseId } = await this.resolveDefaultWarehouseAndLocation(client);
+      const email =
+        input.email?.trim().toLowerCase() ||
+        (input.account_identifier.includes("@") ? input.account_identifier.trim().toLowerCase() : null);
       const uRes = await client.query<Record<string, unknown>>(
-        `INSERT INTO inventory_users (tenant_id, full_name, account_identifier, role_id, status)
-         VALUES ($1, $2, $3, $4, 'ACTIVE') RETURNING *`,
-        [this.tenantId, input.full_name.trim(), input.account_identifier.trim(), rRes.rows[0]!.id],
+        `INSERT INTO inventory_users (tenant_id, full_name, account_identifier, email, role_id, default_warehouse_id, status, approved_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', NOW()) RETURNING *`,
+        [
+          this.tenantId,
+          input.full_name.trim(),
+          input.account_identifier.trim(),
+          email,
+          rRes.rows[0]!.id,
+          input.default_warehouse_id ?? warehouseId,
+        ],
       );
-      const u = uRes.rows[0]!;
-      return {
-        id: String(u.id),
-        full_name: String(u.full_name),
-        account_identifier: String(u.account_identifier),
-        role: input.role,
-        status: "ACTIVE",
-        session_version: Number(u.session_version),
-        version: Number(u.version),
-        updated_at: new Date(String(u.updated_at)).toISOString(),
-      };
+      return this.mapUserRow({ ...uRes.rows[0]!, role: input.role });
     });
   }
 
   public async updateUserRole(actor: ActorContext, userId: string, newRole: RoleKey): Promise<StaffUser> {
     const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
-      await this.assertDbPerm(client, "users.manage");
-      const rRes = await client.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [newRole]);
-      if (rRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Vai trò ${newRole} không tồn tại.`, 404);
-      const uRes = await client.query<Record<string, unknown>>(
-        `UPDATE inventory_users SET role_id = $2 WHERE id = $1::uuid RETURNING *`,
-        [userId, rRes.rows[0]!.id],
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `SELECT rpc_update_inventory_user_access($1::uuid, $2::varchar, NULL, NULL, $3::uuid, 'Đổi vai trò nhân sự')`,
+        [userId, newRole, actorUuid],
       );
-      if (uRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
-      const u = uRes.rows[0]!;
-      return {
-        id: String(u.id),
-        full_name: String(u.full_name),
-        account_identifier: String(u.account_identifier),
-        role: newRole,
-        status: u.status as "ACTIVE" | "LOCKED",
-        session_version: Number(u.session_version),
-        version: Number(u.version),
-        updated_at: new Date(String(u.updated_at)).toISOString(),
-      };
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      return this.mapUserRow(uRes.rows[0]!);
     });
     this.cache.invalidateOnMutation({
       type: "user.role_changed",
@@ -1522,27 +1676,33 @@ export class PgBinhAnInventoryService {
     return user;
   }
 
-  public async setUserStatus(actor: ActorContext, userId: string, status: "ACTIVE" | "LOCKED"): Promise<StaffUser> {
+  public async setUserStatus(
+    actor: ActorContext,
+    userId: string,
+    status: "ACTIVE" | "SUSPENDED" | "LOCKED",
+  ): Promise<StaffUser> {
+    const normalized: "ACTIVE" | "SUSPENDED" = status === "LOCKED" ? "SUSPENDED" : status;
     const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
-      await this.assertDbPerm(client, "users.manage");
-      const uRes = await client.query<Record<string, unknown>>(
-        `UPDATE inventory_users u SET status = $2::inv_user_status
-         FROM roles r WHERE u.id = $1::uuid AND r.id = u.role_id
-         RETURNING u.*, r.code AS role_code`,
-        [userId, status],
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `SELECT rpc_update_inventory_user_access($1::uuid, NULL, $2::varchar, NULL, $3::uuid, $4::text)`,
+        [
+          userId,
+          normalized,
+          actorUuid,
+          normalized === "SUSPENDED" ? "Tạm khóa tài khoản" : "Mở khóa tài khoản",
+        ],
       );
-      if (uRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
-      const u = uRes.rows[0]!;
-      return {
-        id: String(u.id),
-        full_name: String(u.full_name),
-        account_identifier: String(u.account_identifier),
-        role: u.role_code as RoleKey,
-        status: u.status as "ACTIVE" | "LOCKED",
-        session_version: Number(u.session_version),
-        version: Number(u.version),
-        updated_at: new Date(String(u.updated_at)).toISOString(),
-      };
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      return this.mapUserRow(uRes.rows[0]!);
     });
     this.cache.invalidateOnMutation({
       type: "user.status_changed",
@@ -1553,6 +1713,25 @@ export class PgBinhAnInventoryService {
       updated_at: user.updated_at,
     });
     return user;
+  }
+
+  private mapUserRow(u: Record<string, unknown>): StaffUser {
+    return {
+      id: String(u.id),
+      auth_user_id: (u.auth_user_id as string | null) ?? null,
+      email: (u.email as string | null) ?? null,
+      avatar_url: (u.avatar_url as string | null) ?? null,
+      full_name: String(u.full_name),
+      account_identifier: String(u.account_identifier),
+      role: (u.role as RoleKey | null) ?? null,
+      status: u.status as UserStatus,
+      default_warehouse_id: (u.default_warehouse_id as string | null) ?? null,
+      session_version: Number(u.session_version ?? 1),
+      approved_at: u.approved_at ? new Date(String(u.approved_at)).toISOString() : null,
+      rejection_reason: (u.rejection_reason as string | null) ?? null,
+      version: Number(u.version ?? 1),
+      updated_at: new Date(String(u.updated_at ?? new Date().toISOString())).toISOString(),
+    };
   }
 
   public async toggleRolePermission(

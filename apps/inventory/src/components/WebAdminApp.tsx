@@ -11,6 +11,7 @@ import type {
   PublicProduct,
   RoleKey,
   StaffUser,
+  WarehouseSummary,
 } from "@connector-platform/inventory";
 
 type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "users";
@@ -21,6 +22,8 @@ interface RbacMetadataPayload {
   permissions: Array<{ code: PermissionCode; group: string; descVi: string; descEn: string }>;
   role_permissions: Record<RoleKey, PermissionCode[]>;
   users: StaffUser[];
+  pending_users: StaffUser[];
+  warehouses: WarehouseSummary[];
 }
 
 const ROLE_OPTIONS: Array<{ key: RoleKey; vi: string; en: string }> = [
@@ -51,6 +54,14 @@ export function WebAdminApp() {
   const [section, setSection] = useState<Section>("nxt");
   const [perms, setPerms] = useState<Set<PermissionCode>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
+
+  // Google OAuth & Approval session state
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authUser, setAuthUser] = useState<StaffUser | null>(null);
+  const [previewMode, setPreviewMode] = useState(false);
+  const [pendingDrafts, setPendingDrafts] = useState<
+    Record<string, { role: RoleKey; warehouse_id: string; note: string }>
+  >({});
 
   // Data states
   const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
@@ -146,28 +157,76 @@ export function WebAdminApp() {
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
   }, []);
 
+  const loadAuthSession = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      const json = (await res.json()) as {
+        data?: { authenticated: boolean; user: StaffUser | null; session_revoked?: boolean };
+      };
+      const user = json.data?.authenticated ? json.data.user : null;
+      setAuthUser(user);
+      if (user?.status === "ACTIVE" && user.role) {
+        setRole(user.role);
+        setPreviewMode(false);
+      }
+    } catch {
+      setAuthUser(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthSession();
+  }, [loadAuthSession]);
+
+  const handleLogout = useCallback(async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setAuthUser(null);
+    setPreviewMode(false);
+    showToast("Đã đăng xuất tài khoản Gmail.");
+  }, [showToast]);
+
+  const isPreviewHeadersEnabled = !authUser || previewMode;
+
   const apiFetch = useCallback(
     async <T,>(url: string, init?: RequestInit): Promise<T> => {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "x-inventory-role": role,
+      };
+      if (isPreviewHeadersEnabled) {
+        headers["x-inventory-preview-mode"] = "1";
+      }
       const res = await fetch(url, {
         ...init,
         headers: {
-          "content-type": "application/json",
-          "x-inventory-role": role,
+          ...headers,
           ...(init?.headers ?? {}),
         },
       });
       const json = (await res.json()) as { data?: T; error?: { code: string; message: string } };
       if (!res.ok) {
+        if (
+          json.error?.code === "SESSION_REVOKED" ||
+          json.error?.code === "ACCOUNT_PENDING_APPROVAL" ||
+          json.error?.code === "ACCOUNT_LOCKED" ||
+          json.error?.code === "ACCOUNT_REJECTED"
+        ) {
+          void loadAuthSession();
+        }
         throw new Error(json.error?.message || `HTTP ${res.status}`);
       }
       return json.data as T;
     },
-    [role],
+    [isPreviewHeadersEnabled, loadAuthSession, role],
   );
 
   const canSeeCost = perms.has("nxt.view_cost");
 
   const refreshData = useCallback(async () => {
+    if (!authChecked) return;
+    if (authUser && authUser.status !== "ACTIVE") return;
     try {
       const permRes = await apiFetch<{ permissions: PermissionCode[] }>("/api/inventory/permissions");
       const permSet = new Set(permRes.permissions);
@@ -237,7 +296,7 @@ export function WebAdminApp() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
     }
-  }, [apiFetch, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
+  }, [apiFetch, authChecked, authUser, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
 
   useEffect(() => {
     void refreshData();
@@ -274,8 +333,12 @@ export function WebAdminApp() {
     if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
     if (nxtFilter.from) qs.set("from", nxtFilter.from);
     if (nxtFilter.to) qs.set("to", nxtFilter.to);
+    const exportHeaders: Record<string, string> = { "x-inventory-role": role };
+    if (isPreviewHeadersEnabled) {
+      exportHeaders["x-inventory-preview-mode"] = "1";
+    }
     const res = await fetch(`/api/inventory/nxt/export.csv?${qs.toString()}`, {
-      headers: { "x-inventory-role": role },
+      headers: exportHeaders,
     });
     if (!res.ok) {
       showToast("Không thể xuất CSV NXT.");
@@ -495,6 +558,90 @@ export function WebAdminApp() {
     }
   };
 
+  const getPendingDraft = (u: StaffUser) => {
+    const defaultWh = rbacMeta?.warehouses?.[0]?.id ?? "";
+    return pendingDrafts[u.id] ?? { role: "SALES" as RoleKey, warehouse_id: defaultWh, note: "" };
+  };
+
+  const handleApprovePendingUser = async (u: StaffUser) => {
+    const draft = getPendingDraft(u);
+    if (!draft.warehouse_id) {
+      showToast("Vui lòng chọn kho mặc định trước khi phê duyệt.");
+      return;
+    }
+    try {
+      await apiFetch(`/api/inventory/users/${u.id}/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          role: draft.role,
+          warehouse_id: draft.warehouse_id,
+          note: draft.note || undefined,
+        }),
+      });
+      showToast(`Đã duyệt & cấp quyền ${draft.role} cho ${u.email ?? u.full_name}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể duyệt tài khoản.");
+    }
+  };
+
+  const handleRejectPendingUser = async (u: StaffUser) => {
+    const draft = getPendingDraft(u);
+    try {
+      await apiFetch(`/api/inventory/users/${u.id}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason: draft.note || "Không thuộc phạm vi nhân sự kho" }),
+      });
+      showToast(`Đã từ chối tài khoản ${u.email ?? u.full_name}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể từ chối tài khoản.");
+    }
+  };
+
+  // Blocking gate for Gmail users who are PENDING_APPROVAL, REJECTED, or SUSPENDED
+  if (authChecked && authUser && authUser.status !== "ACTIVE") {
+    const isRejected = authUser.status === "REJECTED";
+    const isSuspended = authUser.status === "SUSPENDED";
+    return (
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, background: "#f8fafc" }}>
+        <div className="card" style={{ maxWidth: 500, width: "100%", padding: 28, textAlign: "center", display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ fontSize: 38 }}>{isRejected ? "⛔" : isSuspended ? "🔒" : "⏳"}</div>
+          <h2 style={{ margin: 0, fontSize: 21 }}>
+            {isRejected
+              ? "Tài khoản bị từ chối cấp quyền"
+              : isSuspended
+                ? "Tài khoản đang bị tạm khóa"
+                : "Tài khoản đang chờ Admin phê duyệt"}
+          </h2>
+          <p style={{ margin: 0, fontSize: 13.5, color: "#475569", lineHeight: 1.5 }}>
+            {isRejected
+              ? `Yêu cầu truy cập cho ${authUser.email ?? authUser.account_identifier} đã bị từ chối.${authUser.rejection_reason ? ` Lý do: ${authUser.rejection_reason}` : ""}`
+              : isSuspended
+                ? "Phiên truy cập của bạn đã bị thu hồi real-time. Vui lòng liên hệ Chủ doanh nghiệp / Quản trị kho."
+                : "Tài khoản Gmail của bạn đã được ghi nhận ở trạng thái PENDING_APPROVAL. Bạn chưa thể đọc hoặc ghi dữ liệu kho cho đến khi Admin chọn vai trò và kho mặc định."}
+          </p>
+          <div style={{ background: "#f1f5f9", borderRadius: 10, padding: 12, fontSize: 12.5, textAlign: "left" }}>
+            <div><strong>Họ tên:</strong> {authUser.full_name}</div>
+            <div><strong>Email Gmail:</strong> <span style={{ fontFamily: "monospace" }}>{authUser.email ?? authUser.account_identifier}</span></div>
+            <div><strong>Trạng thái:</strong> <span className="badge badge-amber">{authUser.status}</span></div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <button className="btn btn-primary" onClick={() => void loadAuthSession()}>
+              Kiểm tra lại trạng thái phê duyệt
+            </button>
+            <Link href="/pending-approval" className="btn btn-outline" style={{ textDecoration: "none", textAlign: "center" }}>
+              Mở trang chi tiết trạng thái
+            </Link>
+            <button className="btn btn-danger-outline" onClick={() => void handleLogout()}>
+              Đăng xuất Gmail
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       {/* HEADER */}
@@ -512,25 +659,50 @@ export function WebAdminApp() {
         </div>
 
         <div className="header-controls">
-          <div style={{ display: "flex", alignItems: "center", gap: 6, background: "#f1f5f9", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
-            <span style={{ color: "#64748b", fontWeight: 600 }}>{lang === "vi" ? "Vai trò:" : "Role:"}</span>
-            <select
-              aria-label="Vai trò xem trước"
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value as RoleKey);
-                setSelectedOrderNo(null);
-                setSelectedProductId(null);
-              }}
-              style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 8px", fontWeight: 700, background: "#fff" }}
-            >
-              {ROLE_OPTIONS.map((r) => (
-                <option key={r.key} value={r.key}>
-                  {lang === "vi" ? r.vi : r.en}
-                </option>
-              ))}
-            </select>
-          </div>
+          {authUser ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#ecfdf5", border: "1px solid #a7f3d0", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
+              <span style={{ fontWeight: 700, color: "#065f46" }}>{authUser.email ?? authUser.account_identifier}</span>
+              <span className="badge badge-emerald">{ROLE_OPTIONS.find((r) => r.key === authUser.role)?.vi ?? authUser.role}</span>
+              {authUser.role === "OWNER" && (
+                <button
+                  className="btn btn-outline btn-sm"
+                  style={{ padding: "2px 6px", fontSize: 11 }}
+                  onClick={() => setPreviewMode((v) => !v)}
+                >
+                  {previewMode ? "Về quyền thật" : "Xem thử vai trò"}
+                </button>
+              )}
+              <button className="btn btn-outline btn-sm" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => void handleLogout()}>
+                Đăng xuất
+              </button>
+            </div>
+          ) : (
+            <Link href="/login" className="btn btn-primary btn-sm" style={{ textDecoration: "none" }}>
+              🔐 Đăng nhập Gmail
+            </Link>
+          )}
+
+          {(!authUser || previewMode) && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, background: "#f1f5f9", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
+              <span style={{ color: "#64748b", fontWeight: 600 }}>{lang === "vi" ? "Vai trò:" : "Role:"}</span>
+              <select
+                aria-label="Vai trò xem trước"
+                value={role}
+                onChange={(e) => {
+                  setRole(e.target.value as RoleKey);
+                  setSelectedOrderNo(null);
+                  setSelectedProductId(null);
+                }}
+                style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 8px", fontWeight: 700, background: "#fff" }}
+              >
+                {ROLE_OPTIONS.map((r) => (
+                  <option key={r.key} value={r.key}>
+                    {lang === "vi" ? r.vi : r.en}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div style={{ display: "flex", background: "#f1f5f9", padding: 3, borderRadius: 8 }}>
             <button onClick={() => setLang("vi")} className="btn btn-sm" style={{ background: lang === "vi" ? "#fff" : "transparent", color: lang === "vi" ? "#1e3a8a" : "#64748b" }}>VI</button>
@@ -1119,62 +1291,195 @@ export function WebAdminApp() {
                   </div>
 
                   {usersTab === "list" ? (
-                    <div className="card-table">
-                      <div className="table-scroll">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Họ tên</th>
-                              <th>SĐT / Email</th>
-                              <th>Vai trò</th>
-                              <th>Session Ver</th>
-                              <th>Trạng thái</th>
-                              <th className="num">Thao tác</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {rbacMeta.users.map((u) => (
-                              <tr key={u.id}>
-                                <td style={{ fontWeight: 600 }}>{u.full_name}</td>
-                                <td style={{ fontFamily: "monospace" }}>{u.account_identifier}</td>
-                                <td>
-                                  <select
-                                    className="select"
-                                    style={{ width: "auto" }}
-                                    value={u.role}
-                                    onChange={async (e) => {
-                                      await apiFetch(`/api/inventory/users/${u.id}/role`, {
-                                        method: "PATCH",
-                                        body: JSON.stringify({ role: e.target.value }),
-                                      });
-                                      showToast("Đã đổi vai trò & thu hồi phiên real-time.");
-                                      await refreshData();
-                                    }}
-                                  >
-                                    {ROLE_OPTIONS.map((r) => <option key={r.key} value={r.key}>{r.vi}</option>)}
-                                  </select>
-                                </td>
-                                <td style={{ fontFamily: "monospace" }}>v{u.session_version}</td>
-                                <td><span className={`badge ${u.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`}>{u.status === "ACTIVE" ? "Đang hoạt động" : "Tạm khóa"}</span></td>
-                                <td className="num">
-                                  <button
-                                    className="btn btn-outline btn-sm"
-                                    onClick={async () => {
-                                      await apiFetch(`/api/inventory/users/${u.id}/status`, {
-                                        method: "PATCH",
-                                        body: JSON.stringify({ status: u.status === "ACTIVE" ? "LOCKED" : "ACTIVE" }),
-                                      });
-                                      showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
-                                      await refreshData();
-                                    }}
-                                  >
-                                    {u.status === "ACTIVE" ? "Tạm khóa" : "Mở khóa"}
-                                  </button>
-                                </td>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                      {/* PENDING GMAIL APPROVALS */}
+                      <div className="card" style={{ borderColor: (rbacMeta.pending_users?.length ?? 0) > 0 ? "#fcd34d" : "#e2e8f0", background: (rbacMeta.pending_users?.length ?? 0) > 0 ? "#fffbeb" : "#fff" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                          <div>
+                            <h3 style={{ margin: 0, fontSize: 15.5, color: "#92400e" }}>
+                              Tài khoản chờ duyệt ({rbacMeta.pending_users?.length ?? 0})
+                            </h3>
+                            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716c" }}>
+                              Nhân sự đăng nhập Gmail cá nhân lần đầu sẽ ở trạng thái <code>PENDING_APPROVAL</code> và bị RLS chặn hoàn toàn dữ liệu kho cho đến khi Admin chọn vai trò & kho mặc định.
+                            </p>
+                          </div>
+                        </div>
+
+                        {(rbacMeta.pending_users?.length ?? 0) === 0 ? (
+                          <div style={{ fontSize: 12.5, color: "#64748b", padding: "8px 0" }}>
+                            Hiện không có tài khoản Gmail nào đang chờ phê duyệt.
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                            {rbacMeta.pending_users.map((u) => {
+                              const draft = getPendingDraft(u);
+                              return (
+                                <div
+                                  key={u.id}
+                                  style={{
+                                    background: "#fff",
+                                    border: "1px solid #fde68a",
+                                    borderRadius: 10,
+                                    padding: 12,
+                                    display: "grid",
+                                    gridTemplateColumns: "minmax(180px, 1.3fr) minmax(150px, 1fr) minmax(150px, 1fr) minmax(140px, 1fr) auto",
+                                    gap: 10,
+                                    alignItems: "center",
+                                  }}
+                                >
+                                  <div>
+                                    <div style={{ fontWeight: 700, fontSize: 13.5 }}>{u.full_name}</div>
+                                    <div style={{ fontFamily: "monospace", fontSize: 12, color: "#1d4ed8" }}>{u.email ?? u.account_identifier}</div>
+                                    <span className="badge badge-amber" style={{ marginTop: 4 }}>Chờ duyệt</span>
+                                  </div>
+                                  <div>
+                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Chọn vai trò</label>
+                                    <select
+                                      className="select"
+                                      value={draft.role}
+                                      onChange={(e) =>
+                                        setPendingDrafts((prev) => ({
+                                          ...prev,
+                                          [u.id]: { ...draft, role: e.target.value as RoleKey },
+                                        }))
+                                      }
+                                    >
+                                      {ROLE_OPTIONS.map((r) => (
+                                        <option key={r.key} value={r.key}>{r.vi}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Kho mặc định</label>
+                                    <select
+                                      className="select"
+                                      value={draft.warehouse_id}
+                                      onChange={(e) =>
+                                        setPendingDrafts((prev) => ({
+                                          ...prev,
+                                          [u.id]: { ...draft, warehouse_id: e.target.value },
+                                        }))
+                                      }
+                                    >
+                                      {(rbacMeta.warehouses ?? []).map((w) => (
+                                        <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div>
+                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Ghi chú / Lý do từ chối</label>
+                                    <input
+                                      className="input"
+                                      value={draft.note}
+                                      onChange={(e) =>
+                                        setPendingDrafts((prev) => ({
+                                          ...prev,
+                                          [u.id]: { ...draft, note: e.target.value },
+                                        }))
+                                      }
+                                      placeholder="Tùy chọn..."
+                                    />
+                                  </div>
+                                  <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                                    <button className="btn btn-emerald btn-sm" onClick={() => void handleApprovePendingUser(u)}>
+                                      Duyệt & Cấp quyền
+                                    </button>
+                                    <button className="btn btn-danger-outline btn-sm" onClick={() => void handleRejectPendingUser(u)}>
+                                      Từ chối
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* ACTIVE / SUSPENDED / REJECTED STAFF TABLE */}
+                      <div className="card-table">
+                        <div className="table-scroll">
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>Họ tên</th>
+                                <th>Email / Tài khoản</th>
+                                <th>Kho mặc định</th>
+                                <th>Vai trò</th>
+                                <th>Session Ver</th>
+                                <th>Trạng thái</th>
+                                <th className="num">Thao tác</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody>
+                              {rbacMeta.users
+                                .filter((u) => u.status !== "PENDING_APPROVAL")
+                                .map((u) => {
+                                  const whName =
+                                    rbacMeta.warehouses?.find((w) => w.id === u.default_warehouse_id)?.name ??
+                                    u.default_warehouse_id ??
+                                    "—";
+                                  return (
+                                    <tr key={u.id}>
+                                      <td style={{ fontWeight: 600 }}>{u.full_name}</td>
+                                      <td style={{ fontFamily: "monospace", fontSize: 12.5 }}>{u.email ?? u.account_identifier}</td>
+                                      <td style={{ fontSize: 12 }}>{whName}</td>
+                                      <td>
+                                        {u.role ? (
+                                          <select
+                                            className="select"
+                                            style={{ width: "auto" }}
+                                            value={u.role}
+                                            onChange={async (e) => {
+                                              await apiFetch(`/api/inventory/users/${u.id}/role`, {
+                                                method: "PATCH",
+                                                body: JSON.stringify({ role: e.target.value }),
+                                              });
+                                              showToast("Đã đổi vai trò & thu hồi phiên real-time.");
+                                              await refreshData();
+                                            }}
+                                          >
+                                            {ROLE_OPTIONS.map((r) => <option key={r.key} value={r.key}>{r.vi}</option>)}
+                                          </select>
+                                        ) : (
+                                          <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 12 }}>Chưa gán</span>
+                                        )}
+                                      </td>
+                                      <td style={{ fontFamily: "monospace" }}>v{u.session_version}</td>
+                                      <td>
+                                        <span className={`badge ${u.status === "ACTIVE" ? "badge-emerald" : u.status === "REJECTED" ? "badge-amber" : "badge-rose"}`}>
+                                          {u.status === "ACTIVE" ? "Đang hoạt động" : u.status === "REJECTED" ? "Từ chối" : "Tạm khóa"}
+                                        </span>
+                                      </td>
+                                      <td className="num">
+                                        {u.status === "REJECTED" && !u.role ? (
+                                          <button
+                                            className="btn btn-emerald btn-sm"
+                                            onClick={() => void handleApprovePendingUser(u)}
+                                          >
+                                            Duyệt lại
+                                          </button>
+                                        ) : (
+                                          <button
+                                            className="btn btn-outline btn-sm"
+                                            onClick={async () => {
+                                              await apiFetch(`/api/inventory/users/${u.id}/status`, {
+                                                method: "PATCH",
+                                                body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
+                                              });
+                                              showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
+                                              await refreshData();
+                                            }}
+                                          >
+                                            {u.status === "ACTIVE" ? "Tạm khóa" : "Mở khóa"}
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
                     </div>
                   ) : (

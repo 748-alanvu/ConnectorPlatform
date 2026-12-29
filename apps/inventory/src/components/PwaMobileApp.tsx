@@ -7,10 +7,17 @@ import type {
   OrderRecord,
   PublicProduct,
   RoleKey,
+  StaffUser,
 } from "@connector-platform/inventory";
 
 type PwaRole = "OWNER" | "WAREHOUSE_MANAGER" | "SALES";
 type TabId = "home" | "orders" | "slips" | "nxt" | "lookup";
+
+function mapRoleToPwa(r: RoleKey): PwaRole {
+  if (r === "OWNER") return "OWNER";
+  if (r === "WAREHOUSE_MANAGER" || r === "WAREHOUSE_STAFF") return "WAREHOUSE_MANAGER";
+  return "SALES";
+}
 
 function fmtMoney(v: number): string {
   return v.toLocaleString("vi-VN") + " đ";
@@ -33,6 +40,9 @@ export function PwaMobileApp() {
   const [outbound, setOutbound] = useState<InventoryDocumentRecord[]>([]);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authUser, setAuthUser] = useState<StaffUser | null>(null);
+
   const today = "2026-12-29";
 
   useEffect(() => {
@@ -45,11 +55,49 @@ export function PwaMobileApp() {
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 2400);
   }, []);
 
-  const apiRole: RoleKey = role;
+  const loadAuthSession = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      const json = (await res.json()) as { data?: { authenticated: boolean; user: StaffUser | null } };
+      const user = json.data?.authenticated ? json.data.user : null;
+      setAuthUser(user);
+      if (user?.status === "ACTIVE" && user.role) {
+        setRole(mapRoleToPwa(user.role));
+      }
+    } catch {
+      setAuthUser(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthSession();
+  }, [loadAuthSession]);
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setAuthUser(null);
+    showToast("Đã đăng xuất Gmail.");
+  };
+
+  const apiRole: RoleKey = authUser?.status === "ACTIVE" && authUser.role ? authUser.role : role;
+  const buildHeaders = useCallback((): Record<string, string> => {
+    const h: Record<string, string> = {
+      "x-inventory-role": apiRole,
+      "content-type": "application/json",
+    };
+    if (!authUser) {
+      h["x-inventory-preview-mode"] = "1";
+    }
+    return h;
+  }, [apiRole, authUser]);
 
   const loadData = useCallback(async () => {
+    if (!authChecked) return;
+    if (authUser && authUser.status !== "ACTIVE") return;
     try {
-      const headers = { "x-inventory-role": apiRole, "content-type": "application/json" };
+      const headers = buildHeaders();
       const [prodRes, ordRes] = await Promise.all([
         fetch("/api/inventory/products", { headers }).then((r) => r.json()),
         fetch("/api/inventory/orders", { headers }).then((r) => r.json()),
@@ -71,7 +119,7 @@ export function PwaMobileApp() {
     } catch {
       showToast("Không thể tải dữ liệu PWA.");
     }
-  }, [apiRole, role, showToast]);
+  }, [authChecked, authUser, buildHeaders, role, showToast]);
 
   useEffect(() => {
     void loadData();
@@ -103,7 +151,7 @@ export function PwaMobileApp() {
     const endpoint = kind === "IN" ? `/api/inventory/inbound/${doc.id}/confirm` : `/api/inventory/outbound/${doc.id}/confirm`;
     const res = await fetch(endpoint, {
       method: "POST",
-      headers: { "x-inventory-role": apiRole, "content-type": "application/json" },
+      headers: buildHeaders(),
       body: JSON.stringify({}),
     });
     const json = await res.json();
@@ -120,7 +168,7 @@ export function PwaMobileApp() {
     if (!firstItem) return;
     const res = await fetch("/api/inventory/outbound", {
       method: "POST",
-      headers: { "x-inventory-role": apiRole, "content-type": "application/json" },
+      headers: buildHeaders(),
       body: JSON.stringify({
         outbound_reason: "SALE",
         ref_order_code: order.order_no,
@@ -278,6 +326,36 @@ export function PwaMobileApp() {
         ? "Kho — Cắt hàng, xác nhận phiếu & tra SKU"
         : "Sale — Theo dõi đơn & tra tồn khả dụng";
 
+  // Blocking gate for Gmail users awaiting Admin approval / rejected / suspended
+  if (authChecked && authUser && authUser.status !== "ACTIVE") {
+    return (
+      <div className="pwa-outer">
+        <div className="pwa-frame" style={{ justifyContent: "center", padding: 20 }}>
+          <div className="card" style={{ padding: 20, textAlign: "center", display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ fontSize: 34 }}>{authUser.status === "REJECTED" ? "⛔" : authUser.status === "SUSPENDED" ? "🔒" : "⏳"}</div>
+            <h2 style={{ margin: 0, fontSize: 18 }}>
+              {authUser.status === "REJECTED"
+                ? "Tài khoản bị từ chối"
+                : authUser.status === "SUSPENDED"
+                  ? "Tài khoản đang bị tạm khóa"
+                  : "Tài khoản đang chờ Admin phê duyệt"}
+            </h2>
+            <p style={{ margin: 0, fontSize: 12.5, color: "#475569", lineHeight: 1.5 }}>
+              Email <strong style={{ fontFamily: "monospace" }}>{authUser.email ?? authUser.account_identifier}</strong> hiện ở trạng thái{" "}
+              <strong>{authUser.status}</strong> và chưa có quyền truy cập dữ liệu kho.
+            </p>
+            <button className="btn btn-primary" style={{ minHeight: 44 }} onClick={() => void loadAuthSession()}>
+              Kiểm tra lại trạng thái
+            </button>
+            <button className="btn btn-danger-outline" style={{ minHeight: 42 }} onClick={() => void handleLogout()}>
+              Đăng xuất Gmail
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="pwa-outer">
       <div className="pwa-frame">
@@ -286,24 +364,36 @@ export function PwaMobileApp() {
             <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(255,255,255,0.18)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 12 }}>BA</div>
             <div>
               <div style={{ fontWeight: 800, fontSize: 14 }}>Kho Bình An (PWA)</div>
-              <div style={{ fontSize: 11, opacity: 0.85 }}>{subtitle}</div>
+              <div style={{ fontSize: 11, opacity: 0.85 }}>{authUser ? `${authUser.email ?? authUser.full_name} • ${authUser.role}` : subtitle}</div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <select
-              aria-label="Chọn vai trò PWA"
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value as PwaRole);
-                setTab("home");
-                setSkuSearch("");
-              }}
-              style={{ background: "rgba(255,255,255,0.18)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 8, padding: "5px 8px", fontSize: 12, fontWeight: 700 }}
-            >
-              <option value="OWNER" style={{ color: "#0f172a" }}>Chủ DN</option>
-              <option value="WAREHOUSE_MANAGER" style={{ color: "#0f172a" }}>Kho</option>
-              <option value="SALES" style={{ color: "#0f172a" }}>Sale</option>
-            </select>
+            {authUser ? (
+              <button
+                onClick={() => void handleLogout()}
+                style={{ background: "rgba(255,255,255,0.2)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 8, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+              >
+                Thoát
+              </button>
+            ) : (
+              <>
+                <select
+                  aria-label="Chọn vai trò PWA"
+                  value={role}
+                  onChange={(e) => {
+                    setRole(e.target.value as PwaRole);
+                    setTab("home");
+                    setSkuSearch("");
+                  }}
+                  style={{ background: "rgba(255,255,255,0.18)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 8, padding: "5px 8px", fontSize: 12, fontWeight: 700 }}
+                >
+                  <option value="OWNER" style={{ color: "#0f172a" }}>Chủ DN</option>
+                  <option value="WAREHOUSE_MANAGER" style={{ color: "#0f172a" }}>Kho</option>
+                  <option value="SALES" style={{ color: "#0f172a" }}>Sale</option>
+                </select>
+                <Link href="/login?next=/pwa" style={{ color: "#fff", fontSize: 11, textDecoration: "underline", fontWeight: 700 }}>Gmail</Link>
+              </>
+            )}
             <Link href="/" style={{ color: "#fff", fontSize: 11, textDecoration: "underline" }}>Web</Link>
           </div>
         </header>

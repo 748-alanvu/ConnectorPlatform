@@ -160,6 +160,34 @@ describe.skipIf(!DATABASE_URL)(
       });
       expect(jobRes.queuedAsync).toBe(true);
       expect(jobRes.job.status).toBe("QUEUED");
+
+      // 7. Personal Gmail OAuth Pending -> Approve -> Active Session Profile via PgBinhAnInventoryService
+      const warehouses = await svc.listWarehouses(OWNER);
+      expect(warehouses.length).toBeGreaterThan(0);
+      const oauthEmail = `int.oauth.${suffix}@gmail.com`;
+      const pending = await svc.upsertOAuthPendingUser({
+        email: oauthEmail,
+        full_name: `NV OAuth ${suffix}`,
+      });
+      expect(pending.user.status).toBe("PENDING_APPROVAL");
+      expect(pending.user.role).toBeNull();
+
+      const rbac = await svc.getRbacMetadata(OWNER);
+      expect(rbac.pending_users.some((u) => u.id === pending.user.id)).toBe(true);
+
+      const approvedUser = await svc.approveUser(OWNER, pending.user.id, {
+        role: "WAREHOUSE_STAFF",
+        warehouse_id: warehouses[0]!.id,
+        note: "Integration approve test",
+      });
+      expect(approvedUser.status).toBe("ACTIVE");
+      expect(approvedUser.role).toBe("WAREHOUSE_STAFF");
+      expect(approvedUser.session_version).toBe(2);
+
+      const liveProfile = await svc.getUserSessionProfile(approvedUser.id);
+      expect(liveProfile?.status).toBe("ACTIVE");
+      expect(liveProfile?.role).toBe("WAREHOUSE_STAFF");
+      expect(liveProfile?.default_warehouse_id).toBe(warehouses[0]!.id);
     });
   },
 );

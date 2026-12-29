@@ -424,4 +424,86 @@ describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks
     expect(svc.listOrders(OWNER, { q: "Ngọc Diễm" }).map((o) => o.order_no)).toContain("DH-2026-005");
     expect(svc.listOrders(OWNER, { q: "BA02-12" }).map((o) => o.order_no)).toContain("DH-2026-002");
   });
+
+  it("enforces personal Gmail OAuth PENDING_APPROVAL isolation, Admin approval with role & warehouse, rejection, session_version bump & audit logs", () => {
+    const svc = new BinhAnInventoryService();
+    const warehouses = svc.listWarehouses(OWNER);
+    expect(warehouses.length).toBeGreaterThan(0);
+    const defaultWhId = warehouses[0]!.id;
+
+    // 1. First-time Gmail login creates PENDING_APPROVAL user with role=null
+    const pendingRes = svc.upsertOAuthPendingUser({
+      auth_user_id: "00000000-0000-0000-0000-000000000901",
+      email: "nhanvien.moi@gmail.com",
+      full_name: "Nguyễn Văn Mới",
+    });
+    expect(pendingRes.is_new).toBe(true);
+    expect(pendingRes.user.status).toBe("PENDING_APPROVAL");
+    expect(pendingRes.user.role).toBeNull();
+    expect(pendingRes.user.session_version).toBe(1);
+
+    // 2. PENDING_APPROVAL user is blocked from reading any inventory data
+    const pendingActor: ActorContext = {
+      userId: pendingRes.user.id,
+      role: "SALES",
+      sessionVersion: 1,
+    };
+    expect(() => svc.listProducts(pendingActor)).toThrow(/ACCOUNT_PENDING_APPROVAL|chờ Admin/);
+    expect(() => svc.listOrders(pendingActor)).toThrow(/ACCOUNT_PENDING_APPROVAL|chờ Admin/);
+    expect(() => svc.getNxtReport(pendingActor)).toThrow(/ACCOUNT_PENDING_APPROVAL|chờ Admin/);
+
+    // 3. Pending user appears in Admin pending_users queue
+    const metaBefore = svc.getRbacMetadata(OWNER);
+    expect(metaBefore.pending_users.map((u) => u.id)).toContain(pendingRes.user.id);
+
+    // 4. Non-admin cannot approve
+    expect(() =>
+      svc.approveUser(SALES, pendingRes.user.id, { role: "SALES", warehouse_id: defaultWhId }),
+    ).toThrow(/FORBIDDEN|không có quyền/);
+
+    // 5. Admin approves user -> ACTIVE + role + warehouse + session_version bumped to 2
+    const approved = svc.approveUser(OWNER, pendingRes.user.id, {
+      role: "SALES",
+      warehouse_id: defaultWhId,
+      note: "Cấp quyền Sale kho chính",
+    });
+    expect(approved.status).toBe("ACTIVE");
+    expect(approved.role).toBe("SALES");
+    expect(approved.default_warehouse_id).toBe(defaultWhId);
+    expect(approved.session_version).toBe(2);
+
+    // Old sessionVersion=1 is revoked; refreshed sessionVersion=2 accesses allowed SALES endpoints with cost masked
+    expect(() => svc.listProducts(pendingActor)).toThrow(/SESSION_REVOKED|thay đổi/);
+    const activeSalesActor: ActorContext = {
+      userId: approved.id,
+      role: "SALES",
+      sessionVersion: approved.session_version,
+    };
+    expect(svc.listProducts(activeSalesActor).length).toBeGreaterThan(0);
+    const nxt = svc.getNxtReport(activeSalesActor);
+    expect(nxt.length).toBeGreaterThan(0);
+    expect("unit_cost" in nxt[0]!).toBe(false);
+
+    // 6. Second Gmail user rejected by Admin -> REJECTED + session_version bumped + blocked
+    const rejectCandidate = svc.upsertOAuthPendingUser({
+      auth_user_id: "00000000-0000-0000-0000-000000000902",
+      email: "stranger@gmail.com",
+      full_name: "Người Lạ",
+    });
+    const rejected = svc.rejectUser(OWNER, rejectCandidate.user.id, {
+      reason: "Không phải nhân sự Xưởng Kho Bình An",
+    });
+    expect(rejected.status).toBe("REJECTED");
+    expect(rejected.role).toBeNull();
+    expect(rejected.session_version).toBe(2);
+    expect(() =>
+      svc.listProducts({ userId: rejected.id, role: "SALES", sessionVersion: 2 }),
+    ).toThrow(/ACCOUNT_REJECTED|từ chối/);
+
+    // 7. Audit logs capture registration, approval, and rejection
+    const actions = svc.auditLogs.map((a) => a.action_type);
+    expect(actions).toContain("USER_OAUTH_REGISTERED_PENDING");
+    expect(actions).toContain("USER_APPROVED");
+    expect(actions).toContain("USER_REJECTED");
+  });
 });

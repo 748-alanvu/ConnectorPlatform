@@ -157,5 +157,24 @@ export const ConfirmOutboundSchema = z.object({
 export const CreateUserSchema = z.object({
   full_name: z.string().trim().min(1).max(150),
   account_identifier: z.string().trim().min(1).max(150),
+  email: z.string().trim().email().max(255).nullable().optional(),
   role: RoleKeySchema,
+  default_warehouse_id: z.string().trim().min(1).nullable().optional(),
+});
+
+export const OAuthSyncSchema = z.object({
+  auth_user_id: z.string().uuid(),
+  email: z.string().trim().email().max(255),
+  full_name: z.string().trim().max(150).optional().default(""),
+  avatar_url: z.string().trim().max(1000).nullable().optional(),
+});
+
+export const ApproveUserSchema = z.object({
+  role: RoleKeySchema,
+  warehouse_id: z.string().trim().min(1),
+  note: z.string().trim().max(500).nullable().optional(),
+});
+
+export const RejectUserSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
 });
