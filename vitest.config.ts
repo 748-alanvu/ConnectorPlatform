@@ -16,6 +16,7 @@ export default defineConfig({
         "packages/connector-core/src/index.ts",
       ),
       "@connector-platform/database": path.resolve(rootDir, "packages/database/src/index.ts"),
+      "@connector-platform/inventory": path.resolve(rootDir, "packages/inventory/src/index.ts"),
       "@connector-platform/queue": path.resolve(rootDir, "packages/queue/src/index.ts"),
       "@connector-platform/auth": path.resolve(rootDir, "packages/auth/src/index.ts"),
       "@connector-platform/credentials": path.resolve(rootDir, "packages/credentials/src/index.ts"),

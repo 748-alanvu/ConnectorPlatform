@@ -14,6 +14,9 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0004_indexes_and_constraints",
       "0005_rls_and_app_role",
       "0006_auth_and_webhook_lookup_fn",
+      "0007_inventory_core_schema",
+      "0008_inventory_rls_and_rpcs",
+      "0009_inventory_seed_rbac_and_catalog",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -43,6 +46,24 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "role_templates",
       "tenant_users",
       "user_permission_flags",
+      "sys_config",
+      "roles",
+      "permissions",
+      "role_permissions",
+      "inventory_users",
+      "warehouses",
+      "storage_locations",
+      "products",
+      "unit_conversions",
+      "stock_balances",
+      "inventory_documents",
+      "inventory_document_items",
+      "orders",
+      "order_items",
+      "stock_movements",
+      "refunds",
+      "inventory_audit_logs",
+      "cost_recalc_jobs",
     ];
 
     for (const table of expectedTables) {
@@ -62,5 +83,15 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("resolve_api_key_auth");
     expect(combinedUp).toContain("resolve_webhook_connection");
     expect(combinedUp).toContain("SET search_path = public, pg_temp");
+
+    // Binh An Sprint 1 inventory checks
+    expect(combinedUp).toContain("uq_products_tenant_sku_width");
+    expect(combinedUp).toContain("raw_spec_label");
+    expect(combinedUp).toContain("inv_current_warehouse_id");
+    expect(combinedUp).toContain("request.jwt.claims");
+    expect(combinedUp).toContain("rpc_confirm_inbound_receipt");
+    expect(combinedUp).toContain("rpc_get_nxt_report");
+    expect(combinedUp).toContain("nxt.view_cost");
+    expect(combinedUp).toContain("ORDER BY product_id ASC");
   });
 });

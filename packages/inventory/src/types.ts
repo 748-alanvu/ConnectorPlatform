@@ -1,0 +1,389 @@
+export type RoleKey =
+  | "OWNER"
+  | "ACCOUNTANT"
+  | "WAREHOUSE_MANAGER"
+  | "WAREHOUSE_STAFF"
+  | "SALES";
+
+export type PermissionCode =
+  | "orders.view"
+  | "orders.create"
+  | "orders.cancel_approve"
+  | "orders.refund"
+  | "orders.slip_export"
+  | "orders.data_export"
+  | "products.view"
+  | "products.create"
+  | "products.delete_unused"
+  | "products.manage_approve"
+  | "inbound.view"
+  | "inbound.create"
+  | "inbound.confirm"
+  | "inbound.cancel_approve"
+  | "inbound.slip_export"
+  | "inbound.data_export"
+  | "outbound.view"
+  | "outbound.create"
+  | "outbound.confirm"
+  | "outbound.cancel_approve"
+  | "outbound.slip_export"
+  | "outbound.data_export"
+  | "nxt.view_qty"
+  | "nxt.view_cost"
+  | "nxt.data_export"
+  | "users.manage";
+
+export type ItemType = "FABRIC" | "ACCESSORY" | "SERVICE";
+export type ProductStatus = "ACTIVE" | "ARCHIVED";
+export type DocStatus = "NEW" | "PENDING" | "CONFIRMED" | "CANCELLED";
+export type DocType =
+  | "INBOUND"
+  | "OUTBOUND"
+  | "RETURN_IN"
+  | "DISPOSAL_REQ"
+  | "DISPOSAL"
+  | "ADJUSTMENT"
+  | "INTERNAL_TRANSFER"
+  | "STOCK_COUNT";
+
+export type OutboundReason =
+  | "SALE"
+  | "SAMPLE"
+  | "RETURN_SUPPLIER"
+  | "DISPOSAL"
+  | "PRODUCTION";
+
+export type OrderStatus =
+  | "NEW"
+  | "CONFIRMED"
+  | "PROCESSING"
+  | "SHIPPING"
+  | "CANCEL_REQUESTED"
+  | "CANCELLED"
+  | "COMPLETED";
+
+export type FulfillmentStatus =
+  | "NOT_SHIPPED"
+  | "UNFULFILLED"
+  | "PICKING"
+  | "DISPATCHED"
+  | "SHIPPING"
+  | "DELIVERED"
+  | "RETURN_PENDING"
+  | "RETURNED"
+  | "RETURNED_TO_STOCK";
+
+export type PaymentStatus =
+  | "UNPAID"
+  | "PARTIAL"
+  | "PAID"
+  | "REFUND_PENDING"
+  | "REFUNDED";
+
+export type LocationType = "SKU_LOCATION" | "AISLE_RACK_BIN" | "DEFAULT";
+export type UserStatus = "ACTIVE" | "LOCKED";
+
+export interface ActorContext {
+  userId: string;
+  role: RoleKey;
+  permissions?: ReadonlySet<PermissionCode> | readonly PermissionCode[];
+  sessionVersion?: number;
+  ipAddress?: string;
+}
+
+export interface StorageLocation {
+  location_id: string;
+  warehouse_id: string;
+  location_code: string;
+  location_type: LocationType;
+  aisle: string | null;
+  rack: string | null;
+  bin: string | null;
+  name: string | null;
+  is_active: boolean;
+}
+
+export interface UnitConversion {
+  from_unit: string;
+  to_unit: string;
+  factor: number;
+}
+
+export interface Product {
+  id: string;
+  sku_code: string;
+  width_cm: number | null;
+  raw_spec_label: string | null;
+  name: string;
+  item_type: ItemType;
+  category: string;
+  color_code: string | null;
+  color_name: string;
+  color_hex: string;
+  composition: string | null;
+  description: string;
+  pack_spec: string;
+  unit: string;
+  default_location_id: string | null;
+  location_code: string | null;
+  min_stock_qty: number;
+  default_cost: number;
+  avg_cost_price: number;
+  sale_price: number;
+  on_hand_qty: number;
+  reserved_qty: number;
+  damaged_qty: number;
+  unit_conversions: UnitConversion[];
+  attributes: Record<string, unknown>;
+  status: ProductStatus;
+  version: number;
+  updated_at: string;
+}
+
+export type PublicProduct = Omit<Product, "default_cost" | "avg_cost_price"> & {
+  default_cost?: number;
+  avg_cost_price?: number;
+};
+
+export interface Supplier {
+  code: string;
+  name: string;
+  address: string;
+  phone: string;
+}
+
+export interface OrderItemSnapshot {
+  id: string;
+  product_id: string;
+  sku_code: string;
+  product_name: string;
+  color_name: string;
+  pack_spec: string;
+  unit: string;
+  sets_qty: number;
+  qty: number;
+  unit_price: number;
+  total_price: number;
+}
+
+export interface OrderRecord {
+  id: string;
+  order_no: string;
+  order_date: string;
+  delivery_date: string | null;
+  payment_date: string | null;
+  order_status: OrderStatus;
+  fulfillment_status: FulfillmentStatus;
+  payment_status: PaymentStatus;
+  customer_name: string;
+  customer_phone: string;
+  customer_email: string | null;
+  delivery_address: string;
+  pickup_address: string;
+  salesperson_name: string;
+  bank_account_info: string;
+  payment_method: "BANK_TRANSFER" | "CASH" | "COD";
+  discount_pct: number;
+  vat_pct: number;
+  shipping_fee: number;
+  subtotal_amount: number;
+  discount_amount: number;
+  vat_amount: number;
+  total_amount: number;
+  cancel_reason: string | null;
+  has_outbound: boolean;
+  items: OrderItemSnapshot[];
+  created_by: string | null;
+  version: number;
+  updated_at: string;
+}
+
+export interface InboundRollInput {
+  roll_code: string;
+  length_m: number;
+}
+
+export interface DocumentItemRecord {
+  id: string;
+  product_id: string;
+  sku_code: string;
+  product_name: string;
+  color_name: string;
+  pack_spec: string;
+  unit: string;
+  qty: number;
+  unit_cost?: number | null;
+  condition: "GOOD" | "DAMAGED";
+  rolls?: InboundRollInput[];
+  note: string | null;
+}
+
+export interface InventoryDocumentRecord {
+  id: string;
+  document_no: string;
+  doc_type: DocType;
+  doc_status: DocStatus;
+  outbound_reason: OutboundReason | null;
+  doc_date: string;
+  ref_order_code: string | null;
+  supplier_code: string | null;
+  supplier_name: string | null;
+  external_doc_no: string | null;
+  receiver_name: string | null;
+  pickup_address: string | null;
+  is_leftover_return: boolean;
+  allow_overdraft: boolean;
+  override_reason: string | null;
+  note: string | null;
+  items: DocumentItemRecord[];
+  created_by: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  version: number;
+  updated_at: string;
+}
+
+export interface StockMovementEntry {
+  id: string;
+  product_id: string;
+  sku_code: string;
+  document_id: string | null;
+  order_id: string | null;
+  movement_type: string;
+  bucket: "ON_HAND" | "RESERVED" | "DAMAGED";
+  qty_delta: number;
+  unit_cost: number | null;
+  balance_after: number;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface RefundRecord {
+  id: string;
+  order_id: string;
+  order_no: string;
+  amount: number;
+  method: "CASH" | "BANK_TRANSFER";
+  transaction_ref: string | null;
+  proof_url: string | null;
+  note: string | null;
+  refunded_by: string;
+  refunded_at: string;
+}
+
+export interface NxtRowFull {
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  product_name: string;
+  color_hex: string;
+  pack_spec: string;
+  unit: string;
+  unit_cost: number;
+  opening_qty: number;
+  opening_val: number;
+  inbound_qty: number;
+  inbound_val: number;
+  outbound_qty: number;
+  outbound_val: number;
+  closing_qty: number;
+  closing_val: number;
+  order_codes?: string[];
+}
+
+export interface NxtRowMasked {
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  product_name: string;
+  color_hex: string;
+  pack_spec: string;
+  unit: string;
+  opening_qty: number;
+  inbound_qty: number;
+  outbound_qty: number;
+  closing_qty: number;
+  order_codes?: string[];
+}
+
+export type NxtRow = NxtRowFull | NxtRowMasked;
+
+export interface StaffUser {
+  id: string;
+  full_name: string;
+  account_identifier: string;
+  role: RoleKey;
+  status: UserStatus;
+  session_version: number;
+  version: number;
+  updated_at: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  occurred_at: string;
+  user_id: string | null;
+  user_role: RoleKey | string;
+  action_type: string;
+  entity_table: string;
+  entity_id: string;
+  old_values: Record<string, unknown> | null;
+  new_values: Record<string, unknown> | null;
+  reason: string | null;
+}
+
+export interface RecalcJob {
+  id: string;
+  trigger_document_id: string | null;
+  effective_from_date: string;
+  status: "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED";
+  requested_by: string | null;
+  reason: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export type InventoryMutationEventType =
+  | "product.created"
+  | "product.updated"
+  | "product.archived"
+  | "product.deleted"
+  | "inbound.created"
+  | "inbound.updated"
+  | "inbound.deleted"
+  | "inbound.confirmed"
+  | "inbound.retroactive_recalc_queued"
+  | "outbound.created"
+  | "outbound.updated"
+  | "outbound.deleted"
+  | "outbound.confirmed"
+  | "order.created"
+  | "order.updated"
+  | "order.deleted"
+  | "order.cancelled"
+  | "order.refunded"
+  | "user.role_changed"
+  | "user.status_changed"
+  | "rbac.updated";
+
+export interface CacheInvalidationEvent {
+  event_id: string;
+  type: InventoryMutationEventType;
+  entity_id: string;
+  invalidated_keys: string[];
+  version: number;
+  updated_at: string;
+  occurred_at: string;
+}
+
+export class InventoryError extends Error {
+  public readonly code: string;
+  public readonly statusCode: number;
+
+  constructor(code: string, message: string, statusCode = 400) {
+    super(message);
+    this.name = "InventoryError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}

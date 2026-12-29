@@ -1,0 +1,502 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import type {
+  InventoryDocumentRecord,
+  OrderRecord,
+  PublicProduct,
+  RoleKey,
+} from "@connector-platform/inventory";
+
+type PwaRole = "OWNER" | "WAREHOUSE_MANAGER" | "SALES";
+type TabId = "home" | "orders" | "slips" | "nxt" | "lookup";
+
+function fmtMoney(v: number): string {
+  return v.toLocaleString("vi-VN") + " đ";
+}
+
+export function PwaMobileApp() {
+  const [role, setRole] = useState<PwaRole>("OWNER");
+  const [tab, setTab] = useState<TabId>("home");
+  const [skuSearch, setSkuSearch] = useState("");
+  const [debouncedSku, setDebouncedSku] = useState("");
+  const [ownerOrderFilter, setOwnerOrderFilter] = useState<"TODAY" | "NEW" | "UNDELIVERED" | "UNPAID">("TODAY");
+  const [ownerSlipFilter, setOwnerSlipFilter] = useState<"ALL" | "IN" | "OUT">("ALL");
+  const [whOrderFilter, setWhOrderFilter] = useState<"NO_SLIP" | "NOT_DELIVERED">("NO_SLIP");
+  const [whSlipFilter, setWhSlipFilter] = useState<"OUT" | "IN">("OUT");
+  const [saleOrderFilter, setSaleOrderFilter] = useState<"NO_SLIP" | "UNDELIVERED" | "UNPAID">("NO_SLIP");
+
+  const [products, setProducts] = useState<PublicProduct[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [inbound, setInbound] = useState<InventoryDocumentRecord[]>([]);
+  const [outbound, setOutbound] = useState<InventoryDocumentRecord[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const today = "2026-12-29";
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSku(skuSearch), 250);
+    return () => clearTimeout(t);
+  }, [skuSearch]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 2400);
+  }, []);
+
+  const apiRole: RoleKey = role;
+
+  const loadData = useCallback(async () => {
+    try {
+      const headers = { "x-inventory-role": apiRole, "content-type": "application/json" };
+      const [prodRes, ordRes] = await Promise.all([
+        fetch("/api/inventory/products", { headers }).then((r) => r.json()),
+        fetch("/api/inventory/orders", { headers }).then((r) => r.json()),
+      ]);
+      setProducts((prodRes.data ?? []) as PublicProduct[]);
+      setOrders((ordRes.data ?? []) as OrderRecord[]);
+
+      if (role !== "SALES") {
+        const [inRes, outRes] = await Promise.all([
+          fetch("/api/inventory/inbound", { headers }).then((r) => r.json()),
+          fetch("/api/inventory/outbound", { headers }).then((r) => r.json()),
+        ]);
+        setInbound((inRes.data ?? []) as InventoryDocumentRecord[]);
+        setOutbound((outRes.data ?? []) as InventoryDocumentRecord[]);
+      } else {
+        setInbound([]);
+        setOutbound([]);
+      }
+    } catch {
+      showToast("Không thể tải dữ liệu PWA.");
+    }
+  }, [apiRole, role, showToast]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const allSlips = useMemo(() => {
+    const merged = [
+      ...outbound.map((d) => ({ kind: "OUT" as const, doc: d })),
+      ...inbound.map((d) => ({ kind: "IN" as const, doc: d })),
+    ];
+    // Always pin unconfirmed slips to the top (TC-PWA-01)
+    return merged.sort(
+      (a, b) => Number(a.doc.doc_status === "CONFIRMED") - Number(b.doc.doc_status === "CONFIRMED"),
+    );
+  }, [inbound, outbound]);
+
+  const filteredProducts = useMemo(() => {
+    const q = debouncedSku.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        p.sku_code.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.color_name.toLowerCase().includes(q),
+    );
+  }, [debouncedSku, products]);
+
+  const confirmSlip = async (kind: "IN" | "OUT", doc: InventoryDocumentRecord) => {
+    const endpoint = kind === "IN" ? `/api/inventory/inbound/${doc.id}/confirm` : `/api/inventory/outbound/${doc.id}/confirm`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "x-inventory-role": apiRole, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      showToast(json.error?.message ?? "Không thể xác nhận phiếu.");
+      return;
+    }
+    showToast(`Đã xác nhận phiếu ${doc.document_no}`);
+    await loadData();
+  };
+
+  const createOutboundForOrder = async (order: OrderRecord) => {
+    const firstItem = order.items[0];
+    if (!firstItem) return;
+    const res = await fetch("/api/inventory/outbound", {
+      method: "POST",
+      headers: { "x-inventory-role": apiRole, "content-type": "application/json" },
+      body: JSON.stringify({
+        outbound_reason: "SALE",
+        ref_order_code: order.order_no,
+        receiver_name: order.customer_name,
+        items: [{ product_id: firstItem.product_id, qty: firstItem.qty, note: "Cắt hàng từ PWA" }],
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      showToast(json.error?.message ?? "Lỗi tạo phiếu xuất");
+      return;
+    }
+    showToast(`Đã tạo phiếu xuất ${json.data.document_no} cho ${order.order_no}`);
+    await loadData();
+  };
+
+  const renderSkuLookup = (title: string, showAvailableOnly = false) => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="card" style={{ padding: 12 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>{title}</div>
+        <input
+          className="input"
+          value={skuSearch}
+          onChange={(e) => setSkuSearch(e.target.value)}
+          placeholder="Nhập mã SKU, tên vải hoặc màu..."
+        />
+      </div>
+      {filteredProducts.map((p) => {
+        const available = Math.max(0, +(p.on_hand_qty - p.reserved_qty).toFixed(2));
+        return (
+          <div key={p.id} className="card" style={{ padding: 12, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <div style={{ width: 38, height: 38, borderRadius: 10, background: p.color_hex, border: "1px solid #cbd5e1", flexShrink: 0 }} />
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <span style={{ fontWeight: 800, color: "#1e3a8a", fontFamily: "monospace", fontSize: 12.5 }}>{p.sku_code}</span>
+                  {p.width_cm && <span className="badge badge-sky">{p.width_cm}cm</span>}
+                  <span className="badge">{p.color_name}</span>
+                </div>
+                <div style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</div>
+                <div style={{ fontSize: 11, color: "#64748b" }}>{p.pack_spec} • Vị trí: {p.location_code ?? "DEFAULT"}</div>
+              </div>
+            </div>
+            <div style={{ textAlign: "right", flexShrink: 0 }}>
+              <div style={{ fontSize: 10, fontWeight: 700, color: "#64748b", textTransform: "uppercase" }}>
+                {showAvailableOnly ? "Tồn khả dụng" : "Tồn kho"}
+              </div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: "#047857" }}>
+                {showAvailableOnly ? available : p.on_hand_qty} <span style={{ fontSize: 12 }}>{p.unit}</span>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const renderCompactXnt = () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="card" style={{ padding: 12 }}>
+        <div style={{ fontWeight: 700 }}>XNT rút gọn</div>
+        <div style={{ fontSize: 11.5, color: "#64748b" }}>Mã SP • SL tồn thực tế • SL chờ giao</div>
+      </div>
+      <div className="card-table">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Mã SP</th>
+              <th className="num">Tồn kho</th>
+              <th className="num" style={{ color: "#b45309" }}>SL chờ giao</th>
+            </tr>
+          </thead>
+          <tbody>
+            {products.map((p) => (
+              <tr key={p.id}>
+                <td>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className="swatch" style={{ background: p.color_hex }} />
+                    <span style={{ fontWeight: 700, fontFamily: "monospace", color: "#1e3a8a" }}>{p.sku_code}</span>
+                  </div>
+                </td>
+                <td className="num" style={{ fontWeight: 700 }}>{p.on_hand_qty} {p.unit}</td>
+                <td className="num" style={{ fontWeight: 800, color: "#b45309" }}>{p.reserved_qty} {p.unit}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
+  const renderSlips = (isOwner: boolean) => {
+    const activeFilter = isOwner ? ownerSlipFilter : whSlipFilter;
+    const list = allSlips.filter((s) => (activeFilter === "ALL" ? true : s.kind === activeFilter));
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+          {isOwner && <button className={`chip ${activeFilter === "ALL" ? "active" : ""}`} onClick={() => setOwnerSlipFilter("ALL")}>Tất cả</button>}
+          <button className={`chip ${activeFilter === "OUT" ? "active" : ""}`} onClick={() => (isOwner ? setOwnerSlipFilter("OUT") : setWhSlipFilter("OUT"))}>Phiếu xuất (Cắt hàng)</button>
+          <button className={`chip ${activeFilter === "IN" ? "active" : ""}`} onClick={() => (isOwner ? setOwnerSlipFilter("IN") : setWhSlipFilter("IN"))}>Phiếu nhập</button>
+        </div>
+        {list.map(({ kind, doc }) => {
+          const confirmed = doc.doc_status === "CONFIRMED";
+          return (
+            <div key={doc.id} className="card" style={{ padding: 12, borderColor: confirmed ? "#e2e8f0" : "#fcd34d" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <span className={`badge ${kind === "IN" ? "badge-emerald" : "badge-rose"}`}>{kind === "IN" ? "NHẬP" : "XUẤT"}</span>
+                  <span style={{ fontWeight: 800, fontFamily: "monospace" }}>{doc.document_no}</span>
+                </div>
+                <span className={`badge ${confirmed ? "badge-emerald" : "badge-amber"}`}>{confirmed ? "Đã xác nhận" : "Chờ xác nhận"}</span>
+              </div>
+              <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 6 }}>
+                {doc.items.map((i) => `${i.sku_code} • ${i.qty}${i.unit}`).join(", ")}
+              </div>
+              <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 3 }}>
+                {doc.ref_order_code ?? doc.supplier_code ?? "—"} • {doc.receiver_name ?? doc.supplier_name ?? "—"} • {doc.doc_date}
+              </div>
+              {!confirmed && (
+                <button className="btn btn-primary" style={{ width: "100%", marginTop: 8, minHeight: 44 }} onClick={() => confirmSlip(kind, doc)}>
+                  {kind === "IN" ? "Xác nhận nhập kho" : "Xác nhận xuất kho / Cắt hàng"}
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const navItems: Array<{ id: TabId; icon: string; label: string }> =
+    role === "OWNER"
+      ? [
+          { id: "home", icon: "🏠", label: "Tổng quan" },
+          { id: "orders", icon: "📦", label: "Đơn hàng" },
+          { id: "slips", icon: "📋", label: "Phiếu" },
+          { id: "nxt", icon: "📊", label: "XNT" },
+        ]
+      : role === "WAREHOUSE_MANAGER"
+        ? [
+            { id: "home", icon: "🏠", label: "Cần làm" },
+            { id: "orders", icon: "📦", label: "Đơn hàng" },
+            { id: "nxt", icon: "📊", label: "XNT" },
+            { id: "lookup", icon: "🔍", label: "Tra SKU" },
+          ]
+        : [
+            { id: "home", icon: "🔍", label: "Tra cứu" },
+            { id: "orders", icon: "📦", label: "Đơn hàng" },
+          ];
+
+  const subtitle =
+    role === "OWNER"
+      ? "Chủ doanh nghiệp — Giám sát & duyệt nhanh"
+      : role === "WAREHOUSE_MANAGER"
+        ? "Kho — Cắt hàng, xác nhận phiếu & tra SKU"
+        : "Sale — Theo dõi đơn & tra tồn khả dụng";
+
+  return (
+    <div className="pwa-outer">
+      <div className="pwa-frame">
+        <header className="pwa-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(255,255,255,0.18)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 12 }}>BA</div>
+            <div>
+              <div style={{ fontWeight: 800, fontSize: 14 }}>Kho Bình An (PWA)</div>
+              <div style={{ fontSize: 11, opacity: 0.85 }}>{subtitle}</div>
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <select
+              aria-label="Chọn vai trò PWA"
+              value={role}
+              onChange={(e) => {
+                setRole(e.target.value as PwaRole);
+                setTab("home");
+                setSkuSearch("");
+              }}
+              style={{ background: "rgba(255,255,255,0.18)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 8, padding: "5px 8px", fontSize: 12, fontWeight: 700 }}
+            >
+              <option value="OWNER" style={{ color: "#0f172a" }}>Chủ DN</option>
+              <option value="WAREHOUSE_MANAGER" style={{ color: "#0f172a" }}>Kho</option>
+              <option value="SALES" style={{ color: "#0f172a" }}>Sale</option>
+            </select>
+            <Link href="/" style={{ color: "#fff", fontSize: 11, textDecoration: "underline" }}>Web</Link>
+          </div>
+        </header>
+
+        <main className="pwa-main">
+          {/* OWNER */}
+          {role === "OWNER" && tab === "home" && (
+            <>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <button className="card" style={{ textAlign: "left", cursor: "pointer" }} onClick={() => { setOwnerOrderFilter("TODAY"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#64748b" }}>Đơn hôm nay</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#1e3a8a" }}>{orders.filter((o) => o.order_date === today).length}</div>
+                </button>
+                <button className="card" style={{ textAlign: "left", cursor: "pointer" }} onClick={() => { setOwnerOrderFilter("NEW"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#64748b" }}>Đơn mới</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#4338ca" }}>{orders.filter((o) => o.order_status === "NEW").length}</div>
+                </button>
+                <button className="card" style={{ textAlign: "left", cursor: "pointer" }} onClick={() => { setOwnerOrderFilter("UNDELIVERED"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#64748b" }}>Chưa giao</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#b45309" }}>{orders.filter((o) => o.fulfillment_status !== "DELIVERED").length}</div>
+                </button>
+                <button className="card" style={{ textAlign: "left", cursor: "pointer" }} onClick={() => { setOwnerOrderFilter("UNPAID"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#64748b" }}>Chưa thanh toán</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#be123c" }}>{orders.filter((o) => o.payment_status !== "PAID" && o.payment_status !== "REFUNDED").length}</div>
+                </button>
+              </div>
+
+              <div className="card" style={{ background: "#fffbeb", borderColor: "#fde68a", padding: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                  <strong style={{ fontSize: 12.5, color: "#92400e" }}>Phiếu chưa xác nhận ({allSlips.filter((s) => s.doc.doc_status !== "CONFIRMED").length})</strong>
+                  <button className="code-link" style={{ fontSize: 11.5 }} onClick={() => setTab("slips")}>Xem tất cả</button>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {allSlips.filter((s) => s.doc.doc_status !== "CONFIRMED").slice(0, 3).map(({ kind, doc }) => (
+                    <div key={doc.id} style={{ background: "#fff", padding: 10, borderRadius: 10, border: "1px solid #fde68a", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div>
+                        <span className={`badge ${kind === "IN" ? "badge-emerald" : "badge-rose"}`}>{kind === "IN" ? "NHẬP" : "XUẤT"}</span>{" "}
+                        <strong style={{ fontFamily: "monospace", fontSize: 12 }}>{doc.document_no}</strong>
+                        <div style={{ fontSize: 11.5, color: "#475569" }}>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</div>
+                      </div>
+                      <button className="btn btn-primary btn-sm" onClick={() => confirmSlip(kind, doc)}>Xác nhận</button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {renderSkuLookup("Tra cứu nhanh tồn kho & màu")}
+            </>
+          )}
+
+          {role === "OWNER" && tab === "orders" && (
+            <>
+              <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+                {([
+                  { k: "TODAY", l: "Hôm nay" },
+                  { k: "NEW", l: "Đơn mới" },
+                  { k: "UNDELIVERED", l: "Chưa giao" },
+                  { k: "UNPAID", l: "Chưa TT" },
+                ] as const).map((f) => (
+                  <button key={f.k} className={`chip ${ownerOrderFilter === f.k ? "active" : ""}`} onClick={() => setOwnerOrderFilter(f.k)}>{f.l}</button>
+                ))}
+              </div>
+              {orders
+                .filter((o) => {
+                  if (ownerOrderFilter === "TODAY") return o.order_date === today;
+                  if (ownerOrderFilter === "NEW") return o.order_status === "NEW";
+                  if (ownerOrderFilter === "UNDELIVERED") return o.fulfillment_status !== "DELIVERED";
+                  return o.payment_status !== "PAID" && o.payment_status !== "REFUNDED";
+                })
+                .map((o) => (
+                  <div key={o.id} className="card" style={{ padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong style={{ color: "#1e3a8a", fontFamily: "monospace" }}>{o.order_no}</strong>
+                      <strong>{fmtMoney(o.total_amount)}</strong>
+                    </div>
+                    <div style={{ fontWeight: 600, marginTop: 4 }}>{o.customer_name}</div>
+                    <div style={{ fontSize: 12, color: "#64748b" }}>{o.customer_phone} • {o.order_date}</div>
+                  </div>
+                ))}
+            </>
+          )}
+
+          {role === "OWNER" && tab === "slips" && renderSlips(true)}
+          {role === "OWNER" && tab === "nxt" && renderCompactXnt()}
+
+          {/* WAREHOUSE */}
+          {role === "WAREHOUSE_MANAGER" && tab === "home" && (
+            <>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <button className="card" style={{ textAlign: "left", background: "#fff1f2", borderColor: "#fecdd3", cursor: "pointer" }} onClick={() => { setWhOrderFilter("NO_SLIP"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#be123c", fontWeight: 700 }}>Đơn mới chưa tạo phiếu</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#9f1239" }}>{orders.filter((o) => o.order_status === "NEW" && !o.has_outbound).length}</div>
+                </button>
+                <button className="card" style={{ textAlign: "left", background: "#fffbeb", borderColor: "#fde68a", cursor: "pointer" }} onClick={() => { setWhOrderFilter("NOT_DELIVERED"); setTab("orders"); }}>
+                  <div style={{ fontSize: 11.5, color: "#b45309", fontWeight: 700 }}>Đã xuất chưa đi giao</div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: "#92400e" }}>{orders.filter((o) => o.has_outbound && o.fulfillment_status !== "DELIVERED").length}</div>
+                </button>
+              </div>
+              <div style={{ fontWeight: 700, fontSize: 12.5 }}>Cần xác nhận cắt hàng / nhập kho ngay</div>
+              {renderSlips(false)}
+            </>
+          )}
+
+          {role === "WAREHOUSE_MANAGER" && tab === "orders" && (
+            <>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button className={`chip ${whOrderFilter === "NO_SLIP" ? "active" : ""}`} onClick={() => setWhOrderFilter("NO_SLIP")}>Đơn mới chưa tạo phiếu</button>
+                <button className={`chip ${whOrderFilter === "NOT_DELIVERED" ? "active" : ""}`} onClick={() => setWhOrderFilter("NOT_DELIVERED")}>Đã xuất chưa đi giao</button>
+              </div>
+              {orders
+                .filter((o) => (whOrderFilter === "NO_SLIP" ? o.order_status === "NEW" && !o.has_outbound : o.has_outbound && o.fulfillment_status !== "DELIVERED"))
+                .map((o) => (
+                  <div key={o.id} className="card" style={{ padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong style={{ color: "#1e3a8a", fontFamily: "monospace" }}>{o.order_no}</strong>
+                      <span style={{ fontSize: 11.5, color: "#64748b" }}>{o.order_date}</span>
+                    </div>
+                    <div style={{ fontWeight: 600, marginTop: 4 }}>{o.customer_name}</div>
+                    <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>{o.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</div>
+                    {!o.has_outbound ? (
+                      <button className="btn btn-emerald" style={{ width: "100%", marginTop: 8, minHeight: 44 }} onClick={() => createOutboundForOrder(o)}>
+                        + Tạo phiếu xuất kho
+                      </button>
+                    ) : (
+                      <span className="badge badge-amber" style={{ marginTop: 8 }}>Chờ giao hàng</span>
+                    )}
+                  </div>
+                ))}
+            </>
+          )}
+
+          {role === "WAREHOUSE_MANAGER" && tab === "nxt" && renderCompactXnt()}
+          {role === "WAREHOUSE_MANAGER" && tab === "lookup" && renderSkuLookup("Tra cứu theo mã SP / tên để kiểm tra tồn SKU")}
+
+          {/* SALES */}
+          {role === "SALES" && tab === "home" && (
+            <>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+                <button className="card" style={{ padding: 10, textAlign: "center", cursor: "pointer" }} onClick={() => { setSaleOrderFilter("NO_SLIP"); setTab("orders"); }}>
+                  <div style={{ fontSize: 10.5, color: "#64748b" }}>Chưa tạo PX</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: "#4338ca" }}>{orders.filter((o) => o.order_status === "NEW" && !o.has_outbound).length}</div>
+                </button>
+                <button className="card" style={{ padding: 10, textAlign: "center", cursor: "pointer" }} onClick={() => { setSaleOrderFilter("UNDELIVERED"); setTab("orders"); }}>
+                  <div style={{ fontSize: 10.5, color: "#64748b" }}>Chưa giao</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: "#b45309" }}>{orders.filter((o) => o.fulfillment_status !== "DELIVERED").length}</div>
+                </button>
+                <button className="card" style={{ padding: 10, textAlign: "center", cursor: "pointer" }} onClick={() => { setSaleOrderFilter("UNPAID"); setTab("orders"); }}>
+                  <div style={{ fontSize: 10.5, color: "#64748b" }}>Chưa TT</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: "#be123c" }}>{orders.filter((o) => o.payment_status !== "PAID" && o.payment_status !== "REFUNDED").length}</div>
+                </button>
+              </div>
+              {renderSkuLookup("Tra cứu sản phẩm, màu & tồn khả dụng (Ẩn giá vốn)", true)}
+            </>
+          )}
+
+          {role === "SALES" && tab === "orders" && (
+            <>
+              <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+                <button className={`chip ${saleOrderFilter === "NO_SLIP" ? "active" : ""}`} onClick={() => setSaleOrderFilter("NO_SLIP")}>Đơn mới chưa tạo PX</button>
+                <button className={`chip ${saleOrderFilter === "UNDELIVERED" ? "active" : ""}`} onClick={() => setSaleOrderFilter("UNDELIVERED")}>Đơn chưa giao</button>
+                <button className={`chip ${saleOrderFilter === "UNPAID" ? "active" : ""}`} onClick={() => setSaleOrderFilter("UNPAID")}>Đơn chưa thanh toán</button>
+              </div>
+              {orders
+                .filter((o) => {
+                  if (saleOrderFilter === "NO_SLIP") return o.order_status === "NEW" && !o.has_outbound;
+                  if (saleOrderFilter === "UNDELIVERED") return o.fulfillment_status !== "DELIVERED";
+                  return o.payment_status !== "PAID" && o.payment_status !== "REFUNDED";
+                })
+                .map((o) => (
+                  <div key={o.id} className="card" style={{ padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong style={{ color: "#1e3a8a", fontFamily: "monospace" }}>{o.order_no}</strong>
+                      <strong>{fmtMoney(o.total_amount)}</strong>
+                    </div>
+                    <div style={{ fontWeight: 600, marginTop: 4 }}>{o.customer_name}</div>
+                    <div style={{ fontSize: 12, color: "#64748b" }}>{o.customer_phone} • {o.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</div>
+                  </div>
+                ))}
+            </>
+          )}
+        </main>
+
+        <nav className="pwa-bottom-nav">
+          {navItems.map((it) => (
+            <button key={it.id} className={`pwa-tab ${tab === it.id ? "active" : ""}`} onClick={() => setTab(it.id)}>
+              <span style={{ fontSize: 18 }}>{it.icon}</span>
+              <span>{it.label}</span>
+            </button>
+          ))}
+        </nav>
+      </div>
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

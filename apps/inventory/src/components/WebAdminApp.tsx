@@ -1,0 +1,1490 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import type {
+  InventoryDocumentRecord,
+  NxtRow,
+  NxtRowFull,
+  OrderRecord,
+  PermissionCode,
+  PublicProduct,
+  RoleKey,
+  StaffUser,
+} from "@connector-platform/inventory";
+
+type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "users";
+type Lang = "vi" | "en";
+
+interface RbacMetadataPayload {
+  roles: Array<{ key: RoleKey; labelVi: string; labelEn: string }>;
+  permissions: Array<{ code: PermissionCode; group: string; descVi: string; descEn: string }>;
+  role_permissions: Record<RoleKey, PermissionCode[]>;
+  users: StaffUser[];
+}
+
+const ROLE_OPTIONS: Array<{ key: RoleKey; vi: string; en: string }> = [
+  { key: "OWNER", vi: "Chủ doanh nghiệp", en: "Owner" },
+  { key: "ACCOUNTANT", vi: "Kế toán", en: "Accountant" },
+  { key: "WAREHOUSE_MANAGER", vi: "Quản lý kho", en: "Warehouse Manager" },
+  { key: "WAREHOUSE_STAFF", vi: "Nhân viên kho", en: "Warehouse Staff" },
+  { key: "SALES", vi: "Nhân viên bán hàng", en: "Sales" },
+];
+
+function fmtMoney(v: number | undefined | null, lang: Lang): string {
+  if (typeof v !== "number") return "";
+  return v.toLocaleString(lang === "vi" ? "vi-VN" : "en-US") + (lang === "vi" ? " đ" : " VND");
+}
+
+function useDebouncedValue<T>(value: T, delayMs = 250): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(id);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+export function WebAdminApp() {
+  const [role, setRole] = useState<RoleKey>("OWNER");
+  const [lang, setLang] = useState<Lang>("vi");
+  const [section, setSection] = useState<Section>("nxt");
+  const [perms, setPerms] = useState<Set<PermissionCode>>(new Set());
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Data states
+  const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
+  const [products, setProducts] = useState<PublicProduct[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [inboundList, setInboundList] = useState<InventoryDocumentRecord[]>([]);
+  const [outboundList, setOutboundList] = useState<InventoryDocumentRecord[]>([]);
+  const [rbacMeta, setRbacMeta] = useState<RbacMetadataPayload | null>(null);
+
+  // Selected detail views
+  const [selectedOrderNo, setSelectedOrderNo] = useState<string | null>(null);
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [usersTab, setUsersTab] = useState<"list" | "matrix">("list");
+
+  // Filters
+  const [nxtFilter, setNxtFilter] = useState({ skuQ: "", orderQ: "", from: "2026-12-01", to: "2026-12-31" });
+  const [orderFilter, setOrderFilter] = useState({ q: "", orderStatus: "", fulfillmentStatus: "", paymentStatus: "", from: "", to: "" });
+  const [productFilter, setProductFilter] = useState({ q: "", itemType: "" });
+  const [inboundFilter, setInboundFilter] = useState({ q: "", status: "", from: "", to: "" });
+  const [outboundFilter, setOutboundFilter] = useState({ q: "", reason: "", status: "", from: "", to: "" });
+
+  // Modals
+  const [showOrderModal, setShowOrderModal] = useState(false);
+  const [orderSkuSearch, setOrderSkuSearch] = useState("");
+  const debouncedOrderSku = useDebouncedValue(orderSkuSearch, 250);
+  const [orderForm, setOrderForm] = useState({
+    customer_name: "Màn Cửa Ngọc Diễm - Cần Thơ",
+    customer_phone: "0942454939",
+    delivery_address: "Cần Thơ",
+    salesperson_name: "NGUYỄN NGỌC ANH TUẤN",
+    bank_account_info: "5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng",
+    product_id: "prod-ba01-1-280",
+    pack_spec: "K32",
+    sets_qty: 0,
+    qty: 26.5,
+    unit_price: 68000,
+    discount_pct: 0,
+    vat_pct: 0,
+    shipping_fee: 0,
+  });
+
+  const [showProductModal, setShowProductModal] = useState(false);
+  const [productForm, setProductForm] = useState({
+    sku_code: "",
+    width_cm: "320",
+    raw_spec_label: "",
+    name: "",
+    item_type: "FABRIC" as "FABRIC" | "ACCESSORY" | "SERVICE",
+    pack_spec: "Cây 50m",
+    unit: "m",
+    location_code: "",
+    default_cost: 95000,
+    sale_price: 130000,
+    on_hand_qty: 0,
+  });
+
+  const [showInboundModal, setShowInboundModal] = useState(false);
+  const [inboundForm, setInboundForm] = useState({
+    doc_date: "2026-12-29",
+    supplier_code: "NCC-01",
+    product_id: "prod-ba01-1-280",
+    qty: 50,
+    unit_cost: 85000,
+    is_leftover_return: false,
+    note: "",
+  });
+
+  const [showOutboundModal, setShowOutboundModal] = useState(false);
+  const [outboundForm, setOutboundForm] = useState({
+    doc_date: "2026-12-29",
+    outbound_reason: "SALE" as "SALE" | "SAMPLE" | "PRODUCTION" | "RETURN_SUPPLIER" | "DISPOSAL",
+    ref_order_code: "DH-2026-005",
+    receiver_name: "Màn Cửa Ngọc Diễm",
+    product_id: "prod-ba01-1-280",
+    qty: 10,
+    note: "",
+  });
+
+  const [refundTarget, setRefundTarget] = useState<OrderRecord | null>(null);
+  const [refundForm, setRefundForm] = useState({ amount: 0, method: "BANK_TRANSFER" as "BANK_TRANSFER" | "CASH", transaction_ref: "VCB-20261229-001", note: "" });
+
+  const [slipPreview, setSlipPreview] = useState<
+    | { kind: "PROVISIONAL"; order: OrderRecord; fileBase: string }
+    | { kind: "INBOUND" | "OUTBOUND"; doc: InventoryDocumentRecord; fileBase: string }
+    | null
+  >(null);
+
+  const [showUserModal, setShowUserModal] = useState(false);
+  const [userForm, setUserForm] = useState({ full_name: "", account_identifier: "", role: "SALES" as RoleKey });
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
+  }, []);
+
+  const apiFetch = useCallback(
+    async <T,>(url: string, init?: RequestInit): Promise<T> => {
+      const res = await fetch(url, {
+        ...init,
+        headers: {
+          "content-type": "application/json",
+          "x-inventory-role": role,
+          ...(init?.headers ?? {}),
+        },
+      });
+      const json = (await res.json()) as { data?: T; error?: { code: string; message: string } };
+      if (!res.ok) {
+        throw new Error(json.error?.message || `HTTP ${res.status}`);
+      }
+      return json.data as T;
+    },
+    [role],
+  );
+
+  const canSeeCost = perms.has("nxt.view_cost");
+
+  const refreshData = useCallback(async () => {
+    try {
+      const permRes = await apiFetch<{ permissions: PermissionCode[] }>("/api/inventory/permissions");
+      const permSet = new Set(permRes.permissions);
+      setPerms(permSet);
+
+      if (permSet.has("products.view")) {
+        const qs = new URLSearchParams();
+        if (productFilter.q) qs.set("q", productFilter.q);
+        if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
+        setProducts(await apiFetch<PublicProduct[]>(`/api/inventory/products?${qs.toString()}`));
+      } else {
+        setProducts([]);
+      }
+
+      if (permSet.has("nxt.view_qty")) {
+        const qs = new URLSearchParams();
+        if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
+        if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
+        if (nxtFilter.from) qs.set("from", nxtFilter.from);
+        if (nxtFilter.to) qs.set("to", nxtFilter.to);
+        setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
+      } else {
+        setNxtRows([]);
+      }
+
+      if (permSet.has("orders.view")) {
+        const qs = new URLSearchParams();
+        if (orderFilter.q) qs.set("q", orderFilter.q);
+        if (orderFilter.orderStatus) qs.set("order_status", orderFilter.orderStatus);
+        if (orderFilter.fulfillmentStatus) qs.set("fulfillment_status", orderFilter.fulfillmentStatus);
+        if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
+        if (orderFilter.from) qs.set("from", orderFilter.from);
+        if (orderFilter.to) qs.set("to", orderFilter.to);
+        setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
+      } else {
+        setOrders([]);
+      }
+
+      if (permSet.has("inbound.view")) {
+        const qs = new URLSearchParams();
+        if (inboundFilter.q) qs.set("q", inboundFilter.q);
+        if (inboundFilter.status) qs.set("status", inboundFilter.status);
+        if (inboundFilter.from) qs.set("from", inboundFilter.from);
+        if (inboundFilter.to) qs.set("to", inboundFilter.to);
+        setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
+      } else {
+        setInboundList([]);
+      }
+
+      if (permSet.has("outbound.view")) {
+        const qs = new URLSearchParams();
+        if (outboundFilter.q) qs.set("q", outboundFilter.q);
+        if (outboundFilter.reason) qs.set("reason", outboundFilter.reason);
+        if (outboundFilter.status) qs.set("status", outboundFilter.status);
+        if (outboundFilter.from) qs.set("from", outboundFilter.from);
+        if (outboundFilter.to) qs.set("to", outboundFilter.to);
+        setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
+      } else {
+        setOutboundList([]);
+      }
+
+      if (permSet.has("users.manage")) {
+        setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
+      } else {
+        setRbacMeta(null);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
+    }
+  }, [apiFetch, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
+
+  useEffect(() => {
+    void refreshData();
+  }, [refreshData]);
+
+  const filteredOrderProducts = useMemo(() => {
+    const q = debouncedOrderSku.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        p.sku_code.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.color_name.toLowerCase().includes(q),
+    );
+  }, [debouncedOrderSku, products]);
+
+  const selectedOrder = useMemo(
+    () => orders.find((o) => o.order_no === selectedOrderNo || o.id === selectedOrderNo) ?? null,
+    [orders, selectedOrderNo],
+  );
+
+  const selectedProduct = useMemo(
+    () => products.find((p) => p.id === selectedProductId || p.sku_code === selectedProductId) ?? null,
+    [products, selectedProductId],
+  );
+
+  const handleExportNxtCsv = async () => {
+    if (!perms.has("nxt.data_export")) {
+      showToast("Vai trò hiện tại không có quyền xuất CSV NXT (nxt.data_export).");
+      return;
+    }
+    const qs = new URLSearchParams();
+    if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
+    if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
+    if (nxtFilter.from) qs.set("from", nxtFilter.from);
+    if (nxtFilter.to) qs.set("to", nxtFilter.to);
+    const res = await fetch(`/api/inventory/nxt/export.csv?${qs.toString()}`, {
+      headers: { "x-inventory-role": role },
+    });
+    if (!res.ok) {
+      showToast("Không thể xuất CSV NXT.");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "nhap_xuat_ton_binh_an.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Đã xuất báo cáo NXT (CSV).");
+  };
+
+  const downloadSlipZaloPng = () => {
+    if (!slipPreview) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = 1080;
+    canvas.height = 720;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 6;
+    ctx.strokeRect(24, 24, canvas.width - 48, canvas.height - 48);
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 32px Inter, sans-serif";
+    const title =
+      slipPreview.kind === "PROVISIONAL"
+        ? "PHIẾU TẠM TÍNH — XƯỞNG KHO BÌNH AN"
+        : slipPreview.kind === "INBOUND"
+          ? "PHIẾU NHẬP KHO — XƯỞNG KHO BÌNH AN"
+          : "PHIẾU XUẤT KHO — XƯỞNG KHO BÌNH AN";
+    ctx.fillText(title, 56, 92);
+    ctx.font = "600 22px Inter, sans-serif";
+    ctx.fillStyle = "#334155";
+    const code = slipPreview.kind === "PROVISIONAL" ? slipPreview.order.order_no : slipPreview.doc.document_no;
+    ctx.fillText(`Số phiếu: ${code}  |  File: ${slipPreview.fileBase}.png`, 56, 138);
+    const link = document.createElement("a");
+    link.download = `${slipPreview.fileBase}.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+    showToast(`Đã tải ảnh Zalo: ${slipPreview.fileBase}.png`);
+  };
+
+  const handleCreateOrder = async () => {
+    try {
+      await apiFetch("/api/inventory/orders", {
+        method: "POST",
+        body: JSON.stringify({
+          customer_name: orderForm.customer_name,
+          customer_phone: orderForm.customer_phone,
+          delivery_address: orderForm.delivery_address,
+          salesperson_name: orderForm.salesperson_name,
+          bank_account_info: orderForm.bank_account_info,
+          discount_pct: Number(orderForm.discount_pct || 0),
+          vat_pct: Number(orderForm.vat_pct || 0),
+          shipping_fee: Number(orderForm.shipping_fee || 0),
+          items: [
+            {
+              product_id: orderForm.product_id,
+              pack_spec: orderForm.pack_spec,
+              sets_qty: Number(orderForm.sets_qty || 0),
+              qty: Number(orderForm.qty || 1),
+              unit_price: Number(orderForm.unit_price || 0),
+            },
+          ],
+        }),
+      });
+      setShowOrderModal(false);
+      showToast("Đã tạo đơn hàng & lưu snapshot giá/quy cách.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tạo đơn");
+    }
+  };
+
+  const handleCreateProduct = async () => {
+    try {
+      await apiFetch("/api/inventory/products", {
+        method: "POST",
+        body: JSON.stringify({
+          sku_code: productForm.sku_code,
+          width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
+          raw_spec_label: productForm.raw_spec_label || null,
+          name: productForm.name,
+          item_type: productForm.item_type,
+          pack_spec: productForm.pack_spec,
+          unit: productForm.unit,
+          location_code: productForm.location_code || null,
+          default_cost: Number(productForm.default_cost || 0),
+          sale_price: Number(productForm.sale_price || 0),
+          on_hand_qty: Number(productForm.on_hand_qty || 0),
+        }),
+      });
+      setShowProductModal(false);
+      showToast("Đã thêm sản phẩm mới.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tạo sản phẩm");
+    }
+  };
+
+  const handleDeleteOrArchiveProduct = async (prod: PublicProduct) => {
+    try {
+      await apiFetch(`/api/inventory/products/${prod.id}`, { method: "DELETE" });
+      showToast(`Đã xóa sản phẩm ${prod.sku_code}.`);
+      await refreshData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Không thể xóa";
+      if (msg.includes("giao dịch") && perms.has("products.manage_approve")) {
+        await apiFetch(`/api/inventory/products/${prod.id}/archive`, {
+          method: "POST",
+          body: JSON.stringify({ reason: "Đã phát sinh giao dịch — chuyển Ngừng kinh doanh" }),
+        });
+        showToast(`${prod.sku_code} đã phát sinh giao dịch -> chuyển sang Ngừng kinh doanh (Archive).`);
+        await refreshData();
+      } else {
+        showToast(msg);
+      }
+    }
+  };
+
+  const handleCreateInbound = async () => {
+    try {
+      await apiFetch("/api/inventory/inbound", {
+        method: "POST",
+        body: JSON.stringify({
+          doc_date: inboundForm.doc_date,
+          supplier_code: inboundForm.is_leftover_return ? null : inboundForm.supplier_code,
+          is_leftover_return: inboundForm.is_leftover_return,
+          note: inboundForm.note || null,
+          items: [
+            {
+              product_id: inboundForm.product_id,
+              qty: Number(inboundForm.qty),
+              unit_cost: inboundForm.is_leftover_return ? null : Number(inboundForm.unit_cost),
+            },
+          ],
+        }),
+      });
+      setShowInboundModal(false);
+      showToast(
+        inboundForm.is_leftover_return
+          ? "Đã tạo phiếu nhập lại vải dư (áp dụng giá vốn mặc định của SKU)."
+          : "Đã tạo phiếu nhập kho (100% SL chứng từ NCC).",
+      );
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tạo phiếu nhập");
+    }
+  };
+
+  const handleConfirmInbound = async (docId: string) => {
+    try {
+      await apiFetch(`/api/inventory/inbound/${docId}/confirm`, { method: "POST" });
+      showToast("Đã xác nhận nhập kho, cập nhật tồn & giá vốn bình quân.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể xác nhận nhập kho");
+    }
+  };
+
+  const handleCreateOutbound = async () => {
+    try {
+      await apiFetch("/api/inventory/outbound", {
+        method: "POST",
+        body: JSON.stringify({
+          doc_date: outboundForm.doc_date,
+          outbound_reason: outboundForm.outbound_reason,
+          ref_order_code: outboundForm.ref_order_code || null,
+          receiver_name: outboundForm.receiver_name,
+          note: outboundForm.note || null,
+          items: [{ product_id: outboundForm.product_id, qty: Number(outboundForm.qty) }],
+        }),
+      });
+      setShowOutboundModal(false);
+      showToast("Đã tạo phiếu xuất kho.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tạo phiếu xuất");
+    }
+  };
+
+  const handleConfirmOutbound = async (docId: string) => {
+    try {
+      await apiFetch(`/api/inventory/outbound/${docId}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({ allow_overdraft: false }),
+      });
+      showToast("Đã xác nhận xuất kho & trừ tồn.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể xác nhận xuất kho");
+    }
+  };
+
+  const handleConfirmRefund = async () => {
+    if (!refundTarget) return;
+    try {
+      await apiFetch(`/api/inventory/orders/${refundTarget.id}/refund`, {
+        method: "POST",
+        body: JSON.stringify({
+          amount: Number(refundForm.amount),
+          method: refundForm.method,
+          transaction_ref: refundForm.transaction_ref,
+          note: refundForm.note || "Hoàn tiền đơn hàng",
+        }),
+      });
+      setRefundTarget(null);
+      showToast("Đã xác nhận hoàn tiền thành công.");
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể hoàn tiền");
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      {/* HEADER */}
+      <header className="top-header">
+        <div className="brand-group">
+          <div className="brand-logo">BA</div>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 15 }}>
+              {lang === "vi" ? "Xưởng Kho Bình An" : "Binh An Warehouse"}
+            </div>
+            <div style={{ fontSize: 11.5, color: "#64748b" }}>
+              {lang === "vi" ? "Web Admin v9 — Quản trị tồn kho & đơn hàng" : "Web Admin v9 — Inventory & Orders"}
+            </div>
+          </div>
+        </div>
+
+        <div className="header-controls">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, background: "#f1f5f9", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
+            <span style={{ color: "#64748b", fontWeight: 600 }}>{lang === "vi" ? "Vai trò:" : "Role:"}</span>
+            <select
+              aria-label="Vai trò xem trước"
+              value={role}
+              onChange={(e) => {
+                setRole(e.target.value as RoleKey);
+                setSelectedOrderNo(null);
+                setSelectedProductId(null);
+              }}
+              style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 8px", fontWeight: 700, background: "#fff" }}
+            >
+              {ROLE_OPTIONS.map((r) => (
+                <option key={r.key} value={r.key}>
+                  {lang === "vi" ? r.vi : r.en}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ display: "flex", background: "#f1f5f9", padding: 3, borderRadius: 8 }}>
+            <button onClick={() => setLang("vi")} className="btn btn-sm" style={{ background: lang === "vi" ? "#fff" : "transparent", color: lang === "vi" ? "#1e3a8a" : "#64748b" }}>VI</button>
+            <button onClick={() => setLang("en")} className="btn btn-sm" style={{ background: lang === "en" ? "#fff" : "transparent", color: lang === "en" ? "#1e3a8a" : "#64748b" }}>EN</button>
+          </div>
+
+          <Link href="/pwa" className="btn btn-outline btn-sm" style={{ textDecoration: "none" }}>
+            📱 PWA Mobile
+          </Link>
+
+          <button
+            className="btn btn-outline btn-sm"
+            onClick={async () => {
+              await apiFetch("/api/inventory/reset", { method: "POST" });
+              setSelectedOrderNo(null);
+              setSelectedProductId(null);
+              showToast("Đã khôi phục dữ liệu mẫu.");
+              await refreshData();
+            }}
+          >
+            {lang === "vi" ? "Khôi phục dữ liệu mẫu" : "Restore sample"}
+          </button>
+        </div>
+      </header>
+
+      <div className="body-layout">
+        {/* SIDEBAR */}
+        <aside className="sidebar">
+          {([
+            { id: "nxt", icon: "📊", vi: "Nhập – Xuất – Tồn", en: "In – Out – Balance" },
+            { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
+            { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
+            { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
+            { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
+            { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
+          ] as const).map((item) => (
+            <button
+              key={item.id}
+              onClick={() => {
+                setSection(item.id);
+                setSelectedOrderNo(null);
+                setSelectedProductId(null);
+              }}
+              className={`nav-btn ${section === item.id ? "active" : ""}`}
+            >
+              <span>{item.icon}</span>
+              <span>{lang === "vi" ? item.vi : item.en}</span>
+            </button>
+          ))}
+        </aside>
+
+        {/* MAIN CONTENT */}
+        <main className="main-area">
+          {/* 1. NXT — EXACT 13 COLUMNS (Web Admin v9) */}
+          {section === "nxt" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Nhập – Xuất – Tồn</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Báo cáo 13 cột chuẩn v9 theo SKU, quy cách, giá vốn và giá trị (ẩn giá vốn với Sale & NV kho).
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button
+                    className="btn btn-outline"
+                    onClick={() => setNxtFilter({ skuQ: "", orderQ: "", from: "", to: "" })}
+                  >
+                    Xóa bộ lọc
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    disabled={!perms.has("nxt.data_export")}
+                    title={perms.has("nxt.data_export") ? "" : "Thiếu quyền nxt.data_export"}
+                    onClick={handleExportNxtCsv}
+                  >
+                    Xuất dữ liệu (CSV)
+                  </button>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="filter-grid">
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Tìm theo SKU / tên sản phẩm</label>
+                    <input className="input" value={nxtFilter.skuQ} onChange={(e) => setNxtFilter((f) => ({ ...f, skuQ: e.target.value }))} placeholder="VD: BA01-1, BA02-12..." />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Tìm đơn hàng</label>
+                    <input className="input" value={nxtFilter.orderQ} onChange={(e) => setNxtFilter((f) => ({ ...f, orderQ: e.target.value }))} placeholder="VD: DH-2026-001" />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Từ ngày</label>
+                    <input type="date" className="input" value={nxtFilter.from} onChange={(e) => setNxtFilter((f) => ({ ...f, from: e.target.value }))} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Đến ngày</label>
+                    <input type="date" className="input" value={nxtFilter.to} onChange={(e) => setNxtFilter((f) => ({ ...f, to: e.target.value }))} />
+                  </div>
+                </div>
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã SP</th>
+                        <th>Tên sản phẩm</th>
+                        <th>Quy cách</th>
+                        <th>ĐVT chính</th>
+                        <th className="num">Giá vốn</th>
+                        <th className="num">SL đầu kỳ</th>
+                        <th className="num">Giá trị đầu kỳ</th>
+                        <th className="num" style={{ color: "#047857" }}>SL nhập</th>
+                        <th className="num" style={{ color: "#047857" }}>Giá trị nhập</th>
+                        <th className="num" style={{ color: "#be123c" }}>SL xuất</th>
+                        <th className="num" style={{ color: "#be123c" }}>Giá trị xuất</th>
+                        <th className="num">SL cuối kỳ</th>
+                        <th className="num">Giá trị cuối kỳ</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {nxtRows.map((r) => {
+                        const full = r as NxtRowFull;
+                        const hiddenSpan = <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>;
+                        return (
+                          <tr key={r.product_id}>
+                            <td>
+                              <button className="code-link" onClick={() => { setSection("products"); setSelectedProductId(r.product_id); }}>
+                                {r.sku_code}{r.width_cm ? ` (${r.width_cm}cm)` : ""}
+                              </button>
+                            </td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                <span className="swatch" style={{ background: r.color_hex }} />
+                                <span>{r.product_name}</span>
+                              </div>
+                            </td>
+                            <td>{r.pack_spec}</td>
+                            <td>{r.unit}</td>
+                            <td className="num">{canSeeCost && typeof full.unit_cost === "number" ? fmtMoney(full.unit_cost, lang) : hiddenSpan}</td>
+                            <td className="num">{r.opening_qty}</td>
+                            <td className="num">{canSeeCost && typeof full.opening_val === "number" ? fmtMoney(full.opening_val, lang) : hiddenSpan}</td>
+                            <td className="num" style={{ color: "#047857", fontWeight: 700 }}>+{r.inbound_qty}</td>
+                            <td className="num" style={{ color: "#047857" }}>{canSeeCost && typeof full.inbound_val === "number" ? fmtMoney(full.inbound_val, lang) : hiddenSpan}</td>
+                            <td className="num" style={{ color: "#be123c", fontWeight: 700 }}>-{r.outbound_qty}</td>
+                            <td className="num" style={{ color: "#be123c" }}>{canSeeCost && typeof full.outbound_val === "number" ? fmtMoney(full.outbound_val, lang) : hiddenSpan}</td>
+                            <td className="num" style={{ fontWeight: 800 }}>{r.closing_qty}</td>
+                            <td className="num" style={{ fontWeight: 700 }}>{canSeeCost && typeof full.closing_val === "number" ? fmtMoney(full.closing_val, lang) : hiddenSpan}</td>
+                          </tr>
+                        );
+                      })}
+                      {nxtRows.length === 0 && (
+                        <tr><td colSpan={13} style={{ textAlign: "center", padding: 32, color: "#94a3b8" }}>Không tìm thấy dữ liệu phù hợp.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2. ORDERS LIST & DETAIL */}
+          {section === "orders" && !selectedOrder && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <h2 style={{ margin: 0, fontSize: 20 }}>Đơn hàng</h2>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {perms.has("orders.create") && (
+                    <button className="btn btn-emerald" onClick={() => setShowOrderModal(true)}>+ Tạo đơn hàng</button>
+                  )}
+                  <button className="btn btn-outline" onClick={() => setOrderFilter({ q: "", orderStatus: "", fulfillmentStatus: "", paymentStatus: "", from: "", to: "" })}>
+                    Xóa bộ lọc
+                  </button>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="filter-grid">
+                  <input className="input" value={orderFilter.q} onChange={(e) => setOrderFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm theo mã đơn, tên KH, SĐT hoặc SKU..." />
+                  <select className="select" value={orderFilter.orderStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, orderStatus: e.target.value }))}>
+                    <option value="">Trạng thái đơn: Tất cả</option>
+                    {["NEW", "PROCESSING", "SHIPPING", "COMPLETED", "CANCELLED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <select className="select" value={orderFilter.fulfillmentStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, fulfillmentStatus: e.target.value }))}>
+                    <option value="">Vận chuyển: Tất cả</option>
+                    {["NOT_SHIPPED", "PICKING", "SHIPPING", "DELIVERED", "RETURNED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <select className="select" value={orderFilter.paymentStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, paymentStatus: e.target.value }))}>
+                    <option value="">Thanh toán: Tất cả</option>
+                    {["UNPAID", "PARTIAL", "PAID", "REFUND_PENDING", "REFUNDED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã đơn</th>
+                        <th>Khách hàng</th>
+                        <th>Số điện thoại</th>
+                        <th>Ngày đơn</th>
+                        <th>Trạng thái đơn</th>
+                        <th>Vận chuyển</th>
+                        <th>Thanh toán</th>
+                        <th className="num">Tổng thanh toán</th>
+                        <th className="num">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {orders.map((o) => {
+                        const canDirectDelete = o.order_status === "NEW" ? perms.has("orders.create") : perms.has("orders.cancel_approve");
+                        return (
+                          <tr key={o.id}>
+                            <td><button className="code-link" onClick={() => setSelectedOrderNo(o.order_no)}>{o.order_no}</button></td>
+                            <td style={{ fontWeight: 600 }}>{o.customer_name}</td>
+                            <td>{o.customer_phone}</td>
+                            <td>{o.order_date}</td>
+                            <td><span className={`badge ${o.order_status === "CANCELLED" ? "badge-rose" : o.order_status === "COMPLETED" ? "badge-emerald" : "badge-sky"}`}>{o.order_status}</span></td>
+                            <td><span className="badge badge-amber">{o.fulfillment_status}</span></td>
+                            <td><span className={`badge ${o.payment_status === "PAID" ? "badge-emerald" : o.payment_status === "REFUNDED" ? "badge-teal" : ""}`}>{o.payment_status}</span></td>
+                            <td className="num" style={{ fontWeight: 700 }}>{fmtMoney(o.total_amount, lang)}</td>
+                            <td className="num">
+                              <button
+                                className="btn btn-danger-outline btn-sm"
+                                disabled={!canDirectDelete}
+                                title={canDirectDelete ? "" : "Đơn đã qua trạng thái Mới — yêu cầu quyền orders.cancel_approve"}
+                                onClick={async () => {
+                                  try {
+                                    await apiFetch(`/api/inventory/orders/${o.id}`, { method: "DELETE" });
+                                    showToast(`Đã xóa đơn ${o.order_no}.`);
+                                    await refreshData();
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : "Không thể xóa đơn");
+                                  }
+                                }}
+                              >
+                                Xóa
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2B. ORDER DETAIL */}
+          {section === "orders" && selectedOrder && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <button className="code-link" style={{ textAlign: "left" }} onClick={() => setSelectedOrderNo(null)}>
+                ← Quay lại danh sách đơn hàng
+              </button>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, borderBottom: "1px solid #f1f5f9", paddingBottom: 14 }}>
+                  <div>
+                    <h2 style={{ margin: 0 }}>Đơn hàng: {selectedOrder.order_no}</h2>
+                    <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>Ngày lập: {selectedOrder.order_date} • NV phụ trách: {selectedOrder.salesperson_name}</div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {perms.has("orders.slip_export") && (
+                      <button
+                        className="btn btn-blue"
+                        onClick={() =>
+                          setSlipPreview({
+                            kind: "PROVISIONAL",
+                            order: selectedOrder,
+                            fileBase: `PTT_${selectedOrder.order_date.replace(/-/g, "")}_${selectedOrder.order_no}`,
+                          })
+                        }
+                      >
+                        Phiếu tạm tính (Zalo/In)
+                      </button>
+                    )}
+                    {(() => {
+                      const canRefund =
+                        perms.has("orders.refund") &&
+                        selectedOrder.order_status === "CANCELLED" &&
+                        (selectedOrder.payment_status === "PAID" || selectedOrder.payment_status === "REFUND_PENDING");
+                      return (
+                        <button
+                          className="btn btn-primary"
+                          disabled={!canRefund}
+                          title={canRefund ? "Thực hiện hoàn tiền" : "Chỉ bật khi đơn hàng Đã hủy, Đã thanh toán và có quyền orders.refund"}
+                          onClick={() => {
+                            setRefundTarget(selectedOrder);
+                            setRefundForm({ amount: selectedOrder.total_amount, method: "BANK_TRANSFER", transaction_ref: "VCB-20261229-001", note: "" });
+                          }}
+                        >
+                          Hoàn tiền
+                        </button>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                  <div className="card">Trạng thái đơn: <strong>{selectedOrder.order_status}</strong></div>
+                  <div className="card">Vận chuyển: <strong>{selectedOrder.fulfillment_status}</strong></div>
+                  <div className="card">Thanh toán: <strong>{selectedOrder.payment_status}</strong></div>
+                </div>
+
+                <div style={{ fontSize: 13 }}>
+                  <strong>Khách hàng:</strong> {selectedOrder.customer_name} • <strong>SĐT:</strong> {selectedOrder.customer_phone} • <strong>Địa chỉ:</strong> {selectedOrder.delivery_address}<br />
+                  <strong>TK thanh toán:</strong> {selectedOrder.bank_account_info}
+                </div>
+
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã SP</th>
+                        <th>Tên hàng (Snapshot)</th>
+                        <th>Quy cách (Snapshot)</th>
+                        <th>ĐVT</th>
+                        <th className="num">Số bộ</th>
+                        <th className="num">SL</th>
+                        <th className="num">Đơn giá (Snapshot)</th>
+                        <th className="num">Thành tiền</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedOrder.items.map((it) => (
+                        <tr key={it.id}>
+                          <td style={{ fontWeight: 700, color: "#1d4ed8" }}>{it.sku_code}</td>
+                          <td>{it.product_name}</td>
+                          <td>{it.pack_spec}</td>
+                          <td>{it.unit}</td>
+                          <td className="num">{it.sets_qty}</td>
+                          <td className="num">{it.qty}</td>
+                          <td className="num">{fmtMoney(it.unit_price, lang)}</td>
+                          <td className="num" style={{ fontWeight: 700 }}>{fmtMoney(it.total_price, lang)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div style={{ textAlign: "right", fontSize: 13.5 }}>
+                  <div>Tạm tính: <strong>{fmtMoney(selectedOrder.subtotal_amount, lang)}</strong></div>
+                  <div>Chiết khấu ({selectedOrder.discount_pct}%): <strong>-{fmtMoney(selectedOrder.discount_amount, lang)}</strong> • GTGT ({selectedOrder.vat_pct}%): <strong>+{fmtMoney(selectedOrder.vat_amount, lang)}</strong> • Phí VC: <strong>{fmtMoney(selectedOrder.shipping_fee, lang)}</strong></div>
+                  <div style={{ fontSize: 16, marginTop: 6 }}>Tổng cộng: <strong>{fmtMoney(selectedOrder.total_amount, lang)}</strong></div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 3. PRODUCTS */}
+          {section === "products" && !selectedProduct && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Sản phẩm (~150 SKU)</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Giữ mã hiển thị <code>BA01-1</code>, tách khổ <code>width_cm</code>, lưu tem gốc <code>raw_spec_label</code> & vị trí <code>storage_locations</code>.
+                  </p>
+                </div>
+                {perms.has("products.create") && (
+                  <button className="btn btn-emerald" onClick={() => setShowProductModal(true)}>+ Thêm sản phẩm</button>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="filter-grid">
+                  <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm SKU, tên, tem gốc, vị trí..." />
+                  <select className="select" value={productFilter.itemType} onChange={(e) => setProductFilter((f) => ({ ...f, itemType: e.target.value }))}>
+                    <option value="">Loại sản phẩm: Tất cả</option>
+                    <option value="FABRIC">Vải (FABRIC)</option>
+                    <option value="ACCESSORY">Phụ kiện (ACCESSORY)</option>
+                    <option value="SERVICE">Dịch vụ (SERVICE)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã SP</th>
+                        <th>Khổ (cm)</th>
+                        <th>Tem gốc</th>
+                        <th>Vị trí kho</th>
+                        <th>Tên sản phẩm</th>
+                        <th>Loại</th>
+                        <th>Quy cách / ĐVT</th>
+                        <th className="num">Tồn thực tế</th>
+                        <th className="num">Giá vốn mặc định</th>
+                        <th className="num">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {products.map((p) => (
+                        <tr key={p.id}>
+                          <td><button className="code-link" onClick={() => setSelectedProductId(p.id)}>{p.sku_code}</button></td>
+                          <td>{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
+                          <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
+                          <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                              <span className="swatch" style={{ background: p.color_hex }} />
+                              <span>{p.name}</span>
+                            </div>
+                          </td>
+                          <td><span className="badge">{p.item_type}</span></td>
+                          <td>{p.pack_spec} ({p.unit})</td>
+                          <td className="num" style={{ fontWeight: 700 }}>{p.on_hand_qty}</td>
+                          <td className="num">
+                            {canSeeCost && typeof p.default_cost === "number"
+                              ? fmtMoney(p.default_cost, lang)
+                              : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                          </td>
+                          <td className="num">
+                            <button className="btn btn-danger-outline btn-sm" onClick={() => handleDeleteOrArchiveProduct(p)}>
+                              Xóa / Archive
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === "products" && selectedProduct && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <button className="code-link" style={{ textAlign: "left" }} onClick={() => setSelectedProductId(null)}>
+                ← Quay lại danh sách sản phẩm
+              </button>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
+                <div style={{ fontSize: 13, color: "#475569" }}>
+                  Loại: <strong>{selectedProduct.item_type}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "N/A"}</strong> • Tem gốc: <code>{selectedProduct.raw_spec_label ?? "—"}</code> • Vị trí kho: <code>{selectedProduct.location_code ?? "DEFAULT"}</code>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10 }}>
+                  <div className="card">Trong kho: <strong>{selectedProduct.on_hand_qty} {selectedProduct.unit}</strong></div>
+                  <div className="card">Chờ giao: <strong>{selectedProduct.reserved_qty} {selectedProduct.unit}</strong></div>
+                  <div className="card">Khả dụng: <strong>{Math.max(0, selectedProduct.on_hand_qty - selectedProduct.reserved_qty)} {selectedProduct.unit}</strong></div>
+                  <div className="card">Lỗi/Hỏng: <strong>{selectedProduct.damaged_qty} {selectedProduct.unit}</strong></div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 4. INBOUND */}
+          {section === "inbound" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu nhập hàng</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Nhập 100% SL chứng từ NCC (không tự trừ 3%). Vải dư nhập lại tự áp dụng giá vốn mặc định của SKU.
+                  </p>
+                </div>
+                {perms.has("inbound.create") && (
+                  <button className="btn btn-emerald" onClick={() => setShowInboundModal(true)}>+ Tạo phiếu nhập</button>
+                )}
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã phiếu</th>
+                        <th>Loại</th>
+                        <th>NCC</th>
+                        <th>Ngày nhập</th>
+                        <th>Chi tiết SKU</th>
+                        <th>Trạng thái</th>
+                        <th className="num">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {inboundList.map((doc) => (
+                        <tr key={doc.id}>
+                          <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
+                          <td><span className="badge">{doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"}</span></td>
+                          <td>{doc.supplier_name ?? doc.supplier_code ?? "—"}</td>
+                          <td>{doc.doc_date}</td>
+                          <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
+                          <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
+                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            {doc.doc_status !== "CONFIRMED" && perms.has("inbound.confirm") && (
+                              <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmInbound(doc.id)}>Xác nhận nhập</button>
+                            )}
+                            {perms.has("inbound.slip_export") && (
+                              <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
+                                In / Zalo
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 5. OUTBOUND */}
+          {section === "outbound" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu xuất hàng</h2>
+                {perms.has("outbound.create") && (
+                  <button className="btn btn-emerald" onClick={() => setShowOutboundModal(true)}>+ Tạo phiếu xuất</button>
+                )}
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã phiếu</th>
+                        <th>Lý do</th>
+                        <th>Đơn tham chiếu</th>
+                        <th>Người nhận</th>
+                        <th>Ngày xuất</th>
+                        <th>Chi tiết</th>
+                        <th>Trạng thái</th>
+                        <th className="num">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {outboundList.map((doc) => (
+                        <tr key={doc.id}>
+                          <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
+                          <td><span className="badge">{doc.outbound_reason ?? "SALE"}</span></td>
+                          <td>{doc.ref_order_code ?? "—"}</td>
+                          <td>{doc.receiver_name ?? "—"}</td>
+                          <td>{doc.doc_date}</td>
+                          <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
+                          <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
+                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            {doc.doc_status !== "CONFIRMED" && perms.has("outbound.confirm") && (
+                              <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmOutbound(doc.id)}>Xác nhận xuất</button>
+                            )}
+                            {perms.has("outbound.slip_export") && (
+                              <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
+                                In / Zalo
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 6. USERS & 26-PERMISSION RBAC MATRIX */}
+          {section === "users" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {!rbacMeta ? (
+                <div className="card">Vai trò <strong>{role}</strong> không có quyền quản trị tài khoản & phân quyền (<code>users.manage</code>).</div>
+              ) : (
+                <>
+                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: 20 }}>Tài khoản & Phân quyền (26 quyền nguyên tử)</h2>
+                      <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                        Đổi vai trò hoặc tạm khóa tài khoản sẽ tự tăng <code>session_version</code> để thu hồi/làm mới phiên real-time.
+                      </p>
+                    </div>
+                    {usersTab === "list" && (
+                      <button className="btn btn-emerald" onClick={() => setShowUserModal(true)}>+ Thêm nhân sự</button>
+                    )}
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className={`chip ${usersTab === "list" ? "active" : ""}`} onClick={() => setUsersTab("list")}>Danh sách nhân sự</button>
+                    <button className={`chip ${usersTab === "matrix" ? "active" : ""}`} onClick={() => setUsersTab("matrix")}>Quyền theo vai trò (26×5)</button>
+                  </div>
+
+                  {usersTab === "list" ? (
+                    <div className="card-table">
+                      <div className="table-scroll">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Họ tên</th>
+                              <th>SĐT / Email</th>
+                              <th>Vai trò</th>
+                              <th>Session Ver</th>
+                              <th>Trạng thái</th>
+                              <th className="num">Thao tác</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rbacMeta.users.map((u) => (
+                              <tr key={u.id}>
+                                <td style={{ fontWeight: 600 }}>{u.full_name}</td>
+                                <td style={{ fontFamily: "monospace" }}>{u.account_identifier}</td>
+                                <td>
+                                  <select
+                                    className="select"
+                                    style={{ width: "auto" }}
+                                    value={u.role}
+                                    onChange={async (e) => {
+                                      await apiFetch(`/api/inventory/users/${u.id}/role`, {
+                                        method: "PATCH",
+                                        body: JSON.stringify({ role: e.target.value }),
+                                      });
+                                      showToast("Đã đổi vai trò & thu hồi phiên real-time.");
+                                      await refreshData();
+                                    }}
+                                  >
+                                    {ROLE_OPTIONS.map((r) => <option key={r.key} value={r.key}>{r.vi}</option>)}
+                                  </select>
+                                </td>
+                                <td style={{ fontFamily: "monospace" }}>v{u.session_version}</td>
+                                <td><span className={`badge ${u.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`}>{u.status === "ACTIVE" ? "Đang hoạt động" : "Tạm khóa"}</span></td>
+                                <td className="num">
+                                  <button
+                                    className="btn btn-outline btn-sm"
+                                    onClick={async () => {
+                                      await apiFetch(`/api/inventory/users/${u.id}/status`, {
+                                        method: "PATCH",
+                                        body: JSON.stringify({ status: u.status === "ACTIVE" ? "LOCKED" : "ACTIVE" }),
+                                      });
+                                      showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
+                                      await refreshData();
+                                    }}
+                                  >
+                                    {u.status === "ACTIVE" ? "Tạm khóa" : "Mở khóa"}
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="card-table">
+                      <div className="table-scroll">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Phân hệ</th>
+                              <th>Mã quyền</th>
+                              <th>Mô tả</th>
+                              {rbacMeta.roles.map((r) => <th key={r.key} style={{ textAlign: "center" }}>{r.labelVi}</th>)}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rbacMeta.permissions.map((p) => (
+                              <tr key={p.code}>
+                                <td style={{ fontWeight: 600 }}>{p.group}</td>
+                                <td style={{ fontFamily: "monospace", color: "#1d4ed8" }}>{p.code}</td>
+                                <td>{p.descVi}</td>
+                                {rbacMeta.roles.map((r) => {
+                                  const checked = rbacMeta.role_permissions[r.key].includes(p.code);
+                                  const locked = r.key === "OWNER" && p.code === "users.manage";
+                                  return (
+                                    <td key={r.key} style={{ textAlign: "center" }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        disabled={locked}
+                                        onChange={async (e) => {
+                                          await apiFetch(`/api/inventory/roles/${r.key}/permissions`, {
+                                            method: "PATCH",
+                                            body: JSON.stringify({ permission_code: p.code, granted: e.target.checked }),
+                                          });
+                                          showToast(`Đã cập nhật quyền ${p.code} cho ${r.labelVi}.`);
+                                          await refreshData();
+                                        }}
+                                      />
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* CREATE ORDER MODAL (with 250ms debounced SKU search) */}
+      {showOrderModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Tạo đơn hàng / Phiếu tạm tính mới</h3>
+            <div className="filter-grid">
+              <div><label style={{ fontSize: 11.5 }}>Khách hàng</label><input className="input" value={orderForm.customer_name} onChange={(e) => setOrderForm((f) => ({ ...f, customer_name: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Số điện thoại</label><input className="input" value={orderForm.customer_phone} onChange={(e) => setOrderForm((f) => ({ ...f, customer_phone: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Địa chỉ giao hàng</label><input className="input" value={orderForm.delivery_address} onChange={(e) => setOrderForm((f) => ({ ...f, delivery_address: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Nhân viên phụ trách</label><input className="input" value={orderForm.salesperson_name} onChange={(e) => setOrderForm((f) => ({ ...f, salesperson_name: e.target.value }))} /></div>
+              <div style={{ gridColumn: "1 / -1" }}><label style={{ fontSize: 11.5 }}>Tài khoản thanh toán</label><input className="input" value={orderForm.bank_account_info} onChange={(e) => setOrderForm((f) => ({ ...f, bank_account_info: e.target.value }))} /></div>
+              <div style={{ gridColumn: "1 / -1" }}>
+                <label style={{ fontSize: 11.5 }}>Tìm nhanh SKU (debounce 250ms)</label>
+                <input className="input" value={orderSkuSearch} onChange={(e) => setOrderSkuSearch(e.target.value)} placeholder="Gõ mã vải hoặc tên màu..." />
+              </div>
+              <div style={{ gridColumn: "1 / -1" }}>
+                <label style={{ fontSize: 11.5 }}>Chọn sản phẩm</label>
+                <select className="select" value={orderForm.product_id} onChange={(e) => setOrderForm((f) => ({ ...f, product_id: e.target.value }))}>
+                  {filteredOrderProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.sku_code}{p.width_cm ? ` (${p.width_cm}cm)` : ""} — {p.name} (Khả dụng: {Math.max(0, p.on_hand_qty - p.reserved_qty)}{p.unit})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div><label style={{ fontSize: 11.5 }}>Quy cách</label><input className="input" value={orderForm.pack_spec} onChange={(e) => setOrderForm((f) => ({ ...f, pack_spec: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Số bộ</label><input type="number" className="input" value={orderForm.sets_qty} onChange={(e) => setOrderForm((f) => ({ ...f, sets_qty: Number(e.target.value) }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Số lượng (SL)</label><input type="number" step="0.01" className="input" value={orderForm.qty} onChange={(e) => setOrderForm((f) => ({ ...f, qty: Number(e.target.value) }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Đơn giá</label><input type="number" className="input" value={orderForm.unit_price} onChange={(e) => setOrderForm((f) => ({ ...f, unit_price: Number(e.target.value) }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>CK (%)</label><input type="number" step="0.01" className="input" value={orderForm.discount_pct} onChange={(e) => setOrderForm((f) => ({ ...f, discount_pct: Number(e.target.value) }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>GTGT (%)</label><input type="number" step="0.01" className="input" value={orderForm.vat_pct} onChange={(e) => setOrderForm((f) => ({ ...f, vat_pct: Number(e.target.value) }))} /></div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setShowOrderModal(false)}>Hủy</button>
+              <button className="btn btn-primary" onClick={handleCreateOrder}>Lưu đơn hàng</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE PRODUCT MODAL */}
+      {showProductModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Thêm sản phẩm mới</h3>
+            <div className="filter-grid">
+              <div><label style={{ fontSize: 11.5 }}>Mã SP (VD: BA02-12)</label><input className="input" value={productForm.sku_code} onChange={(e) => setProductForm((f) => ({ ...f, sku_code: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Loại SP</label><select className="select" value={productForm.item_type} onChange={(e) => setProductForm((f) => ({ ...f, item_type: e.target.value as "FABRIC" | "ACCESSORY" | "SERVICE" }))}><option value="FABRIC">FABRIC</option><option value="ACCESSORY">ACCESSORY</option><option value="SERVICE">SERVICE</option></select></div>
+              <div><label style={{ fontSize: 11.5 }}>Khổ vải cm (null nếu PK/DV)</label><input className="input" value={productForm.width_cm} onChange={(e) => setProductForm((f) => ({ ...f, width_cm: e.target.value }))} placeholder="280 hoặc 320" /></div>
+              <div><label style={{ fontSize: 11.5 }}>Tem gốc (raw_spec_label)</label><input className="input" value={productForm.raw_spec_label} onChange={(e) => setProductForm((f) => ({ ...f, raw_spec_label: e.target.value }))} placeholder="BA02-12-320+-5cm" /></div>
+              <div style={{ gridColumn: "1 / -1" }}><label style={{ fontSize: 11.5 }}>Tên sản phẩm</label><input className="input" value={productForm.name} onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Mã vị trí kho (storage_locations)</label><input className="input" value={productForm.location_code} onChange={(e) => setProductForm((f) => ({ ...f, location_code: e.target.value }))} placeholder="BA02-12-320-5" /></div>
+              <div><label style={{ fontSize: 11.5 }}>Quy cách</label><input className="input" value={productForm.pack_spec} onChange={(e) => setProductForm((f) => ({ ...f, pack_spec: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>ĐVT chính</label><input className="input" value={productForm.unit} onChange={(e) => setProductForm((f) => ({ ...f, unit: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Giá vốn mặc định</label><input type="number" className="input" value={productForm.default_cost} onChange={(e) => setProductForm((f) => ({ ...f, default_cost: Number(e.target.value) }))} /></div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setShowProductModal(false)}>Hủy</button>
+              <button className="btn btn-primary" onClick={handleCreateProduct}>Lưu sản phẩm</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE INBOUND MODAL */}
+      {showInboundModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Tạo phiếu nhập kho</h3>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600 }}>
+              <input type="checkbox" checked={inboundForm.is_leftover_return} onChange={(e) => setInboundForm((f) => ({ ...f, is_leftover_return: e.target.checked }))} />
+              Vải dư nhập lại kho (tự động lấy giá vốn mặc định của SKU)
+            </label>
+            <div className="filter-grid">
+              <div><label style={{ fontSize: 11.5 }}>Ngày nhập</label><input type="date" className="input" value={inboundForm.doc_date} onChange={(e) => setInboundForm((f) => ({ ...f, doc_date: e.target.value }))} /></div>
+              <div>
+                <label style={{ fontSize: 11.5 }}>Sản phẩm</label>
+                <select className="select" value={inboundForm.product_id} onChange={(e) => setInboundForm((f) => ({ ...f, product_id: e.target.value }))}>
+                  {products.map((p) => <option key={p.id} value={p.id}>{p.sku_code} — {p.name}</option>)}
+                </select>
+              </div>
+              <div><label style={{ fontSize: 11.5 }}>SL nhập (100% chứng từ)</label><input type="number" step="0.01" className="input" value={inboundForm.qty} onChange={(e) => setInboundForm((f) => ({ ...f, qty: Number(e.target.value) }))} /></div>
+              {!inboundForm.is_leftover_return && (
+                <div><label style={{ fontSize: 11.5 }}>Đơn giá nhập</label><input type="number" className="input" value={inboundForm.unit_cost} onChange={(e) => setInboundForm((f) => ({ ...f, unit_cost: Number(e.target.value) }))} /></div>
+              )}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setShowInboundModal(false)}>Hủy</button>
+              <button className="btn btn-primary" onClick={handleCreateInbound}>Lưu phiếu nhập</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE OUTBOUND MODAL */}
+      {showOutboundModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Tạo phiếu xuất kho</h3>
+            <div className="filter-grid">
+              <div><label style={{ fontSize: 11.5 }}>Ngày xuất</label><input type="date" className="input" value={outboundForm.doc_date} onChange={(e) => setOutboundForm((f) => ({ ...f, doc_date: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Lý do xuất</label><select className="select" value={outboundForm.outbound_reason} onChange={(e) => setOutboundForm((f) => ({ ...f, outbound_reason: e.target.value as "SALE" | "SAMPLE" | "PRODUCTION" | "RETURN_SUPPLIER" | "DISPOSAL" }))}><option value="SALE">Bán hàng</option><option value="SAMPLE">Cắt mẫu</option><option value="PRODUCTION">Xuất may rèm</option><option value="RETURN_SUPPLIER">Trả NCC</option><option value="DISPOSAL">Xuất hủy</option></select></div>
+              <div><label style={{ fontSize: 11.5 }}>Người nhận</label><input className="input" value={outboundForm.receiver_name} onChange={(e) => setOutboundForm((f) => ({ ...f, receiver_name: e.target.value }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Đơn tham chiếu</label><input className="input" value={outboundForm.ref_order_code} onChange={(e) => setOutboundForm((f) => ({ ...f, ref_order_code: e.target.value }))} /></div>
+              <div>
+                <label style={{ fontSize: 11.5 }}>Sản phẩm</label>
+                <select className="select" value={outboundForm.product_id} onChange={(e) => setOutboundForm((f) => ({ ...f, product_id: e.target.value }))}>
+                  {products.map((p) => <option key={p.id} value={p.id}>{p.sku_code} — {p.name} (Tồn: {p.on_hand_qty})</option>)}
+                </select>
+              </div>
+              <div><label style={{ fontSize: 11.5 }}>SL xuất</label><input type="number" step="0.01" className="input" value={outboundForm.qty} onChange={(e) => setOutboundForm((f) => ({ ...f, qty: Number(e.target.value) }))} /></div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setShowOutboundModal(false)}>Hủy</button>
+              <button className="btn btn-primary" onClick={handleCreateOutbound}>Lưu phiếu xuất</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REFUND MODAL */}
+      {refundTarget && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Xác nhận hoàn tiền — {refundTarget.order_no}</h3>
+            <div><label style={{ fontSize: 11.5 }}>Số tiền hoàn</label><input type="number" className="input" value={refundForm.amount} onChange={(e) => setRefundForm((f) => ({ ...f, amount: Number(e.target.value) }))} /></div>
+            <div><label style={{ fontSize: 11.5 }}>Hình thức</label><select className="select" value={refundForm.method} onChange={(e) => setRefundForm((f) => ({ ...f, method: e.target.value as "BANK_TRANSFER" | "CASH" }))}><option value="BANK_TRANSFER">Chuyển khoản ngân hàng</option><option value="CASH">Tiền mặt</option></select></div>
+            <div><label style={{ fontSize: 11.5 }}>Mã giao dịch ngân hàng</label><input className="input" value={refundForm.transaction_ref} onChange={(e) => setRefundForm((f) => ({ ...f, transaction_ref: e.target.value }))} /></div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setRefundTarget(null)}>Hủy</button>
+              <button className="btn btn-primary" onClick={handleConfirmRefund}>Xác nhận hoàn tiền</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADD USER MODAL */}
+      {showUserModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>Thêm nhân sự mới</h3>
+            <div><label style={{ fontSize: 11.5 }}>Họ tên</label><input className="input" value={userForm.full_name} onChange={(e) => setUserForm((f) => ({ ...f, full_name: e.target.value }))} /></div>
+            <div><label style={{ fontSize: 11.5 }}>SĐT / Email đăng nhập</label><input className="input" value={userForm.account_identifier} onChange={(e) => setUserForm((f) => ({ ...f, account_identifier: e.target.value }))} /></div>
+            <div><label style={{ fontSize: 11.5 }}>Vai trò</label><select className="select" value={userForm.role} onChange={(e) => setUserForm((f) => ({ ...f, role: e.target.value as RoleKey }))}>{ROLE_OPTIONS.map((r) => <option key={r.key} value={r.key}>{r.vi}</option>)}</select></div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setShowUserModal(false)}>Hủy</button>
+              <button className="btn btn-primary" onClick={async () => {
+                try {
+                  await apiFetch("/api/inventory/users", { method: "POST", body: JSON.stringify(userForm) });
+                  setShowUserModal(false);
+                  setUserForm({ full_name: "", account_identifier: "", role: "SALES" });
+                  showToast("Đã thêm nhân sự mới.");
+                  await refreshData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : "Lỗi thêm nhân sự");
+                }
+              }}>Lưu nhân sự</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SLIP / PROVISIONAL SLIP PRINT & ZALO EXPORT MODAL */}
+      {slipPreview && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ maxWidth: 860, background: "#f1f5f9", display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, background: "#fff", padding: 12, borderRadius: 12 }}>
+              <div>
+                <div style={{ fontWeight: 700 }}>{slipPreview.kind === "PROVISIONAL" ? "Phiếu Tạm Tính — Xưởng Kho Bình An" : `Xem trước ${slipPreview.kind === "INBOUND" ? "Phiếu Nhập" : "Phiếu Xuất"}`}</div>
+                <div style={{ fontSize: 12, fontFamily: "monospace", color: "#1d4ed8" }}>{slipPreview.fileBase}.png | {slipPreview.fileBase}.pdf</div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn btn-dark btn-sm" onClick={() => window.print()}>In / Lưu PDF</button>
+                <button className="btn btn-blue btn-sm" onClick={downloadSlipZaloPng}>Tải ảnh Zalo (PNG)</button>
+                <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview(null)}>Đóng</button>
+              </div>
+            </div>
+
+            <div id="printableSlip" className="slip-paper">
+              {slipPreview.kind === "PROVISIONAL" ? (
+                <>
+                  <div style={{ textAlign: "center", borderBottom: "2px solid #0f172a", paddingBottom: 10, marginBottom: 12 }}>
+                    <div style={{ fontWeight: 800, fontSize: 15 }}>CÔNG TY TNHH SẢN XUẤT KINH DOANH XUẤT NHẬP KHẨU BÌNH AN</div>
+                    <div style={{ fontSize: 12, color: "#475569" }}>199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM • Hotline: 0913.118.135 - 0912.581.838 - 0916.249.696</div>
+                    <div style={{ fontSize: 22, fontWeight: 800, marginTop: 6 }}>PHIẾU TẠM TÍNH</div>
+                    <div style={{ fontSize: 13 }}>Ngày {slipPreview.order.order_date} • Số: {slipPreview.order.order_no}</div>
+                  </div>
+                  <div style={{ fontSize: 13.5, lineHeight: 1.6 }}>
+                    <div><strong>Khách hàng:</strong> {slipPreview.order.customer_name} — <strong>ĐT:</strong> {slipPreview.order.customer_phone}</div>
+                    <div><strong>Địa chỉ:</strong> {slipPreview.order.delivery_address}</div>
+                    <div><strong>Nhân viên phụ trách:</strong> {slipPreview.order.salesperson_name}</div>
+                    <div><strong>Thanh toán theo TK:</strong> {slipPreview.order.bank_account_info}</div>
+                  </div>
+                  <table className="slip-table">
+                    <thead>
+                      <tr>
+                        <th>Mã hàng</th><th>Tên hàng</th><th>ĐVT</th><th>Quy cách</th><th style={{ textAlign: "right" }}>Số bộ</th><th style={{ textAlign: "right" }}>SL</th><th style={{ textAlign: "right" }}>Đơn giá</th><th style={{ textAlign: "right" }}>Thành tiền</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {slipPreview.order.items.map((it) => (
+                        <tr key={it.id}>
+                          <td style={{ fontWeight: 700 }}>{it.sku_code}</td>
+                          <td>{it.product_name}</td>
+                          <td>{it.unit}</td>
+                          <td>{it.pack_spec}</td>
+                          <td style={{ textAlign: "right" }}>{it.sets_qty}</td>
+                          <td style={{ textAlign: "right", fontWeight: 700 }}>{it.qty}</td>
+                          <td style={{ textAlign: "right" }}>{it.unit_price.toLocaleString("vi-VN")}</td>
+                          <td style={{ textAlign: "right", fontWeight: 700 }}>{it.total_price.toLocaleString("vi-VN")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, fontSize: 14 }}>
+                    <span>CK: <strong>{slipPreview.order.discount_pct.toFixed(2)}%</strong> • GTGT: <strong>{slipPreview.order.vat_pct.toFixed(2)}%</strong></span>
+                    <span style={{ fontSize: 16, fontWeight: 800 }}>Tổng cộng: {fmtMoney(slipPreview.order.total_amount, "vi")}</span>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", textAlign: "center", marginTop: 28, fontWeight: 600 }}>
+                    <div>Người giao hàng<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
+                    <div>Người nhận hàng<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
+                    <div>Kế toán<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "2px solid #0f172a", paddingBottom: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 20, fontWeight: 800 }}>{slipPreview.kind === "INBOUND" ? "PHIẾU NHẬP KHO" : "PHIẾU XUẤT KHO"} — XƯỞNG KHO BÌNH AN</div>
+                      <div>Số phiếu: {slipPreview.doc.document_no} • Ngày: {slipPreview.doc.doc_date}</div>
+                    </div>
+                    <div style={{ fontWeight: 800 }}>{slipPreview.doc.doc_status}</div>
+                  </div>
+                  <table className="slip-table">
+                    <thead><tr><th>Mã SP</th><th>Tên & Màu</th><th>Quy cách</th><th style={{ textAlign: "right" }}>SL</th><th>ĐVT</th></tr></thead>
+                    <tbody>
+                      {slipPreview.doc.items.map((it) => (
+                        <tr key={it.id}>
+                          <td style={{ fontWeight: 700 }}>{it.sku_code}</td>
+                          <td>{it.product_name} ({it.color_name})</td>
+                          <td>{it.pack_spec}</td>
+                          <td style={{ textAlign: "right", fontWeight: 800 }}>{it.qty}</td>
+                          <td>{it.unit}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

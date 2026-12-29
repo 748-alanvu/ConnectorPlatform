@@ -31,8 +31,8 @@ jobs:
       - name: Install & Build Backend/Worker on GitHub Runner (Zero Build on VM, Vercel apps excluded)
         run: |
           pnpm install --frozen-lockfile || pnpm install
-          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' typecheck
-          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' build
+          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' --filter '!@connector-platform/inventory-web' typecheck
+          pnpm --filter '!@connector-platform/dashboard' --filter '!@connector-platform/demo-crm' --filter '!@connector-platform/inventory-web' build
           pnpm test:unit
 
       - name: Package Release Tarball

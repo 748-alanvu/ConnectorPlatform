@@ -50,6 +50,9 @@ importers:
       '@connector-platform/database':
         specifier: workspace:*
         version: link:../../packages/database
+      '@connector-platform/inventory':
+        specifier: workspace:*
+        version: link:../../packages/inventory
       '@connector-platform/observability':
         specifier: workspace:*
         version: link:../../packages/observability
@@ -87,6 +90,31 @@ importers:
 
   apps/demo-crm:
     dependencies:
+      next:
+        specifier: ^15.1.6
+        version: 15.5.31(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.0.0
+        version: 19.3.1(react@19.3.1)
+    devDependencies:
+      '@types/react':
+        specifier: ^19.0.0
+        version: 19.3.4
+      '@types/react-dom':
+        specifier: ^19.0.0
+        version: 19.3.0(@types/react@19.3.4)
+
+  apps/inventory:
+    dependencies:
+      '@connector-platform/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@connector-platform/inventory':
+        specifier: workspace:*
+        version: link:../../packages/inventory
       next:
         specifier: ^15.1.6
         version: 15.5.31(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -243,6 +271,15 @@ importers:
       '@types/pg':
         specifier: ^8.11.10
         version: 8.23.1
+
+  packages/inventory:
+    dependencies:
+      '@connector-platform/database':
+        specifier: workspace:*
+        version: link:../database
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
 
   packages/observability: {}
 

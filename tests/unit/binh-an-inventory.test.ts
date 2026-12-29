@@ -1,0 +1,427 @@
+import { describe, expect, it } from "vitest";
+import {
+  BinhAnInventoryService,
+  calcLeftoverReturnCost,
+  calcOrderTotals,
+  calcWeightedAverageCost,
+  calcWeightedAverageCostBatch,
+  canRefundOrder,
+  InventoryError,
+  RBAC_PERMISSIONS,
+  RBAC_ROLES,
+  resolvePermissionsForRole,
+  rlsCostColumnMasking,
+  stateTransitionGuard,
+  type ActorContext,
+  type NxtRowFull,
+} from "@connector-platform/inventory";
+
+const OWNER: ActorContext = { userId: "u-01", role: "OWNER" };
+const ACCOUNTANT: ActorContext = { userId: "u-02", role: "ACCOUNTANT" };
+const MANAGER: ActorContext = { userId: "u-03", role: "WAREHOUSE_MANAGER" };
+const STAFF: ActorContext = { userId: "u-04", role: "WAREHOUSE_STAFF" };
+const SALES: ActorContext = { userId: "u-05", role: "SALES" };
+
+describe("Xưởng Kho Bình An — Sprint 1 Dev Unit Tests (11/11 UT)", () => {
+  // ---------------------------------------------------------------------------
+  // UT-COST-01: calcWeightedAverageCost(oldQty, oldCost, inQty, inCost)
+  // ---------------------------------------------------------------------------
+  it("UT-COST-01: computes accurate weighted average cost for oldQty=0, oldQty>0, multi-line SKU, and zero-qty without divide-by-zero", () => {
+    // oldQty = 0 -> takes incoming cost directly
+    expect(calcWeightedAverageCost(0, 0, 50, 92000)).toBe(92000);
+    // oldQty > 0 -> ((100 * 85000) + (50 * 100000)) / 150 = 90000
+    expect(calcWeightedAverageCost(100, 85000, 50, 100000)).toBe(90000);
+    // Fractional rounding (HALF_UP): ((10 * 80000) + (3 * 95000)) / 13 = 83461.538... -> 83462
+    expect(calcWeightedAverageCost(10, 80000, 3, 95000)).toBe(83462);
+    // Multiple lines of same SKU in 1 receipt
+    const batch = calcWeightedAverageCostBatch(100, 85000, [
+      { qty: 40, unitCost: 90000 },
+      { qty: 60, unitCost: 95000 },
+    ]);
+    expect(batch.newQty).toBe(200);
+    // (8,500,000 + 3,600,000 + 5,700,000) / 200 = 89,000
+    expect(batch.newAvgCost).toBe(89000);
+    // Zero total qty guard (no NaN / divide-by-zero)
+    expect(calcWeightedAverageCost(0, 85000, 0, 0)).toBe(85000);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-COST-02: calcLeftoverReturnCost(sku)
+  // ---------------------------------------------------------------------------
+  it("UT-COST-02: always uses SKU default_cost for leftover fabric returns (never 0 VND dilution)", async () => {
+    expect(calcLeftoverReturnCost({ default_cost: 135000 })).toBe(135000);
+
+    const svc = new BinhAnInventoryService();
+    const receipt = svc.createInboundReceipt(MANAGER, {
+      is_leftover_return: true,
+      items: [{ product_id: "prod-ba02-12-320", qty: 12.5, unit_cost: 0 }],
+    });
+    expect(receipt.doc_type).toBe("RETURN_IN");
+    expect(receipt.items[0]?.unit_cost).toBe(135000);
+
+    const confirmed = await svc.confirmInboundReceipt(receipt.id, MANAGER);
+    expect(confirmed.document.doc_status).toBe("CONFIRMED");
+    const prod = svc.getProductById(OWNER, "prod-ba02-12-320");
+    expect(prod.on_hand_qty).toBe(232.5);
+    expect(prod.avg_cost_price).toBe(135000);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-ORD-01: calcOrderTotals(items, discountPct, vatPct, shippingFee)
+  // ---------------------------------------------------------------------------
+  it("UT-ORD-01: computes exact order subtotal, discount (CK%), VAT (GTGT%), and shipping fee across edge cases", () => {
+    // CK% = 0, GTGT% = 0, shipping = 0
+    const plain = calcOrderTotals([{ qty: 26.5, unit_price: 68000 }], 0, 0, 0);
+    expect(plain.subtotal).toBe(1802000);
+    expect(plain.discountAmount).toBe(0);
+    expect(plain.vatAmount).toBe(0);
+    expect(plain.total).toBe(1802000);
+
+    // Fractional CK% (5.5%), fractional GTGT% (8%), shipping > 0
+    const complex = calcOrderTotals(
+      [
+        { qty: 10.5, unit_price: 115000 }, // 1,207,500
+        { qty: 2, unit_price: 160000 }, // 320,000 -> subtotal 1,527,500
+      ],
+      5.5, // discount = round(84,012.5) = 84,013 -> afterDiscount = 1,443,487
+      8, // vat = round(115,478.96) = 115,479
+      50000,
+    );
+    expect(complex.subtotal).toBe(1527500);
+    expect(complex.discountAmount).toBe(84013);
+    expect(complex.afterDiscount).toBe(1443487);
+    expect(complex.vatAmount).toBe(115479);
+    expect(complex.shippingFee).toBe(50000);
+    expect(complex.total).toBe(1443487 + 115479 + 50000);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-TX-01: confirmInboundReceipt(receiptId) — Deadlock-free product_id ASC locking
+  // ---------------------------------------------------------------------------
+  it("UT-TX-01: locks products strictly in product_id ASC order during concurrent inbound confirmations with zero deadlock", async () => {
+    const svc = new BinhAnInventoryService();
+    // Receipt A lists prod-ba03 first then prod-ba01; Receipt B lists prod-ba01 first then prod-ba03
+    const rA = svc.createInboundReceipt(MANAGER, {
+      items: [
+        { product_id: "prod-ba03-2-280", qty: 20, unit_cost: 120000 },
+        { product_id: "prod-ba01-1-280", qty: 50, unit_cost: 90000 },
+      ],
+    });
+    const rB = svc.createInboundReceipt(MANAGER, {
+      items: [
+        { product_id: "prod-ba01-1-280", qty: 30, unit_cost: 95000 },
+        { product_id: "prod-ba03-2-280", qty: 10, unit_cost: 125000 },
+      ],
+    });
+
+    const [resA, resB] = await Promise.all([
+      svc.confirmInboundReceipt(rA.id, OWNER),
+      svc.confirmInboundReceipt(rB.id, MANAGER),
+    ]);
+
+    expect(resA.document.doc_status).toBe("CONFIRMED");
+    expect(resB.document.doc_status).toBe("CONFIRMED");
+    // Both confirmations locked product IDs strictly in ascending order
+    expect(resA.locked_product_ids_asc).toEqual(["prod-ba01-1-280", "prod-ba03-2-280"]);
+    expect(resB.locked_product_ids_asc).toEqual(["prod-ba01-1-280", "prod-ba03-2-280"]);
+    expect(svc.lockManager.lockAcquisitionLog).toEqual([
+      ["prod-ba01-1-280", "prod-ba03-2-280"],
+      ["prod-ba01-1-280", "prod-ba03-2-280"],
+    ]);
+
+    // 100% of supplier quantities added (400 + 50 + 30 = 480; 180 + 20 + 10 = 210)
+    expect(svc.getProductById(OWNER, "prod-ba01-1-280").on_hand_qty).toBe(480);
+    expect(svc.getProductById(OWNER, "prod-ba03-2-280").on_hand_qty).toBe(210);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-TX-02: confirmInboundReceiptIdempotency(receiptId)
+  // ---------------------------------------------------------------------------
+  it("UT-TX-02: confirms an inbound receipt idempotently — repeated calls only post stock and ledger ONCE", async () => {
+    const svc = new BinhAnInventoryService();
+    const beforeQty = svc.getProductById(OWNER, "prod-pk-ray-24").on_hand_qty; // 80
+    const receipt = svc.createInboundReceipt(STAFF, {
+      items: [{ product_id: "prod-pk-ray-24", qty: 25, unit_cost: 112000 }],
+    });
+
+    const first = await svc.confirmInboundReceipt(receipt.id, MANAGER);
+    const second = await svc.confirmInboundReceipt(receipt.id, MANAGER);
+
+    expect(first.idempotent_replay).toBe(false);
+    expect(second.idempotent_replay).toBe(true);
+    expect(svc.getProductById(OWNER, "prod-pk-ray-24").on_hand_qty).toBe(beforeQty + 25);
+
+    const ledgerEntries = svc
+      .getStockMovements()
+      .filter((m) => m.document_id === receipt.id);
+    expect(ledgerEntries).toHaveLength(1);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-TX-03: recalculateFromRetroactiveEdit(date)
+  // ---------------------------------------------------------------------------
+  it("UT-TX-03: offloads retroactive inbound edit/cancel recalculation to an async background job without blocking UI", async () => {
+    const svc = new BinhAnInventoryService();
+    let backgroundRan = false;
+    svc.onRetroactiveRecalcJob(async () => {
+      backgroundRan = true;
+    });
+
+    const res = svc.recalculateFromRetroactiveEdit("2026-12-20", OWNER, {
+      documentId: "doc-pn-001",
+      reason: "Điều chỉnh đơn giá nhập hồi tố ngày 20/12",
+    });
+
+    // Returns immediately in QUEUED state before background microtask completes
+    expect(res.queuedAsync).toBe(true);
+    expect(res.job.status).toBe("QUEUED");
+    expect(res.job.effective_from_date).toBe("2026-12-20");
+    expect(backgroundRan).toBe(false);
+
+    // Wait for async background job to run
+    await new Promise((r) => setTimeout(r, 10));
+    expect(backgroundRan).toBe(true);
+    const jobs = svc.listRecalcJobs();
+    expect(jobs[0]?.status).toBe("COMPLETED");
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-SNAP-01: createOrderSnapshot(orderPayload)
+  // ---------------------------------------------------------------------------
+  it("UT-SNAP-01: freezes unit_price, pack_spec, and unit on order_items when master product changes afterwards", () => {
+    const svc = new BinhAnInventoryService();
+    const created = svc.createOrderSnapshot(SALES, {
+      customer_name: "Khách Test Snapshot",
+      customer_phone: "0901 222 333",
+      items: [{ product_id: "prod-ba01-1-280", qty: 10, unit_price: 115000, pack_spec: "Cây 50m", unit: "m" }],
+    });
+
+    // Owner updates master product price, pack_spec, and unit afterwards
+    svc.updateProduct(OWNER, "prod-ba01-1-280", {
+      sale_price: 145000,
+      pack_spec: "Cây 60m (Mới)",
+      unit: "yard",
+    });
+
+    const reloaded = svc.getOrderById(OWNER, created.id);
+    expect(reloaded.items[0]?.unit_price).toBe(115000);
+    expect(reloaded.items[0]?.pack_spec).toBe("Cây 50m");
+    expect(reloaded.items[0]?.unit).toBe("m");
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-SNAP-02: deleteProductGuard(productId)
+  // ---------------------------------------------------------------------------
+  it("UT-SNAP-02: rejects hard delete for products referenced by orders/inbound/outbound and allows deleting unused SKUs", () => {
+    const svc = new BinhAnInventoryService();
+    // prod-ba01-1-280 has existing orders & inbound receipts -> hard delete must fail
+    expect(() => svc.deleteProductGuard(OWNER, "prod-ba01-1-280")).toThrow(InventoryError);
+    try {
+      svc.deleteProductGuard(OWNER, "prod-ba01-1-280");
+    } catch (err) {
+      expect((err as InventoryError).code).toBe("PRODUCT_HAS_TRANSACTIONS");
+    }
+
+    // Archiving a transacted product succeeds with products.manage_approve
+    const archived = svc.archiveProduct(MANAGER, "prod-ba01-1-280", "Ngừng kinh doanh mẫu cũ");
+    expect(archived.status).toBe("ARCHIVED");
+
+    // A brand-new unused SKU can be hard-deleted cleanly
+    const unused = svc.createProduct(MANAGER, {
+      sku_code: "BA99-99",
+      width_cm: 280,
+      name: "Vải thử nghiệm chưa giao dịch",
+      default_cost: 70000,
+    });
+    const del = svc.deleteProductGuard(MANAGER, unused.id);
+    expect(del.deleted).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-RBAC-01: rlsCostColumnMasking(role)
+  // ---------------------------------------------------------------------------
+  it("UT-RBAC-01: omits unit_cost and all valuation fields from NXT payload for SALES and WAREHOUSE_STAFF", () => {
+    const sampleRows: NxtRowFull[] = [
+      {
+        product_id: "prod-1",
+        sku_code: "BA01-1",
+        width_cm: 280,
+        product_name: "Vải Cotton",
+        color_hex: "#fff",
+        pack_spec: "Cây 50m",
+        unit: "m",
+        unit_cost: 85000,
+        opening_qty: 300,
+        opening_val: 25500000,
+        inbound_qty: 100,
+        inbound_val: 8500000,
+        outbound_qty: 50,
+        outbound_val: 4250000,
+        closing_qty: 350,
+        closing_val: 29750000,
+      },
+    ];
+
+    for (const restrictedRole of ["SALES", "WAREHOUSE_STAFF"] as const) {
+      const masked = rlsCostColumnMasking(restrictedRole, sampleRows);
+      expect(masked).toHaveLength(1);
+      const row = masked[0] as Record<string, unknown>;
+      expect(row).not.toHaveProperty("unit_cost");
+      expect(row).not.toHaveProperty("opening_val");
+      expect(row).not.toHaveProperty("inbound_val");
+      expect(row).not.toHaveProperty("outbound_val");
+      expect(row).not.toHaveProperty("closing_val");
+      expect(row.closing_qty).toBe(350);
+    }
+
+    // OWNER and ACCOUNTANT receive full cost & valuation columns
+    const ownerRows = rlsCostColumnMasking("OWNER", sampleRows);
+    expect((ownerRows[0] as NxtRowFull).unit_cost).toBe(85000);
+    expect((ownerRows[0] as NxtRowFull).closing_val).toBe(29750000);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-RBAC-02: stateTransitionGuard(doc, userPerms)
+  // ---------------------------------------------------------------------------
+  it("UT-RBAC-02: blocks direct UPDATE/DELETE when status !== NEW without *_approve permission", () => {
+    const staffPerms = resolvePermissionsForRole("WAREHOUSE_STAFF");
+    const salesPerms = resolvePermissionsForRole("SALES");
+    const managerPerms = resolvePermissionsForRole("WAREHOUSE_MANAGER");
+
+    // NEW status allowed for creator
+    expect(stateTransitionGuard({ kind: "inbound", status: "NEW" }, staffPerms, "UPDATE").allowed).toBe(true);
+    expect(stateTransitionGuard({ kind: "order", status: "NEW" }, salesPerms, "DELETE").allowed).toBe(true);
+
+    // Post-NEW blocked without *_approve
+    expect(() =>
+      stateTransitionGuard({ kind: "inbound", status: "CONFIRMED" }, staffPerms, "UPDATE"),
+    ).toThrow(/STATE_GUARD_VIOLATION|đã qua Mới/);
+
+    expect(() =>
+      stateTransitionGuard({ kind: "order", status: "PROCESSING" }, salesPerms, "DELETE"),
+    ).toThrow(/STATE_GUARD_VIOLATION|đã qua Mới/);
+
+    // Allowed when holding *_approve
+    expect(
+      stateTransitionGuard({ kind: "inbound", status: "CONFIRMED" }, managerPerms, "UPDATE").allowed,
+    ).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // UT-CACHE-01: cacheInvalidationOnMutation(event)
+  // ---------------------------------------------------------------------------
+  it("UT-CACHE-01: emits immediate cache invalidation events and checks updated_at/version on mutations", async () => {
+    const svc = new BinhAnInventoryService();
+    const receivedEvents: string[] = [];
+    svc.cache.subscribe((ev) => {
+      receivedEvents.push(ev.type);
+    });
+
+    // Populate cache entry
+    svc.cache.set("nxt:2026-12", [{ cached: true }], { version: 1, updated_at: "2026-12-29T00:00:00Z" });
+    expect(svc.cache.get("nxt:2026-12")).toBeDefined();
+
+    // Mutate product -> cache purged immediately & event emitted
+    const created = svc.createProduct(OWNER, {
+      sku_code: "BA05-1",
+      width_cm: 280,
+      name: "Vải mới cache test",
+      default_cost: 90000,
+    });
+    expect(svc.cache.get("nxt:2026-12")).toBeUndefined();
+    expect(receivedEvents).toContain("product.created");
+
+    // Stale version conflict check prevents silent overwrite
+    svc.updateProduct(OWNER, created.id, { name: "Vải cập nhật v2", expected_version: 1 });
+    expect(() =>
+      svc.updateProduct(OWNER, created.id, { name: "Ghi đè cũ", expected_version: 1 }),
+    ).toThrow(/STALE_VERSION_CONFLICT|đã thay đổi/);
+
+    // Confirm inbound receipt -> emits inbound.confirmed
+    const inb = svc.createInboundReceipt(MANAGER, {
+      items: [{ product_id: created.id, qty: 10, unit_cost: 90000 }],
+    });
+    await svc.confirmInboundReceipt(inb.id, MANAGER);
+    expect(receivedEvents).toContain("inbound.confirmed");
+
+    // Refund order -> emits order.refunded
+    svc.executeRefund(ACCOUNTANT, "ord-2026-001", { amount: 3820000, method: "BANK_TRANSFER" });
+    expect(receivedEvents).toContain("order.refunded");
+  });
+});
+
+describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks", () => {
+  it("enforces exact 26 atomic permissions x 5 roles, width_cm variant uniqueness, raw_spec_label & storage_locations", () => {
+    expect(RBAC_PERMISSIONS).toHaveLength(26);
+    expect(RBAC_ROLES).toHaveLength(5);
+
+    const svc = new BinhAnInventoryService();
+    // Same sku_code BA01-3 with different width_cm (280 & 320) coexist cleanly
+    const ba013 = svc.listProducts(OWNER, { q: "BA01-3" });
+    expect(ba013.map((p) => p.width_cm).sort()).toEqual([280, 320]);
+
+    // Duplicate (sku_code, width_cm) is rejected
+    expect(() =>
+      svc.createProduct(OWNER, { sku_code: "BA01-3", width_cm: 280, name: "Trùng khổ", default_cost: 90000 }),
+    ).toThrow(/DUPLICATE_SKU_VARIANT|Đã tồn tại/);
+
+    // Verbatim raw_spec_label & SKU_LOCATION with empty aisle/rack/bin
+    const ba0212 = svc.getProductById(OWNER, "prod-ba02-12-320");
+    expect(ba0212.raw_spec_label).toBe("BA02-12-320+-5cm");
+    expect(ba0212.location_code).toBe("BA02-12-320-5");
+    const locs = svc.listLocations(OWNER);
+    const skuLoc = locs.find((l) => l.location_code === "BA02-12-320-5");
+    expect(skuLoc?.location_type).toBe("SKU_LOCATION");
+    expect(skuLoc?.aisle).toBeNull();
+    expect(skuLoc?.rack).toBeNull();
+    expect(skuLoc?.bin).toBeNull();
+  });
+
+  it("enforces real-time session revocation on role change / user lock (TC-RBAC-01) and refund & overdraft guards (TC-ORD-04, TC-OUT-01)", async () => {
+    const svc = new BinhAnInventoryService();
+
+    // TC-RBAC-01: Locking user immediately revokes their active session
+    svc.setUserStatus(OWNER, "u-05", "LOCKED");
+    expect(() => svc.listOrders({ userId: "u-05", role: "SALES", sessionVersion: 1 })).toThrow(
+      /ACCOUNT_LOCKED|tạm khóa/,
+    );
+    svc.setUserStatus(OWNER, "u-05", "ACTIVE");
+    // Old sessionVersion=1 is now stale after status toggle bumped session_version
+    expect(() => svc.listOrders({ userId: "u-05", role: "SALES", sessionVersion: 1 })).toThrow(
+      /SESSION_REVOKED|thay đổi/,
+    );
+
+    // TC-ORD-04: Refund only enabled for CANCELLED + PAID + orders.refund
+    const cancelledPaid = svc.getOrderById(OWNER, "ord-2026-001");
+    expect(canRefundOrder(cancelledPaid, resolvePermissionsForRole("SALES"))).toBe(false);
+    expect(canRefundOrder(cancelledPaid, resolvePermissionsForRole("ACCOUNTANT"))).toBe(true);
+    expect(() =>
+      svc.executeRefund(SALES, "ord-2026-001", { amount: 100000, method: "CASH" }),
+    ).toThrow(/FORBIDDEN|không có quyền/);
+
+    // TC-OUT-01: Overdraft blocked for normal confirm; Manager/Owner must supply reason
+    const overSlip = svc.createOutboundSlip(MANAGER, {
+      receiver_name: "Khách gấp",
+      items: [{ product_id: "prod-pk-ray-24", qty: 999 }],
+    });
+    await expect(svc.confirmOutboundSlip(overSlip.id, MANAGER)).rejects.toThrow(/INSUFFICIENT_STOCK|không đủ tồn/);
+    await expect(
+      svc.confirmOutboundSlip(overSlip.id, MANAGER, { allow_overdraft: true, override_reason: "" }),
+    ).rejects.toThrow(/OVERRIDE_REASON_REQUIRED|Bắt buộc nhập lý do/);
+
+    const approved = await svc.confirmOutboundSlip(overSlip.id, MANAGER, {
+      allow_overdraft: true,
+      override_reason: "Khách dự án cần giao gấp, hàng nhập bổ sung chiều nay",
+    });
+    expect(approved.document.doc_status).toBe("CONFIRMED");
+    expect(approved.document.allow_overdraft).toBe(true);
+  });
+
+  it("searches orders by code, customer name, phone with/without spaces, and SKU (TC-ORD-02)", () => {
+    const svc = new BinhAnInventoryService();
+    expect(svc.listOrders(OWNER, { q: "0942454939" }).map((o) => o.order_no)).toContain("DH-2026-005");
+    expect(svc.listOrders(OWNER, { q: "0942 454 939" }).map((o) => o.order_no)).toContain("DH-2026-005");
+    expect(svc.listOrders(OWNER, { q: "Ngọc Diễm" }).map((o) => o.order_no)).toContain("DH-2026-005");
+    expect(svc.listOrders(OWNER, { q: "BA02-12" }).map((o) => o.order_no)).toContain("DH-2026-002");
+  });
+});

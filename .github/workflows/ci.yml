@@ -42,11 +42,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile || pnpm install
 
-      - name: Typecheck (Strict Mode)
-        run: pnpm typecheck
-
       - name: Build production bundles (NEVER run build on Oracle VM)
         run: pnpm build
+
+      - name: Typecheck (Strict Mode)
+        run: pnpm typecheck
 
       - name: Run Unit Tests
         run: pnpm test:unit

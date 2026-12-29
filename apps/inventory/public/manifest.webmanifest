@@ -1,0 +1,10 @@
+{
+  "name": "Xưởng Kho Bình An — Quản lý Tồn kho",
+  "short_name": "Kho Bình An",
+  "description": "PWA Mobile-first quản lý tồn kho vải, đơn hàng và phiếu nhập/xuất cho Chủ DN, Kho và Sale.",
+  "start_url": "/pwa",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1e3a8a",
+  "icons": []
+}

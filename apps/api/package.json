@@ -20,6 +20,7 @@
     "@connector-platform/contracts": "workspace:*",
     "@connector-platform/credentials": "workspace:*",
     "@connector-platform/database": "workspace:*",
+    "@connector-platform/inventory": "workspace:*",
     "@connector-platform/observability": "workspace:*",
     "@connector-platform/queue": "workspace:*",
     "@connector-platform/simulator": "workspace:*",

@@ -45,6 +45,7 @@ import {
   type InMemoryRateLimiter,
 } from "../plugins/rate-limiter.js";
 import { registerConsoleRoutes } from "./console.js";
+import { registerInventoryRoutes } from "./inventory.js";
 import { registerSimulatorRoutes } from "./simulator.js";
 
 export interface V1RoutesOptions {
@@ -821,3 +822,11 @@ export const v1ApiPlugin: FastifyPluginAsync<V1RoutesOptions> = async (
     enforceAppRole: options.enforceAppRole,
   });
 };
+
+  // ---------------------------------------------------------------------------
+  // 12. Binh An Inventory Management APIs (/v1/inventory/*)
+  // ---------------------------------------------------------------------------
+  registerInventoryRoutes(fastify, {
+    pool: options.pool,
+    enforceAppRole: options.enforceAppRole,
+  });

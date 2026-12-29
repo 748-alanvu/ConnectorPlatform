@@ -1,0 +1,161 @@
+import { z } from "zod";
+
+export const RoleKeySchema = z.enum([
+  "OWNER",
+  "ACCOUNTANT",
+  "WAREHOUSE_MANAGER",
+  "WAREHOUSE_STAFF",
+  "SALES",
+]);
+
+export const ItemTypeSchema = z.enum(["FABRIC", "ACCESSORY", "SERVICE"]);
+
+export const CreateProductSchema = z.object({
+  sku_code: z.string().trim().min(1).max(64),
+  width_cm: z.number().positive().nullable().optional(),
+  raw_spec_label: z.string().trim().max(150).nullable().optional(),
+  name: z.string().trim().min(1).max(200),
+  item_type: ItemTypeSchema.default("FABRIC"),
+  category: z.string().trim().max(100).optional().default("Vải rèm"),
+  color_code: z.string().trim().max(32).nullable().optional(),
+  color_name: z.string().trim().max(64).optional().default("Tiêu chuẩn"),
+  color_hex: z.string().trim().max(16).optional().default("#64748b"),
+  composition: z.string().trim().max(120).nullable().optional(),
+  description: z.string().trim().max(2000).optional().default(""),
+  pack_spec: z.string().trim().min(1).max(100).default("Cây 50m"),
+  unit: z.string().trim().min(1).max(20).default("m"),
+  location_code: z.string().trim().max(64).nullable().optional(),
+  min_stock_qty: z.number().min(0).optional().default(0),
+  default_cost: z.number().min(0).default(0),
+  sale_price: z.number().min(0).optional().default(0),
+  on_hand_qty: z.number().min(0).optional().default(0),
+  unit_conversions: z
+    .array(
+      z.object({
+        from_unit: z.string().trim().min(1).max(20),
+        to_unit: z.string().trim().min(1).max(20),
+        factor: z.number().positive(),
+      }),
+    )
+    .optional()
+    .default([]),
+  attributes: z.record(z.unknown()).optional().default({}),
+});
+
+export const UpdateProductSchema = CreateProductSchema.partial().extend({
+  expected_version: z.number().int().positive().optional(),
+  expected_updated_at: z.string().optional(),
+});
+
+export const OrderItemInputSchema = z.object({
+  product_id: z.string().trim().min(1).optional(),
+  sku_code: z.string().trim().min(1).max(64).optional(),
+  pack_spec: z.string().trim().min(1).max(100).optional(),
+  unit: z.string().trim().min(1).max(20).optional(),
+  sets_qty: z.number().int().min(0).optional().default(0),
+  qty: z.number().positive(),
+  unit_price: z.number().min(0).optional(),
+});
+
+export const CreateOrderSchema = z.object({
+  order_no: z.string().trim().min(1).max(50).optional(),
+  order_date: z.string().trim().optional(),
+  customer_name: z.string().trim().min(1).max(150),
+  customer_phone: z.string().trim().min(1).max(32),
+  customer_email: z.string().trim().max(150).nullable().optional(),
+  delivery_address: z.string().trim().max(500).optional().default(""),
+  pickup_address: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .default("199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM"),
+  salesperson_name: z.string().trim().max(150).optional().default("NGUYỄN NGỌC ANH TUẤN"),
+  bank_account_info: z
+    .string()
+    .trim()
+    .max(255)
+    .optional()
+    .default("5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng"),
+  payment_method: z.enum(["BANK_TRANSFER", "CASH", "COD"]).optional().default("BANK_TRANSFER"),
+  discount_pct: z.number().min(0).max(100).optional().default(0),
+  vat_pct: z.number().min(0).max(100).optional().default(0),
+  shipping_fee: z.number().min(0).optional().default(0),
+  items: z.array(OrderItemInputSchema).min(1),
+});
+
+export const ExecuteRefundSchema = z.object({
+  amount: z.number().positive(),
+  method: z.enum(["BANK_TRANSFER", "CASH"]).default("BANK_TRANSFER"),
+  transaction_ref: z.string().trim().max(100).nullable().optional(),
+  proof_url: z.string().trim().max(1000).nullable().optional(),
+  note: z.string().trim().max(500).nullable().optional(),
+});
+
+export const CreateInboundSchema = z.object({
+  document_no: z.string().trim().min(1).max(50).optional(),
+  doc_date: z.string().trim().optional(),
+  supplier_code: z.string().trim().max(32).nullable().optional(),
+  supplier_name: z.string().trim().max(150).nullable().optional(),
+  external_doc_no: z.string().trim().max(100).nullable().optional(),
+  is_leftover_return: z.boolean().optional().default(false),
+  note: z.string().trim().max(1000).nullable().optional(),
+  items: z
+    .array(
+      z.object({
+        product_id: z.string().trim().min(1).optional(),
+        sku_code: z.string().trim().min(1).max(64).optional(),
+        qty: z.number().positive(),
+        unit_cost: z.number().min(0).nullable().optional(),
+        condition: z.enum(["GOOD", "DAMAGED"]).optional().default("GOOD"),
+        rolls: z
+          .array(
+            z.object({
+              roll_code: z.string().trim().min(1),
+              length_m: z.number().positive(),
+            }),
+          )
+          .optional(),
+        note: z.string().trim().max(255).nullable().optional(),
+      }),
+    )
+    .min(1),
+});
+
+export const CreateOutboundSchema = z.object({
+  document_no: z.string().trim().min(1).max(50).optional(),
+  doc_date: z.string().trim().optional(),
+  outbound_reason: z
+    .enum(["SALE", "SAMPLE", "RETURN_SUPPLIER", "DISPOSAL", "PRODUCTION"])
+    .default("SALE"),
+  ref_order_code: z.string().trim().max(50).nullable().optional(),
+  receiver_name: z.string().trim().min(1).max(150),
+  pickup_address: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .default("Kho Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM"),
+  note: z.string().trim().max(1000).nullable().optional(),
+  items: z
+    .array(
+      z.object({
+        product_id: z.string().trim().min(1).optional(),
+        sku_code: z.string().trim().min(1).max(64).optional(),
+        qty: z.number().positive(),
+        note: z.string().trim().max(255).nullable().optional(),
+      }),
+    )
+    .min(1),
+});
+
+export const ConfirmOutboundSchema = z.object({
+  allow_overdraft: z.boolean().optional().default(false),
+  override_reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const CreateUserSchema = z.object({
+  full_name: z.string().trim().min(1).max(150),
+  account_identifier: z.string().trim().min(1).max(150),
+  role: RoleKeySchema,
+});

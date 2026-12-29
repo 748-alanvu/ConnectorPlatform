@@ -1,0 +1,25 @@
+{
+  "name": "@connector-platform/inventory-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Xưởng Kho Bình An — Web Admin v9 & PWA Mobile (Next.js 15 App Router)",
+  "dependencies": {
+    "@connector-platform/database": "workspace:*",
+    "@connector-platform/inventory": "workspace:*",
+    "next": "^15.1.6",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0"
+  },
+  "scripts": {
+    "dev": "next dev -p 3003",
+    "build": "next build",
+    "start": "next start -p 3003",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf .next dist"
+  }
+}

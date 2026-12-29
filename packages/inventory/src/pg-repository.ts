@@ -1,0 +1,1703 @@
+import { randomUUID } from "node:crypto";
+import {
+  withTenantTransaction,
+  type Pool,
+  type PoolClient,
+  type TenantTransactionOptions,
+} from "@connector-platform/database";
+import { InventoryCacheManager } from "./cache.js";
+import { calcLeftoverReturnCost, calcOrderTotals, roundMoney, roundQty } from "./costing.js";
+import { RBAC_PERMISSIONS, RBAC_ROLES } from "./rbac.js";
+import { BINH_AN_WAREHOUSE_ID } from "./seed-data.js";
+import type {
+  CreateInboundInput,
+  CreateOrderInput,
+  CreateOutboundInput,
+  CreateProductInput,
+  ProvisionalSlipPayload,
+} from "./service.js";
+import {
+  InventoryError,
+  type ActorContext,
+  type InventoryDocumentRecord,
+  type NxtRow,
+  type NxtRowFull,
+  type OrderItemSnapshot,
+  type OrderRecord,
+  type PermissionCode,
+  type Product,
+  type PublicProduct,
+  type RecalcJob,
+  type RefundRecord,
+  type RoleKey,
+  type StaffUser,
+  type StorageLocation,
+  type Supplier,
+} from "./types.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface PgInventoryContext {
+  pool: Pool;
+  tenantId: string;
+  warehouseId?: string;
+  actor: ActorContext;
+  txOptions?: TenantTransactionOptions;
+}
+
+export function mapPgError(error: unknown): never {
+  if (error instanceof InventoryError) throw error;
+  const errObj = (typeof error === "object" && error !== null ? error : {}) as {
+    code?: string;
+    message?: string;
+  };
+  const msg = errObj.message ?? (error instanceof Error ? error.message : String(error));
+  if (errObj.code === "23505" || msg.includes("uq_products_tenant_sku_width")) {
+    throw new InventoryError("DUPLICATE_SKU_VARIANT", `Bản ghi trùng khóa duy nhất: ${msg}`, 409);
+  }
+  if (msg.includes("FORBIDDEN_WAREHOUSE") || msg.includes("FORBIDDEN")) {
+    throw new InventoryError("FORBIDDEN", msg, 403);
+  }
+  if (msg.includes("STATE_GUARD_VIOLATION")) {
+    throw new InventoryError("STATE_GUARD_VIOLATION", msg, 403);
+  }
+  if (msg.includes("PRODUCT_HAS_TRANSACTIONS")) {
+    throw new InventoryError("PRODUCT_HAS_TRANSACTIONS", msg, 409);
+  }
+  if (msg.includes("INSUFFICIENT_STOCK")) {
+    throw new InventoryError("INSUFFICIENT_STOCK", msg, 409);
+  }
+  if (msg.includes("REFUND_NOT_ELIGIBLE") || msg.includes("VALIDATION_ERROR") || msg.includes("INVALID_")) {
+    throw new InventoryError("VALIDATION_ERROR", msg, 400);
+  }
+  if (msg.includes("NOT_FOUND")) {
+    throw new InventoryError("NOT_FOUND", msg, 404);
+  }
+  if (msg.includes("USER_HARD_DELETE_FORBIDDEN")) {
+    throw new InventoryError("USER_HARD_DELETE_FORBIDDEN", msg, 400);
+  }
+  throw new InventoryError("DATABASE_ERROR", msg, 500);
+}
+
+/**
+ * Sets transaction-local PostgreSQL session variables for FORCE RLS + RBAC RPC evaluation:
+ * - app.current_tenant_id (set by withTenantTransaction)
+ * - app.current_warehouse_id (optional warehouse scoping)
+ * - app.current_user_id (when valid UUID)
+ * - app.current_user_role
+ * - app.current_session_version (enforces real-time session revocation in inv_has_permission)
+ */
+export async function withInventoryActorTransaction<T>(
+  ctx: PgInventoryContext,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  try {
+    return await withTenantTransaction(
+      ctx.pool,
+      ctx.tenantId,
+      async (client) => {
+        if (ctx.warehouseId && UUID_RE.test(ctx.warehouseId)) {
+          await client.query("SELECT set_config('app.current_warehouse_id', $1, true)", [
+            ctx.warehouseId,
+          ]);
+        }
+        if (ctx.actor.userId && UUID_RE.test(ctx.actor.userId)) {
+          await client.query("SELECT set_config('app.current_user_id', $1, true)", [
+            ctx.actor.userId,
+          ]);
+        }
+        await client.query("SELECT set_config('app.current_user_role', $1, true)", [
+          ctx.actor.role,
+        ]);
+        if (typeof ctx.actor.sessionVersion === "number") {
+          await client.query("SELECT set_config('app.current_session_version', $1, true)", [
+            String(ctx.actor.sessionVersion),
+          ]);
+        }
+        return fn(client);
+      },
+      ctx.txOptions,
+    );
+  } catch (err) {
+    mapPgError(err);
+  }
+}
+
+export async function pgConfirmInboundReceipt(
+  ctx: PgInventoryContext,
+  docId: string,
+): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
+    const res = await client.query<{
+      result: { document_id: string; status: string; idempotent_replay: boolean };
+    }>("SELECT rpc_confirm_inbound_receipt($1::uuid, $2::uuid) AS result", [docId, actorUuid]);
+    return res.rows[0]!.result;
+  });
+}
+
+export async function pgConfirmOutboundSlip(
+  ctx: PgInventoryContext,
+  docId: string,
+  allowOverdraft = false,
+  overrideReason: string | null = null,
+): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
+    const res = await client.query<{
+      result: { document_id: string; status: string; idempotent_replay: boolean };
+    }>("SELECT rpc_confirm_outbound_slip($1::uuid, $2::uuid, $3::boolean, $4::text) AS result", [
+      docId,
+      actorUuid,
+      allowOverdraft,
+      overrideReason,
+    ]);
+    return res.rows[0]!.result;
+  });
+}
+
+export async function pgExecuteRefund(
+  ctx: PgInventoryContext,
+  params: {
+    orderId: string;
+    amount: number;
+    method: "CASH" | "BANK_TRANSFER";
+    txRef?: string | null;
+    proofUrl?: string | null;
+    note?: string | null;
+  },
+): Promise<{ refund_id: string }> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
+    const res = await client.query<{ refund_id: string }>(
+      "SELECT rpc_execute_refund($1::uuid, $2::numeric, $3::varchar, $4::varchar, $5::text, $6::uuid, $7::text) AS refund_id",
+      [
+        params.orderId,
+        params.amount,
+        params.method,
+        params.txRef ?? null,
+        params.proofUrl ?? null,
+        actorUuid,
+        params.note ?? null,
+      ],
+    );
+    return { refund_id: res.rows[0]!.refund_id };
+  });
+}
+
+export async function pgDeleteProduct(
+  ctx: PgInventoryContext,
+  productId: string,
+): Promise<{ product_id: string; deleted: boolean }> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
+    const res = await client.query<{ result: { product_id: string; deleted: boolean } }>(
+      "SELECT rpc_delete_product($1::uuid, $2::uuid) AS result",
+      [productId, actorUuid],
+    );
+    return res.rows[0]!.result;
+  });
+}
+
+export async function pgEnqueueRetroactiveRecalc(
+  ctx: PgInventoryContext,
+  params: { docId?: string | null; effectiveDate: string; reason?: string | null },
+): Promise<{ job_id: string }> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
+    const res = await client.query<{ job_id: string }>(
+      "SELECT rpc_enqueue_retroactive_recalc($1::uuid, $2::date, $3::uuid, $4::text) AS job_id",
+      [params.docId ?? null, params.effectiveDate, actorUuid, params.reason ?? null],
+    );
+    return { job_id: res.rows[0]!.job_id };
+  });
+}
+
+export async function pgGetNxtReport(
+  ctx: PgInventoryContext,
+  filter: { from?: string | null; to?: string | null; skuQ?: string | null } = {},
+): Promise<NxtRow[]> {
+  return withInventoryActorTransaction(ctx, async (client) => {
+    const res = await client.query<Record<string, unknown>>(
+      "SELECT * FROM rpc_get_nxt_report($1::date, $2::date, $3::text)",
+      [filter.from || null, filter.to || null, filter.skuQ || null],
+    );
+    return res.rows.map((row) => {
+      const base = {
+        product_id: String(row.product_id),
+        sku_code: String(row.sku_code),
+        width_cm: row.width_cm !== null ? Number(row.width_cm) : null,
+        product_name: String(row.product_name),
+        color_hex: "#64748b",
+        pack_spec: String(row.pack_spec),
+        unit: String(row.unit),
+        opening_qty: Number(row.opening_qty),
+        inbound_qty: Number(row.inbound_qty),
+        outbound_qty: Number(row.outbound_qty),
+        closing_qty: Number(row.closing_qty),
+      };
+      if (row.unit_cost === null) {
+        return base;
+      }
+      return {
+        ...base,
+        unit_cost: Number(row.unit_cost),
+        opening_val: Number(row.opening_val),
+        inbound_val: Number(row.inbound_val),
+        outbound_val: Number(row.outbound_val),
+        closing_val: Number(row.closing_val),
+      };
+    });
+  });
+}
+
+/**
+ * Full PostgreSQL / Supabase backed service for Binh An Inventory Management.
+ * Uses FORCE RLS + connector_app + atomic SQL RPCs + event-driven cache invalidation.
+ */
+export class PgBinhAnInventoryService {
+  public readonly cache = new InventoryCacheManager();
+  private readonly pool: Pool;
+  private readonly tenantId: string;
+  private readonly warehouseId?: string;
+  private readonly enforceAppRole: boolean;
+
+  constructor(options: {
+    pool: Pool;
+    tenantId: string;
+    warehouseId?: string;
+    enforceAppRole?: boolean;
+  }) {
+    this.pool = options.pool;
+    this.tenantId = options.tenantId;
+    this.warehouseId = options.warehouseId;
+    this.enforceAppRole = options.enforceAppRole ?? true;
+  }
+
+  private makeCtx(actor: ActorContext): PgInventoryContext {
+    return {
+      pool: this.pool,
+      tenantId: this.tenantId,
+      warehouseId: this.warehouseId,
+      actor,
+      txOptions: { enforceAppRole: this.enforceAppRole },
+    };
+  }
+
+  private async resolveDefaultWarehouseAndLocation(
+    client: PoolClient,
+  ): Promise<{ warehouseId: string; defaultLocationId: string }> {
+    const whRes = await client.query<{ id: string }>(
+      `SELECT id FROM warehouses WHERE tenant_id = $1 ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+      [this.tenantId],
+    );
+    const warehouseId = this.warehouseId ?? whRes.rows[0]?.id ?? BINH_AN_WAREHOUSE_ID;
+    const locRes = await client.query<{ location_id: string }>(
+      `SELECT location_id FROM storage_locations
+       WHERE tenant_id = $1 AND warehouse_id = $2
+       ORDER BY (location_code = 'DEFAULT') DESC, created_at ASC LIMIT 1`,
+      [this.tenantId, warehouseId],
+    );
+    let defaultLocationId = locRes.rows[0]?.location_id;
+    if (!defaultLocationId) {
+      const ins = await client.query<{ location_id: string }>(
+        `INSERT INTO storage_locations (tenant_id, warehouse_id, location_code, location_type, name)
+         VALUES ($1, $2, 'DEFAULT', 'DEFAULT', 'Vị trí mặc định')
+         ON CONFLICT (warehouse_id, location_code) DO UPDATE SET is_active = TRUE
+         RETURNING location_id`,
+        [this.tenantId, warehouseId],
+      );
+      defaultLocationId = ins.rows[0]!.location_id;
+    }
+    return { warehouseId, defaultLocationId };
+  }
+
+  private async assertDbPerm(client: PoolClient, perm: PermissionCode): Promise<void> {
+    const res = await client.query<{ allowed: boolean }>(
+      "SELECT inv_has_permission($1) AS allowed",
+      [perm],
+    );
+    if (!res.rows[0]?.allowed) {
+      throw new InventoryError("FORBIDDEN", `Thiếu quyền ${perm} hoặc phiên đã hết hạn.`, 403);
+    }
+  }
+
+  private async hasDbPerm(client: PoolClient, perm: PermissionCode): Promise<boolean> {
+    const res = await client.query<{ allowed: boolean }>(
+      "SELECT inv_has_permission($1) AS allowed",
+      [perm],
+    );
+    return Boolean(res.rows[0]?.allowed);
+  }
+
+  public async getActorPermissions(actor: ActorContext): Promise<PermissionCode[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<{ code: PermissionCode }>(
+        `SELECT p.code FROM permissions p WHERE inv_has_permission(p.code) = TRUE ORDER BY p.code`,
+      );
+      return res.rows.map((r) => r.code);
+    });
+  }
+
+  public async listLocations(actor: ActorContext): Promise<StorageLocation[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.view");
+      const res = await client.query<StorageLocation>(
+        `SELECT location_id, warehouse_id, location_code, location_type, aisle, rack, bin, name, is_active
+         FROM storage_locations ORDER BY location_code ASC`,
+      );
+      return res.rows;
+    });
+  }
+
+  public async listSuppliers(actor: ActorContext): Promise<Supplier[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "inbound.view");
+      const res = await client.query<Supplier>(
+        `SELECT code, name, COALESCE(address, '') AS address, COALESCE(phone, '') AS phone
+         FROM suppliers ORDER BY code ASC`,
+      );
+      return res.rows;
+    });
+  }
+
+  public async listProducts(
+    actor: ActorContext,
+    filter: { q?: string; item_type?: string; include_archived?: boolean } = {},
+  ): Promise<PublicProduct[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.view");
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+      if (!filter.include_archived) {
+        clauses.push(`p.status = 'ACTIVE'`);
+      }
+      if (filter.item_type) {
+        params.push(filter.item_type);
+        clauses.push(`p.item_type = $${params.length}`);
+      }
+      if (filter.q && filter.q.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(
+          `(p.sku_code ILIKE $${idx} OR p.name ILIKE $${idx} OR COALESCE(p.color_name,'') ILIKE $${idx} OR COALESCE(p.raw_spec_label,'') ILIKE $${idx} OR COALESCE(sl.location_code,'') ILIKE $${idx})`,
+        );
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const costCols = canCost ? `p.default_cost, p.avg_cost_price,` : "";
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT p.id, p.sku_code, p.width_cm, p.raw_spec_label, p.name, p.item_type,
+                COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
+                p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
+                p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
+                p.sale_price, p.attributes, p.status, p.version, p.updated_at,
+                COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+                COALESCE(bal.reserved_qty, 0) AS reserved_qty,
+                COALESCE(bal.damaged_qty, 0) AS damaged_qty
+         FROM products p
+         LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+         LEFT JOIN (
+           SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty, SUM(damaged_qty) AS damaged_qty
+           FROM stock_balances GROUP BY product_id
+         ) bal ON bal.product_id = p.id
+         ${whereSql}
+         ORDER BY p.sku_code ASC, COALESCE(p.width_cm, 0) ASC`,
+        params,
+      );
+      return res.rows.map((r) => this.mapProductRow(r, canCost));
+    });
+  }
+
+  public async getProductById(actor: ActorContext, idOrSku: string): Promise<PublicProduct> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.view");
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const costCols = canCost ? `p.default_cost, p.avg_cost_price,` : "";
+      const isUuid = UUID_RE.test(idOrSku);
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT p.id, p.sku_code, p.width_cm, p.raw_spec_label, p.name, p.item_type,
+                COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
+                p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
+                p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
+                p.sale_price, p.attributes, p.status, p.version, p.updated_at,
+                COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+                COALESCE(bal.reserved_qty, 0) AS reserved_qty,
+                COALESCE(bal.damaged_qty, 0) AS damaged_qty
+         FROM products p
+         LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+         LEFT JOIN (
+           SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty, SUM(damaged_qty) AS damaged_qty
+           FROM stock_balances GROUP BY product_id
+         ) bal ON bal.product_id = p.id
+         WHERE ${isUuid ? "p.id = $1::uuid" : "p.sku_code = $1"}
+         LIMIT 1`,
+        [idOrSku],
+      );
+      if (res.rows.length === 0) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy sản phẩm ${idOrSku}.`, 404);
+      }
+      return this.mapProductRow(res.rows[0]!, canCost);
+    });
+  }
+
+  public async createProduct(actor: ActorContext, input: CreateProductInput): Promise<Product> {
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.create");
+      const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+      let locId = defaultLocationId;
+      const locCode = input.location_code?.trim();
+      if (locCode && locCode !== "DEFAULT") {
+        const locRes = await client.query<{ location_id: string }>(
+          `INSERT INTO storage_locations (tenant_id, warehouse_id, location_code, location_type, name)
+           VALUES ($1, $2, $3, 'SKU_LOCATION', $4)
+           ON CONFLICT (warehouse_id, location_code) DO UPDATE SET updated_at = NOW()
+           RETURNING location_id`,
+          [this.tenantId, warehouseId, locCode, `Vị trí tem kho ${locCode}`],
+        );
+        locId = locRes.rows[0]!.location_id;
+      }
+
+      const defaultCost = roundMoney(input.default_cost ?? 0);
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO products (
+           tenant_id, sku_code, width_cm, raw_spec_label, name, item_type, category,
+           color_code, color_name, color_hex, composition, description, pack_spec, unit,
+           default_location_id, min_stock_qty, default_cost, avg_cost_price, sale_price, attributes
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17,$18,$19)
+         RETURNING *`,
+        [
+          this.tenantId,
+          input.sku_code.trim(),
+          input.width_cm ?? null,
+          input.raw_spec_label?.trim() || null,
+          input.name.trim(),
+          input.item_type ?? "FABRIC",
+          input.category ?? "Vải rèm",
+          input.color_code ?? null,
+          input.color_name ?? "Tiêu chuẩn",
+          input.color_hex ?? "#64748b",
+          input.composition ?? null,
+          input.description ?? "",
+          input.pack_spec ?? "Cây 50m",
+          input.unit ?? "m",
+          locId,
+          roundQty(input.min_stock_qty ?? 0),
+          defaultCost,
+          roundMoney(input.sale_price ?? 0),
+          JSON.stringify(input.attributes ?? {}),
+        ],
+      );
+      const row = res.rows[0]!;
+      const initialQty = roundQty(input.on_hand_qty ?? 0);
+      await client.query(
+        `INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, location_id, on_hand_qty)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (warehouse_id, product_id, location_id) DO NOTHING`,
+        [this.tenantId, warehouseId, row.id, locId, initialQty],
+      );
+      return this.mapProductRow(
+        { ...row, location_code: locCode || "DEFAULT", on_hand_qty: initialQty, reserved_qty: 0, damaged_qty: 0 },
+        true,
+      ) as Product;
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "product.created",
+      entityId: created.id,
+      entityKey: `product:${created.id}`,
+      prefixes: ["products", "nxt", "availability"],
+      version: created.version,
+      updated_at: created.updated_at,
+    });
+    return created;
+  }
+
+  public async updateProduct(
+    actor: ActorContext,
+    productId: string,
+    patch: Partial<CreateProductInput> & { expected_version?: number },
+  ): Promise<Product> {
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canCreate = await this.hasDbPerm(client, "products.create");
+      const canApprove = await this.hasDbPerm(client, "products.manage_approve");
+      if (!canCreate && !canApprove) {
+        throw new InventoryError("FORBIDDEN", "Không có quyền cập nhật sản phẩm.", 403);
+      }
+
+      const curRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM products WHERE id = $1::uuid FOR UPDATE`,
+        [productId],
+      );
+      const cur = curRes.rows[0];
+      if (!cur) throw new InventoryError("NOT_FOUND", `Không tìm thấy sản phẩm ${productId}.`, 404);
+      if (typeof patch.expected_version === "number" && Number(cur.version) !== patch.expected_version) {
+        throw new InventoryError("STALE_VERSION_CONFLICT", "Phiên bản sản phẩm đã thay đổi, vui lòng tải lại.", 409);
+      }
+
+      const txCheck = await client.query<{ has_tx: boolean }>(
+        `SELECT (
+           EXISTS (SELECT 1 FROM order_items WHERE product_id = $1::uuid)
+           OR EXISTS (SELECT 1 FROM inventory_document_items WHERE product_id = $1::uuid)
+           OR EXISTS (SELECT 1 FROM stock_movements WHERE product_id = $1::uuid)
+         ) AS has_tx`,
+        [productId],
+      );
+      const sensitive =
+        (patch.sku_code !== undefined && patch.sku_code !== cur.sku_code) ||
+        (patch.unit !== undefined && patch.unit !== cur.unit) ||
+        (patch.pack_spec !== undefined && patch.pack_spec !== cur.pack_spec) ||
+        (patch.default_cost !== undefined && Number(patch.default_cost) !== Number(cur.default_cost));
+      if (txCheck.rows[0]?.has_tx && sensitive && !canApprove) {
+        throw new InventoryError("FORBIDDEN_SENSITIVE_UPDATE", "Cần quyền products.manage_approve.", 403);
+      }
+
+      const updRes = await client.query<Record<string, unknown>>(
+        `UPDATE products
+         SET name = COALESCE($2, name),
+             width_cm = COALESCE($3, width_cm),
+             raw_spec_label = COALESCE($4, raw_spec_label),
+             pack_spec = COALESCE($5, pack_spec),
+             unit = COALESCE($6, unit),
+             default_cost = COALESCE($7, default_cost),
+             sale_price = COALESCE($8, sale_price),
+             version = version + 1,
+             updated_at = NOW()
+         WHERE id = $1::uuid
+         RETURNING *`,
+        [
+          productId,
+          patch.name ?? null,
+          patch.width_cm ?? null,
+          patch.raw_spec_label ?? null,
+          patch.pack_spec ?? null,
+          patch.unit ?? null,
+          patch.default_cost !== undefined ? roundMoney(patch.default_cost) : null,
+          patch.sale_price !== undefined ? roundMoney(patch.sale_price) : null,
+        ],
+      );
+      return this.mapProductRow(updRes.rows[0]!, true) as Product;
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "product.updated",
+      entityId: updated.id,
+      entityKey: `product:${updated.id}`,
+      prefixes: ["products", "nxt", "availability"],
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
+  }
+
+  public async deleteProductGuard(
+    actor: ActorContext,
+    productId: string,
+  ): Promise<{ deleted: true; product_id: string }> {
+    const res = await pgDeleteProduct(this.makeCtx(actor), productId);
+    this.cache.invalidateOnMutation({
+      type: "product.deleted",
+      entityId: productId,
+      entityKey: `product:${productId}`,
+      prefixes: ["products", "nxt", "availability"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return { deleted: true, product_id: res.product_id };
+  }
+
+  public async archiveProduct(actor: ActorContext, productId: string): Promise<Product> {
+    const archived = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.manage_approve");
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE products SET status = 'ARCHIVED', version = version + 1, updated_at = NOW()
+         WHERE id = $1::uuid RETURNING *`,
+        [productId],
+      );
+      if (res.rows.length === 0) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy sản phẩm ${productId}.`, 404);
+      }
+      return this.mapProductRow(res.rows[0]!, true) as Product;
+    });
+    this.cache.invalidateOnMutation({
+      type: "product.archived",
+      entityId: archived.id,
+      entityKey: `product:${archived.id}`,
+      prefixes: ["products", "nxt", "availability"],
+      version: archived.version,
+      updated_at: archived.updated_at,
+    });
+    return archived;
+  }
+
+  public async listOrders(
+    actor: ActorContext,
+    filter: {
+      q?: string;
+      order_status?: string;
+      fulfillment_status?: string;
+      payment_status?: string;
+      from?: string;
+      to?: string;
+    } = {},
+  ): Promise<OrderRecord[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "orders.view");
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+      if (filter.q && filter.q.trim()) {
+        const q = filter.q.trim();
+        params.push(`%${q}%`);
+        const p1 = params.length;
+        params.push(`%${q.replace(/\s+/g, "")}%`);
+        const p2 = params.length;
+        clauses.push(
+          `(o.order_no ILIKE $${p1} OR o.customer_name ILIKE $${p1} OR regexp_replace(o.customer_phone, '\\s+', '', 'g') ILIKE $${p2} OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.sku_code ILIKE $${p1}))`,
+        );
+      }
+      if (filter.order_status) {
+        params.push(filter.order_status);
+        clauses.push(`o.order_status = $${params.length}`);
+      }
+      if (filter.fulfillment_status) {
+        params.push(filter.fulfillment_status);
+        clauses.push(`o.fulfillment_status = $${params.length}`);
+      }
+      if (filter.payment_status) {
+        params.push(filter.payment_status);
+        clauses.push(`o.payment_status = $${params.length}`);
+      }
+      if (filter.from) {
+        params.push(filter.from);
+        clauses.push(`o.order_date >= $${params.length}::date`);
+      }
+      if (filter.to) {
+        params.push(filter.to);
+        clauses.push(`o.order_date <= $${params.length}::date`);
+      }
+
+      const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const ordRes = await client.query<Record<string, unknown>>(
+        `SELECT o.*,
+                EXISTS (SELECT 1 FROM inventory_documents d WHERE d.ref_order_code = o.order_no AND d.doc_type = 'OUTBOUND') AS has_outbound
+         FROM orders o
+         ${whereSql}
+         ORDER BY o.order_date DESC, o.created_at DESC`,
+        params,
+      );
+      if (ordRes.rows.length === 0) return [];
+      const orderIds = ordRes.rows.map((r) => String(r.id));
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM order_items WHERE order_id = ANY($1::uuid[])`,
+        [orderIds],
+      );
+      const byOrder = new Map<string, OrderItemSnapshot[]>();
+      for (const it of itemsRes.rows) {
+        const oid = String(it.order_id);
+        const list = byOrder.get(oid) ?? [];
+        list.push({
+          id: String(it.id),
+          product_id: String(it.product_id),
+          sku_code: String(it.sku_code),
+          product_name: String(it.product_name),
+          color_name: String(it.color_name ?? ""),
+          pack_spec: String(it.pack_spec),
+          unit: String(it.unit),
+          sets_qty: Number(it.sets_qty ?? 0),
+          qty: Number(it.qty),
+          unit_price: Number(it.unit_price),
+          total_price: Number(it.total_price),
+        });
+        byOrder.set(oid, list);
+      }
+      return ordRes.rows.map((o) => this.mapOrderRow(o, byOrder.get(String(o.id)) ?? []));
+    });
+  }
+
+  public async getOrderById(actor: ActorContext, idOrNo: string): Promise<OrderRecord> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "orders.view");
+      const isUuid = UUID_RE.test(idOrNo);
+      const ordRes = await client.query<Record<string, unknown>>(
+        `SELECT o.*,
+                EXISTS (SELECT 1 FROM inventory_documents d WHERE d.ref_order_code = o.order_no AND d.doc_type = 'OUTBOUND') AS has_outbound
+         FROM orders o
+         WHERE ${isUuid ? "o.id = $1::uuid" : "o.order_no = $1"}
+         LIMIT 1`,
+        [idOrNo],
+      );
+      const ord = ordRes.rows[0];
+      if (!ord) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${idOrNo}.`, 404);
+      }
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM order_items WHERE order_id = $1::uuid`,
+        [ord.id],
+      );
+      const items: OrderItemSnapshot[] = itemsRes.rows.map((it) => ({
+        id: String(it.id),
+        product_id: String(it.product_id),
+        sku_code: String(it.sku_code),
+        product_name: String(it.product_name),
+        color_name: String(it.color_name ?? ""),
+        pack_spec: String(it.pack_spec),
+        unit: String(it.unit),
+        sets_qty: Number(it.sets_qty ?? 0),
+        qty: Number(it.qty),
+        unit_price: Number(it.unit_price),
+        total_price: Number(it.total_price),
+      }));
+      return this.mapOrderRow(ord, items);
+    });
+  }
+
+  public async createOrderSnapshot(actor: ActorContext, input: CreateOrderInput): Promise<OrderRecord> {
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "orders.create");
+      const snapItems: Array<Omit<OrderItemSnapshot, "id">> = [];
+      for (const item of input.items) {
+        const byUuid = item.product_id && UUID_RE.test(item.product_id);
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT id, sku_code, name, color_name, pack_spec, unit, sale_price
+           FROM products WHERE ${byUuid ? "id = $1::uuid" : "sku_code = $1"} LIMIT 1`,
+          [byUuid ? item.product_id : (item.sku_code ?? item.product_id)],
+        );
+        const prod = pRes.rows[0];
+        if (!prod) {
+          throw new InventoryError("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm trong đơn hàng.", 404);
+        }
+        const qty = roundQty(item.qty);
+        const unitPrice = roundMoney(item.unit_price ?? Number(prod.sale_price ?? 0));
+        snapItems.push({
+          product_id: String(prod.id),
+          sku_code: String(prod.sku_code),
+          product_name: String(prod.name),
+          color_name: String(prod.color_name ?? ""),
+          pack_spec: item.pack_spec?.trim() || String(prod.pack_spec),
+          unit: item.unit?.trim() || String(prod.unit),
+          sets_qty: item.sets_qty ?? 0,
+          qty,
+          unit_price: unitPrice,
+          total_price: roundMoney(qty * unitPrice),
+        });
+      }
+
+      const totals = calcOrderTotals(
+        snapItems,
+        input.discount_pct ?? 0,
+        input.vat_pct ?? 0,
+        input.shipping_fee ?? 0,
+      );
+      const orderNo =
+        input.order_no?.trim() ||
+        `DH-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const ordRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO orders (
+           tenant_id, order_no, order_date, customer_name, customer_phone, customer_email,
+           delivery_address, pickup_address, salesperson_name, bank_account_info, payment_method,
+           discount_pct, vat_pct, shipping_fee, subtotal_amount, discount_amount, vat_amount, total_amount, created_by
+         ) VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         RETURNING *`,
+        [
+          this.tenantId,
+          orderNo,
+          input.order_date ?? null,
+          input.customer_name.trim(),
+          input.customer_phone.trim(),
+          input.customer_email ?? null,
+          input.delivery_address ?? "",
+          input.pickup_address ?? "199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM",
+          input.salesperson_name ?? "NGUYỄN NGỌC ANH TUẤN",
+          input.bank_account_info ?? "5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng",
+          input.payment_method ?? "BANK_TRANSFER",
+          totals.discountPct,
+          totals.vatPct,
+          totals.shippingFee,
+          totals.subtotal,
+          totals.discountAmount,
+          totals.vatAmount,
+          totals.total,
+          actorUuid,
+        ],
+      );
+      const ord = ordRes.rows[0]!;
+      const savedItems: OrderItemSnapshot[] = [];
+      for (const s of snapItems) {
+        const itRes = await client.query<Record<string, unknown>>(
+          `INSERT INTO order_items (
+             tenant_id, order_id, product_id, sku_code, product_name, color_name, pack_spec, unit, sets_qty, qty, unit_price
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+          [
+            this.tenantId,
+            ord.id,
+            s.product_id,
+            s.sku_code,
+            s.product_name,
+            s.color_name,
+            s.pack_spec,
+            s.unit,
+            s.sets_qty,
+            s.qty,
+            s.unit_price,
+          ],
+        );
+        savedItems.push({ ...s, id: String(itRes.rows[0]!.id) });
+      }
+      return this.mapOrderRow({ ...ord, has_outbound: false }, savedItems);
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "order.created",
+      entityId: created.id,
+      entityKey: `order:${created.id}`,
+      prefixes: ["orders", "nxt", "availability"],
+      version: created.version,
+      updated_at: created.updated_at,
+    });
+    return created;
+  }
+
+  public async updateOrder(
+    actor: ActorContext,
+    orderId: string,
+    patch: Record<string, unknown>,
+  ): Promise<OrderRecord> {
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE orders
+         SET customer_name = COALESCE($2, customer_name),
+             customer_phone = COALESCE($3, customer_phone),
+             delivery_address = COALESCE($4, delivery_address),
+             order_status = COALESCE($5::inv_order_status, order_status),
+             fulfillment_status = COALESCE($6::inv_fulfillment_status, fulfillment_status),
+             payment_status = COALESCE($7::inv_payment_status, payment_status),
+             cancel_reason = COALESCE($8, cancel_reason)
+         WHERE id = $1::uuid
+         RETURNING *`,
+        [
+          orderId,
+          patch.customer_name ?? null,
+          patch.customer_phone ?? null,
+          patch.delivery_address ?? null,
+          patch.order_status ?? null,
+          patch.fulfillment_status ?? null,
+          patch.payment_status ?? null,
+          patch.cancel_reason ?? null,
+        ],
+      );
+      if (res.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn ${orderId}.`, 404);
+      return this.mapOrderRow(res.rows[0]!, []);
+    });
+    this.cache.invalidateOnMutation({
+      type: "order.updated",
+      entityId: updated.id,
+      entityKey: `order:${updated.id}`,
+      prefixes: ["orders", "nxt"],
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
+  }
+
+  public async deleteOrder(actor: ActorContext, orderId: string): Promise<{ deleted: true; order_id: string }> {
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query(`DELETE FROM orders WHERE id = $1::uuid`, [orderId]);
+      if ((res.rowCount ?? 0) === 0) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${orderId}.`, 404);
+      }
+    });
+    this.cache.invalidateOnMutation({
+      type: "order.deleted",
+      entityId: orderId,
+      entityKey: `order:${orderId}`,
+      prefixes: ["orders", "nxt"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return { deleted: true, order_id: orderId };
+  }
+
+  public async getProvisionalSlip(actor: ActorContext, orderId: string): Promise<ProvisionalSlipPayload> {
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "orders.slip_export");
+    });
+    const order = await this.getOrderById(actor, orderId);
+    return {
+      company_name: "CÔNG TY TNHH SẢN XUẤT KINH DOANH XUẤT NHẬP KHẨU BÌNH AN",
+      company_address: "199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM",
+      company_hotline: "0913.118.135 - 0912.581.838 - 0916.249.696",
+      file_base: `PTT_${order.order_date.replace(/-/g, "")}_${order.order_no}`,
+      order,
+    };
+  }
+
+  public async executeRefund(
+    actor: ActorContext,
+    orderId: string,
+    input: { amount: number; method: "BANK_TRANSFER" | "CASH"; transaction_ref?: string | null; proof_url?: string | null; note?: string | null },
+  ): Promise<{ refund: RefundRecord; order: OrderRecord }> {
+    const { refund_id } = await pgExecuteRefund(this.makeCtx(actor), {
+      orderId,
+      amount: input.amount,
+      method: input.method,
+      txRef: input.transaction_ref,
+      proofUrl: input.proof_url,
+      note: input.note,
+    });
+    const order = await this.getOrderById(actor, orderId);
+    this.cache.invalidateOnMutation({
+      type: "order.refunded",
+      entityId: order.id,
+      entityKey: `order:${order.id}`,
+      prefixes: ["orders"],
+      version: order.version,
+      updated_at: order.updated_at,
+    });
+    return {
+      refund: {
+        id: refund_id,
+        order_id: order.id,
+        order_no: order.order_no,
+        amount: roundMoney(input.amount),
+        method: input.method,
+        transaction_ref: input.transaction_ref ?? null,
+        proof_url: input.proof_url ?? null,
+        note: input.note ?? null,
+        refunded_by: actor.userId,
+        refunded_at: new Date().toISOString(),
+      },
+      order,
+    };
+  }
+
+  public async listInboundReceipts(
+    actor: ActorContext,
+    filter: { q?: string; status?: string; from?: string; to?: string } = {},
+  ): Promise<InventoryDocumentRecord[]> {
+    return this.listDocuments(actor, ["INBOUND", "RETURN_IN"], "inbound.view", filter);
+  }
+
+  public async listOutboundSlips(
+    actor: ActorContext,
+    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string } = {},
+  ): Promise<InventoryDocumentRecord[]> {
+    return this.listDocuments(actor, ["OUTBOUND", "DISPOSAL"], "outbound.view", filter);
+  }
+
+  private async listDocuments(
+    actor: ActorContext,
+    types: string[],
+    requiredPerm: PermissionCode,
+    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string },
+  ): Promise<InventoryDocumentRecord[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, requiredPerm);
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const params: unknown[] = [types];
+      const clauses: string[] = [`d.doc_type = ANY($1::inv_doc_type[])`];
+      if (filter.status) {
+        params.push(filter.status);
+        clauses.push(`d.doc_status = $${params.length}::inv_doc_status`);
+      }
+      if (filter.reason) {
+        params.push(filter.reason);
+        clauses.push(`d.outbound_reason = $${params.length}::inv_outbound_reason`);
+      }
+      if (filter.from) {
+        params.push(filter.from);
+        clauses.push(`d.doc_date >= $${params.length}::date`);
+      }
+      if (filter.to) {
+        params.push(filter.to);
+        clauses.push(`d.doc_date <= $${params.length}::date`);
+      }
+      if (filter.q && filter.q.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(
+          `(d.document_no ILIKE $${idx} OR COALESCE(d.supplier_code,'') ILIKE $${idx} OR COALESCE(d.supplier_name,'') ILIKE $${idx} OR COALESCE(d.ref_order_code,'') ILIKE $${idx} OR COALESCE(d.receiver_name,'') ILIKE $${idx})`,
+        );
+      }
+
+      const docsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM inventory_documents d WHERE ${clauses.join(" AND ")} ORDER BY d.doc_date DESC, d.created_at DESC`,
+        params,
+      );
+      if (docsRes.rows.length === 0) return [];
+      const docIds = docsRes.rows.map((r) => String(r.id));
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT di.*, p.sku_code, p.name AS product_name, p.color_name, COALESCE(di.pack_spec, p.pack_spec) AS eff_pack_spec, COALESCE(di.unit, p.unit) AS eff_unit
+         FROM inventory_document_items di
+         JOIN products p ON p.id = di.product_id
+         WHERE di.document_id = ANY($1::uuid[])`,
+        [docIds],
+      );
+      const itemsByDoc = new Map<string, InventoryDocumentRecord["items"]>();
+      for (const it of itemsRes.rows) {
+        const did = String(it.document_id);
+        const arr = itemsByDoc.get(did) ?? [];
+        arr.push({
+          id: String(it.id),
+          product_id: String(it.product_id),
+          sku_code: String(it.sku_code),
+          product_name: String(it.product_name),
+          color_name: String(it.color_name ?? ""),
+          pack_spec: String(it.eff_pack_spec),
+          unit: String(it.eff_unit),
+          qty: Number(it.qty),
+          ...(canCost && it.unit_cost !== null ? { unit_cost: Number(it.unit_cost) } : {}),
+          condition: (it.condition as "GOOD" | "DAMAGED") ?? "GOOD",
+          note: (it.note as string | null) ?? null,
+        });
+        itemsByDoc.set(did, arr);
+      }
+      return docsRes.rows.map((d) => this.mapDocRow(d, itemsByDoc.get(String(d.id)) ?? []));
+    });
+  }
+
+  public async createInboundReceipt(
+    actor: ActorContext,
+    input: CreateInboundInput,
+  ): Promise<InventoryDocumentRecord> {
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "inbound.create");
+      const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+      const isLeftover = Boolean(input.is_leftover_return);
+      const docNo =
+        input.document_no?.trim() ||
+        `${isLeftover ? "NL" : "PN"}-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+
+      const docRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO inventory_documents (
+           tenant_id, document_no, doc_type, doc_status, warehouse_id, supplier_code, supplier_name,
+           external_doc_no, doc_date, is_leftover_return, note, created_by
+         ) VALUES ($1,$2,$3,'NEW',$4,$5,$6,$7,COALESCE($8::date, CURRENT_DATE),$9,$10,$11)
+         RETURNING *`,
+        [
+          this.tenantId,
+          docNo,
+          isLeftover ? "RETURN_IN" : "INBOUND",
+          warehouseId,
+          input.supplier_code ?? null,
+          input.supplier_name ?? null,
+          input.external_doc_no ?? null,
+          input.doc_date ?? null,
+          isLeftover,
+          input.note ?? null,
+          actorUuid,
+        ],
+      );
+      const doc = docRes.rows[0]!;
+      const savedItems: InventoryDocumentRecord["items"] = [];
+      for (const item of input.items) {
+        const byUuid = item.product_id && UUID_RE.test(item.product_id);
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT id, sku_code, name, color_name, pack_spec, unit, default_cost, default_location_id
+           FROM products WHERE ${byUuid ? "id = $1::uuid" : "sku_code = $1"} LIMIT 1`,
+          [byUuid ? item.product_id : (item.sku_code ?? item.product_id)],
+        );
+        const prod = pRes.rows[0];
+        if (!prod) throw new InventoryError("PRODUCT_NOT_FOUND", "Không tìm thấy SKU.", 404);
+        const effCost = isLeftover
+          ? calcLeftoverReturnCost({ default_cost: Number(prod.default_cost) })
+          : item.unit_cost !== undefined && item.unit_cost !== null
+            ? roundMoney(item.unit_cost)
+            : Number(prod.default_cost);
+        const locId = String(prod.default_location_id ?? defaultLocationId);
+        const itRes = await client.query<{ id: string }>(
+          `INSERT INTO inventory_document_items (
+             tenant_id, document_id, product_id, location_id, qty, unit_cost, condition, pack_spec, unit, note
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+          [
+            this.tenantId,
+            doc.id,
+            prod.id,
+            locId,
+            roundQty(item.qty),
+            effCost,
+            item.condition ?? "GOOD",
+            prod.pack_spec,
+            prod.unit,
+            item.note ?? null,
+          ],
+        );
+        savedItems.push({
+          id: itRes.rows[0]!.id,
+          product_id: String(prod.id),
+          sku_code: String(prod.sku_code),
+          product_name: String(prod.name),
+          color_name: String(prod.color_name ?? ""),
+          pack_spec: String(prod.pack_spec),
+          unit: String(prod.unit),
+          qty: roundQty(item.qty),
+          unit_cost: effCost,
+          condition: item.condition ?? "GOOD",
+          note: item.note ?? null,
+        });
+      }
+      return this.mapDocRow(doc, savedItems);
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "inbound.created",
+      entityId: created.id,
+      entityKey: `doc:${created.id}`,
+      prefixes: ["inbound", "nxt"],
+      version: created.version,
+      updated_at: created.updated_at,
+    });
+    return created;
+  }
+
+  public async updateInboundReceipt(
+    actor: ActorContext,
+    receiptId: string,
+    patch: { note?: string | null; doc_date?: string },
+  ): Promise<InventoryDocumentRecord> {
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE inventory_documents
+         SET note = COALESCE($2, note),
+             doc_date = COALESCE($3::date, doc_date)
+         WHERE id = $1::uuid
+         RETURNING *`,
+        [receiptId, patch.note ?? null, patch.doc_date ?? null],
+      );
+      if (res.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu ${receiptId}.`, 404);
+      return this.mapDocRow(res.rows[0]!, []);
+    });
+    this.cache.invalidateOnMutation({
+      type: "inbound.updated",
+      entityId: updated.id,
+      entityKey: `doc:${updated.id}`,
+      prefixes: ["inbound", "nxt"],
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
+  }
+
+  public async deleteInboundReceipt(actor: ActorContext, receiptId: string): Promise<{ deleted: true; document_id: string }> {
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query(`DELETE FROM inventory_documents WHERE id = $1::uuid`, [receiptId]);
+      if ((res.rowCount ?? 0) === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu ${receiptId}.`, 404);
+    });
+    this.cache.invalidateOnMutation({
+      type: "inbound.deleted",
+      entityId: receiptId,
+      entityKey: `doc:${receiptId}`,
+      prefixes: ["inbound", "nxt"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return { deleted: true, document_id: receiptId };
+  }
+
+  public async confirmInboundReceipt(
+    receiptId: string,
+    actor: ActorContext,
+  ): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+    const res = await pgConfirmInboundReceipt(this.makeCtx(actor), receiptId);
+    this.cache.invalidateOnMutation({
+      type: "inbound.confirmed",
+      entityId: receiptId,
+      entityKey: `doc:${receiptId}`,
+      prefixes: ["inbound", "products", "nxt", "availability"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return res;
+  }
+
+  public async recalculateFromRetroactiveEdit(
+    effectiveDate: string,
+    actor: ActorContext,
+    options: { documentId?: string | null; reason?: string | null } = {},
+  ): Promise<{ job: RecalcJob; queuedAsync: true }> {
+    const { job_id } = await pgEnqueueRetroactiveRecalc(this.makeCtx(actor), {
+      docId: options.documentId ?? null,
+      effectiveDate,
+      reason: options.reason ?? null,
+    });
+    const now = new Date().toISOString();
+    this.cache.invalidateOnMutation({
+      type: "inbound.retroactive_recalc_queued",
+      entityId: job_id,
+      entityKey: `recalc_job:${job_id}`,
+      prefixes: ["nxt"],
+      version: 1,
+      updated_at: now,
+    });
+    return {
+      job: {
+        id: job_id,
+        trigger_document_id: options.documentId ?? null,
+        effective_from_date: effectiveDate,
+        status: "QUEUED",
+        requested_by: actor.userId,
+        reason: options.reason ?? null,
+        created_at: now,
+        completed_at: null,
+      },
+      queuedAsync: true,
+    };
+  }
+
+  public async createOutboundSlip(
+    actor: ActorContext,
+    input: CreateOutboundInput,
+  ): Promise<InventoryDocumentRecord> {
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "outbound.create");
+      const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+      const docNo =
+        input.document_no?.trim() ||
+        `PX-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const docRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO inventory_documents (
+           tenant_id, document_no, doc_type, doc_status, outbound_reason, warehouse_id,
+           ref_order_code, receiver_name, pickup_address, doc_date, note, created_by
+         ) VALUES ($1,$2,'OUTBOUND','NEW',$3,$4,$5,$6,$7,COALESCE($8::date, CURRENT_DATE),$9,$10)
+         RETURNING *`,
+        [
+          this.tenantId,
+          docNo,
+          input.outbound_reason ?? "SALE",
+          warehouseId,
+          input.ref_order_code ?? null,
+          input.receiver_name.trim(),
+          input.pickup_address ?? "Kho Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+          input.doc_date ?? null,
+          input.note ?? null,
+          actorUuid,
+        ],
+      );
+      const doc = docRes.rows[0]!;
+      const savedItems: InventoryDocumentRecord["items"] = [];
+      for (const item of input.items) {
+        const byUuid = item.product_id && UUID_RE.test(item.product_id);
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT id, sku_code, name, color_name, pack_spec, unit, default_location_id
+           FROM products WHERE ${byUuid ? "id = $1::uuid" : "sku_code = $1"} LIMIT 1`,
+          [byUuid ? item.product_id : (item.sku_code ?? item.product_id)],
+        );
+        const prod = pRes.rows[0];
+        if (!prod) throw new InventoryError("PRODUCT_NOT_FOUND", "Không tìm thấy SKU.", 404);
+        const locId = String(prod.default_location_id ?? defaultLocationId);
+        const itRes = await client.query<{ id: string }>(
+          `INSERT INTO inventory_document_items (
+             tenant_id, document_id, product_id, location_id, qty, pack_spec, unit, note
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+          [this.tenantId, doc.id, prod.id, locId, roundQty(item.qty), prod.pack_spec, prod.unit, item.note ?? null],
+        );
+        savedItems.push({
+          id: itRes.rows[0]!.id,
+          product_id: String(prod.id),
+          sku_code: String(prod.sku_code),
+          product_name: String(prod.name),
+          color_name: String(prod.color_name ?? ""),
+          pack_spec: String(prod.pack_spec),
+          unit: String(prod.unit),
+          qty: roundQty(item.qty),
+          condition: "GOOD",
+          note: item.note ?? null,
+        });
+      }
+      return this.mapDocRow(doc, savedItems);
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "outbound.created",
+      entityId: created.id,
+      entityKey: `doc:${created.id}`,
+      prefixes: ["outbound", "orders", "nxt"],
+      version: created.version,
+      updated_at: created.updated_at,
+    });
+    return created;
+  }
+
+  public async confirmOutboundSlip(
+    slipId: string,
+    actor: ActorContext,
+    options: { allow_overdraft?: boolean; override_reason?: string | null } = {},
+  ): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+    const res = await pgConfirmOutboundSlip(
+      this.makeCtx(actor),
+      slipId,
+      Boolean(options.allow_overdraft),
+      options.override_reason ?? null,
+    );
+    this.cache.invalidateOnMutation({
+      type: "outbound.confirmed",
+      entityId: slipId,
+      entityKey: `doc:${slipId}`,
+      prefixes: ["outbound", "products", "nxt", "availability"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return res;
+  }
+
+  public async deleteOutboundSlip(actor: ActorContext, slipId: string): Promise<{ deleted: true; document_id: string }> {
+    return this.deleteInboundReceipt(actor, slipId);
+  }
+
+  public async getNxtReport(
+    actor: ActorContext,
+    filter: { sku_q?: string; order_q?: string; from?: string; to?: string } = {},
+  ): Promise<NxtRow[]> {
+    return pgGetNxtReport(this.makeCtx(actor), {
+      from: filter.from || null,
+      to: filter.to || null,
+      skuQ: filter.sku_q || null,
+    });
+  }
+
+  public async exportNxtCsv(
+    actor: ActorContext,
+    filter: { sku_q?: string; order_q?: string; from?: string; to?: string } = {},
+  ): Promise<string> {
+    const canCost = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "nxt.data_export");
+      return this.hasDbPerm(client, "nxt.view_cost");
+    });
+    const rows = await this.getNxtReport(actor, filter);
+    const headers = canCost
+      ? ["Ma_SP", "Ten_San_Pham", "Quy_Cach", "DVT_Chinh", "Gia_Von", "SL_Dau_Ky", "Gia_Tri_Dau_Ky", "SL_Nhap", "Gia_Tri_Nhap", "SL_Xuat", "Gia_Tri_Xuat", "SL_Cuoi_Ky", "Gia_Tri_Cuoi_Ky"]
+      : ["Ma_SP", "Ten_San_Pham", "Quy_Cach", "DVT_Chinh", "SL_Dau_Ky", "SL_Nhap", "SL_Xuat", "SL_Cuoi_Ky"];
+    return [
+      headers.join(","),
+      ...rows.map((r) => {
+        const vals = canCost
+          ? [r.sku_code, r.product_name, r.pack_spec, r.unit, (r as NxtRowFull).unit_cost, r.opening_qty, (r as NxtRowFull).opening_val, r.inbound_qty, (r as NxtRowFull).inbound_val, r.outbound_qty, (r as NxtRowFull).outbound_val, r.closing_qty, (r as NxtRowFull).closing_val]
+          : [r.sku_code, r.product_name, r.pack_spec, r.unit, r.opening_qty, r.inbound_qty, r.outbound_qty, r.closing_qty];
+        return vals.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",");
+      }),
+    ].join("\n");
+  }
+
+  public async getAvailability(skuCode: string): Promise<{
+    sku: string;
+    warehouse_code: string;
+    available_qty: number;
+    unit: string;
+    timestamp: string;
+  }> {
+    return withInventoryActorTransaction(
+      this.makeCtx({ userId: randomUUID(), role: "SALES" }),
+      async (client) => {
+        const res = await client.query<{ sku_code: string; unit: string; avail: string }>(
+          `SELECT p.sku_code, p.unit, COALESCE(SUM(GREATEST(0, sb.available_qty)), 0) AS avail
+           FROM v_products_public p
+           LEFT JOIN stock_balances sb ON sb.product_id = p.id
+           WHERE lower(p.sku_code) = lower($1) AND p.status = 'ACTIVE'
+           GROUP BY p.sku_code, p.unit LIMIT 1`,
+          [skuCode.trim()],
+        );
+        if (res.rows.length === 0) {
+          throw new InventoryError("NOT_FOUND", `SKU ${skuCode} không tồn tại.`, 404);
+        }
+        return {
+          sku: res.rows[0]!.sku_code,
+          warehouse_code: "KHO_BINH_AN",
+          available_qty: Number(res.rows[0]!.avail),
+          unit: res.rows[0]!.unit,
+          timestamp: new Date().toISOString(),
+        };
+      },
+    );
+  }
+
+  public async getRbacMetadata(actor: ActorContext): Promise<{
+    roles: typeof RBAC_ROLES;
+    permissions: typeof RBAC_PERMISSIONS;
+    role_permissions: Record<RoleKey, PermissionCode[]>;
+    users: StaffUser[];
+  }> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rpRes = await client.query<{ role_code: RoleKey; permission_code: PermissionCode }>(
+        `SELECT r.code AS role_code, rp.permission_code
+         FROM roles r
+         LEFT JOIN role_permissions rp ON rp.role_id = r.id
+         ORDER BY r.code, rp.permission_code`,
+      );
+      const rolePerm: Record<RoleKey, PermissionCode[]> = {
+        OWNER: [],
+        ACCOUNTANT: [],
+        WAREHOUSE_MANAGER: [],
+        WAREHOUSE_STAFF: [],
+        SALES: [],
+      };
+      for (const row of rpRes.rows) {
+        if (row.permission_code && row.role_code in rolePerm) {
+          rolePerm[row.role_code].push(row.permission_code);
+        }
+      }
+      const userRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.full_name, u.account_identifier, r.code AS role, u.status, u.session_version, u.version, u.updated_at
+         FROM inventory_users u
+         JOIN roles r ON r.id = u.role_id
+         ORDER BY u.created_at ASC`,
+      );
+      return {
+        roles: RBAC_ROLES,
+        permissions: RBAC_PERMISSIONS,
+        role_permissions: rolePerm,
+        users: userRes.rows.map((u) => ({
+          id: String(u.id),
+          full_name: String(u.full_name),
+          account_identifier: String(u.account_identifier),
+          role: u.role as RoleKey,
+          status: u.status as "ACTIVE" | "LOCKED",
+          session_version: Number(u.session_version),
+          version: Number(u.version),
+          updated_at: new Date(String(u.updated_at)).toISOString(),
+        })),
+      };
+    });
+  }
+
+  public async createUser(
+    actor: ActorContext,
+    input: { full_name: string; account_identifier: string; role: RoleKey },
+  ): Promise<StaffUser> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rRes = await client.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [input.role]);
+      if (rRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Vai trò ${input.role} không tồn tại.`, 404);
+      const uRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO inventory_users (tenant_id, full_name, account_identifier, role_id, status)
+         VALUES ($1, $2, $3, $4, 'ACTIVE') RETURNING *`,
+        [this.tenantId, input.full_name.trim(), input.account_identifier.trim(), rRes.rows[0]!.id],
+      );
+      const u = uRes.rows[0]!;
+      return {
+        id: String(u.id),
+        full_name: String(u.full_name),
+        account_identifier: String(u.account_identifier),
+        role: input.role,
+        status: "ACTIVE",
+        session_version: Number(u.session_version),
+        version: Number(u.version),
+        updated_at: new Date(String(u.updated_at)).toISOString(),
+      };
+    });
+  }
+
+  public async updateUserRole(actor: ActorContext, userId: string, newRole: RoleKey): Promise<StaffUser> {
+    const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rRes = await client.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [newRole]);
+      if (rRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Vai trò ${newRole} không tồn tại.`, 404);
+      const uRes = await client.query<Record<string, unknown>>(
+        `UPDATE inventory_users SET role_id = $2 WHERE id = $1::uuid RETURNING *`,
+        [userId, rRes.rows[0]!.id],
+      );
+      if (uRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+      const u = uRes.rows[0]!;
+      return {
+        id: String(u.id),
+        full_name: String(u.full_name),
+        account_identifier: String(u.account_identifier),
+        role: newRole,
+        status: u.status as "ACTIVE" | "LOCKED",
+        session_version: Number(u.session_version),
+        version: Number(u.version),
+        updated_at: new Date(String(u.updated_at)).toISOString(),
+      };
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.role_changed",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+    return user;
+  }
+
+  public async setUserStatus(actor: ActorContext, userId: string, status: "ACTIVE" | "LOCKED"): Promise<StaffUser> {
+    const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const uRes = await client.query<Record<string, unknown>>(
+        `UPDATE inventory_users u SET status = $2::inv_user_status
+         FROM roles r WHERE u.id = $1::uuid AND r.id = u.role_id
+         RETURNING u.*, r.code AS role_code`,
+        [userId, status],
+      );
+      if (uRes.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+      const u = uRes.rows[0]!;
+      return {
+        id: String(u.id),
+        full_name: String(u.full_name),
+        account_identifier: String(u.account_identifier),
+        role: u.role_code as RoleKey,
+        status: u.status as "ACTIVE" | "LOCKED",
+        session_version: Number(u.session_version),
+        version: Number(u.version),
+        updated_at: new Date(String(u.updated_at)).toISOString(),
+      };
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.status_changed",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+    return user;
+  }
+
+  public async toggleRolePermission(
+    actor: ActorContext,
+    role: RoleKey,
+    permCode: PermissionCode,
+    granted: boolean,
+  ): Promise<PermissionCode[]> {
+    if (role === "OWNER" && permCode === "users.manage" && !granted) {
+      throw new InventoryError("OWNER_LOCKOUT_PREVENTED", "Không thể gỡ quyền users.manage của OWNER.", 400);
+    }
+    const perms = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rRes = await client.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [role]);
+      const roleId = rRes.rows[0]?.id;
+      if (!roleId) throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò ${role}.`, 404);
+      if (granted) {
+        await client.query(
+          `INSERT INTO role_permissions (tenant_id, role_id, permission_code) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+          [this.tenantId, roleId, permCode],
+        );
+      } else {
+        await client.query(`DELETE FROM role_permissions WHERE role_id = $1 AND permission_code = $2`, [roleId, permCode]);
+      }
+      // Real-time session refresh for all users holding this role
+      await client.query(
+        `UPDATE inventory_users SET session_version = session_version + 1 WHERE role_id = $1`,
+        [roleId],
+      );
+      const out = await client.query<{ permission_code: PermissionCode }>(
+        `SELECT permission_code FROM role_permissions WHERE role_id = $1 ORDER BY permission_code`,
+        [roleId],
+      );
+      return out.rows.map((r) => r.permission_code);
+    });
+    this.cache.invalidateOnMutation({
+      type: "rbac.updated",
+      entityId: role,
+      entityKey: `rbac:${role}`,
+      prefixes: ["rbac", "nxt", "products", "orders", "inbound", "outbound"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return perms;
+  }
+
+  private mapProductRow(r: Record<string, unknown>, includeCost: boolean): PublicProduct {
+    const base: PublicProduct = {
+      id: String(r.id),
+      sku_code: String(r.sku_code),
+      width_cm: r.width_cm !== null && r.width_cm !== undefined ? Number(r.width_cm) : null,
+      raw_spec_label: (r.raw_spec_label as string | null) ?? null,
+      name: String(r.name),
+      item_type: (r.item_type as Product["item_type"]) ?? "FABRIC",
+      category: String(r.category ?? ""),
+      color_code: (r.color_code as string | null) ?? null,
+      color_name: String(r.color_name ?? ""),
+      color_hex: String(r.color_hex ?? "#64748b"),
+      composition: (r.composition as string | null) ?? null,
+      description: String(r.description ?? ""),
+      pack_spec: String(r.pack_spec ?? ""),
+      unit: String(r.unit ?? "m"),
+      default_location_id: (r.default_location_id as string | null) ?? null,
+      location_code: (r.location_code as string | null) ?? "DEFAULT",
+      min_stock_qty: Number(r.min_stock_qty ?? 0),
+      sale_price: Number(r.sale_price ?? 0),
+      on_hand_qty: Number(r.on_hand_qty ?? 0),
+      reserved_qty: Number(r.reserved_qty ?? 0),
+      damaged_qty: Number(r.damaged_qty ?? 0),
+      unit_conversions: [],
+      attributes: (r.attributes as Record<string, unknown>) ?? {},
+      status: (r.status as Product["status"]) ?? "ACTIVE",
+      version: Number(r.version ?? 1),
+      updated_at: new Date(String(r.updated_at ?? new Date().toISOString())).toISOString(),
+    };
+    if (includeCost) {
+      base.default_cost = Number(r.default_cost ?? 0);
+      base.avg_cost_price = Number(r.avg_cost_price ?? 0);
+    }
+    return base;
+  }
+
+  private mapOrderRow(o: Record<string, unknown>, items: OrderItemSnapshot[]): OrderRecord {
+    const toDateStr = (v: unknown): string | null =>
+      v ? new Date(String(v)).toISOString().slice(0, 10) : null;
+    return {
+      id: String(o.id),
+      order_no: String(o.order_no),
+      order_date: toDateStr(o.order_date) ?? new Date().toISOString().slice(0, 10),
+      delivery_date: toDateStr(o.delivery_date),
+      payment_date: toDateStr(o.payment_date),
+      order_status: o.order_status as OrderRecord["order_status"],
+      fulfillment_status: o.fulfillment_status as OrderRecord["fulfillment_status"],
+      payment_status: o.payment_status as OrderRecord["payment_status"],
+      customer_name: String(o.customer_name),
+      customer_phone: String(o.customer_phone),
+      customer_email: (o.customer_email as string | null) ?? null,
+      delivery_address: String(o.delivery_address ?? ""),
+      pickup_address: String(o.pickup_address ?? ""),
+      salesperson_name: String(o.salesperson_name ?? ""),
+      bank_account_info: String(o.bank_account_info ?? ""),
+      payment_method: (o.payment_method as OrderRecord["payment_method"]) ?? "BANK_TRANSFER",
+      discount_pct: Number(o.discount_pct ?? 0),
+      vat_pct: Number(o.vat_pct ?? 0),
+      shipping_fee: Number(o.shipping_fee ?? 0),
+      subtotal_amount: Number(o.subtotal_amount ?? 0),
+      discount_amount: Number(o.discount_amount ?? 0),
+      vat_amount: Number(o.vat_amount ?? 0),
+      total_amount: Number(o.total_amount ?? 0),
+      cancel_reason: (o.cancel_reason as string | null) ?? null,
+      has_outbound: Boolean(o.has_outbound),
+      items,
+      created_by: (o.created_by as string | null) ?? null,
+      version: Number(o.version ?? 1),
+      updated_at: new Date(String(o.updated_at ?? new Date().toISOString())).toISOString(),
+    };
+  }
+
+  private mapDocRow(
+    d: Record<string, unknown>,
+    items: InventoryDocumentRecord["items"],
+  ): InventoryDocumentRecord {
+    return {
+      id: String(d.id),
+      document_no: String(d.document_no),
+      doc_type: d.doc_type as InventoryDocumentRecord["doc_type"],
+      doc_status: d.doc_status as InventoryDocumentRecord["doc_status"],
+      outbound_reason: (d.outbound_reason as InventoryDocumentRecord["outbound_reason"]) ?? null,
+      doc_date: d.doc_date ? new Date(String(d.doc_date)).toISOString().slice(0, 10) : "",
+      ref_order_code: (d.ref_order_code as string | null) ?? null,
+      supplier_code: (d.supplier_code as string | null) ?? null,
+      supplier_name: (d.supplier_name as string | null) ?? null,
+      external_doc_no: (d.external_doc_no as string | null) ?? null,
+      receiver_name: (d.receiver_name as string | null) ?? null,
+      pickup_address: (d.pickup_address as string | null) ?? null,
+      is_leftover_return: Boolean(d.is_leftover_return),
+      allow_overdraft: Boolean(d.allow_overdraft),
+      override_reason: (d.override_reason as string | null) ?? null,
+      note: (d.note as string | null) ?? null,
+      items,
+      created_by: (d.created_by as string | null) ?? null,
+      approved_by: (d.approved_by as string | null) ?? null,
+      approved_at: d.approved_at ? new Date(String(d.approved_at)).toISOString() : null,
+      version: Number(d.version ?? 1),
+      updated_at: new Date(String(d.updated_at ?? new Date().toISOString())).toISOString(),
+    };
+  }
+}
