@@ -588,6 +588,41 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
+  const handleConfirmInboundFromPortal = async (docId: string, docNo: string) => {
+    try {
+      await sysFetch(`inbound/${docId}/confirm`, { method: "POST", body: JSON.stringify({}) });
+      showNotice(`Đã xác nhận phiếu nhập ${docNo} và ghi vào inventory_audit_logs.`);
+      await Promise.all([loadSupportTab("docs"), loadAuditLogs()]);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Xác nhận phiếu nhập thất bại.", "err");
+    }
+  };
+
+  const handleConfirmOutboundFromPortal = async (docId: string, docNo: string) => {
+    try {
+      await sysFetch(`outbound/${docId}/confirm`, { method: "POST", body: JSON.stringify({}) });
+      showNotice(`Đã xác nhận phiếu xuất ${docNo} và ghi vào inventory_audit_logs.`);
+      await Promise.all([loadSupportTab("docs"), loadAuditLogs()]);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Xác nhận phiếu xuất thất bại.", "err");
+    }
+  };
+
+  const handleRunEodFromPortal = async () => {
+    try {
+      const res = await sysFetch<{ start_date: string; end_date: string; snapshots_upserted: number }>(
+        "jobs/eod-recalc",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      showNotice(
+        `Đã chạy job chốt sổ (${res.start_date} → ${res.end_date}, ${res.snapshots_upserted} snapshots) & ghi audit log.`,
+      );
+      await Promise.all([loadAll(), loadSupportTab("disposals_snapshots"), loadAuditLogs()]);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Chạy job chốt sổ thất bại.", "err");
+    }
+  };
+
   const handleLogout = async () => {
     await fetch("/api/sysadmin/auth/logout", { method: "POST" });
     window.location.replace("/sysadmin");
@@ -612,7 +647,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           <div>
             <div className="brand-title">Kho Xưởng Bình An — Cổng Quản Trị Hệ Thống</div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
-              Route độc lập <code>/sysadmin</code> · Vai trò động (Custom Roles) · Hỗ trợ kỹ thuật <strong>CHỈ ĐỌC</strong> · Tracking Audit Log đầy đủ (UTC+7)
+              Route độc lập <code>/sysadmin</code> · Toàn quyền Vận hành kho &amp; Cấu hình hệ thống · Vai trò động · Tracking Audit Log đầy đủ (UTC+7)
             </div>
           </div>
         </div>
@@ -693,7 +728,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             className={`nav-btn ${section === "support" ? "active" : ""}`}
             onClick={() => setSection("support")}
           >
-            <span>Hỗ trợ kỹ thuật (Chỉ đọc)</span>
+            <span>Nghiệp vụ kho (Toàn quyền)</span>
           </button>
 
           <button
@@ -747,9 +782,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             }}
           >
             <div style={{ fontWeight: 700, color: "#eab308", marginBottom: 4 }}>
-              BRD Mục 10 · Read-only Support
+              Toàn quyền &amp; Tracking Audit Log
             </div>
-            <code>sysadmin</code> xem được toàn bộ dữ liệu nghiệp vụ & giá vốn để hỗ trợ kỹ thuật, nhưng <strong>tuyệt đối bị chặn</strong> ghi/sửa/duyệt nghiệp vụ (<code>403 SYSADMIN_READ_ONLY</code>). Mọi truy cập nhạy cảm đều ghi vào <code>inventory_audit_logs</code>.
+            <code>sysadmin</code> có đầy đủ quyền vận hành kho, đơn hàng, nhập/xuất, giá vốn, snapshot và cấu hình hệ thống (ẩn khỏi danh sách nhân sự nghiệp vụ). Mọi thao tác đọc/ghi/duyệt đều ghi đầy đủ vào <code>inventory_audit_logs</code> kèm IP &amp; UTC+7.
           </div>
         </aside>
 
@@ -1519,20 +1554,35 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
-          {/* SECTION 2: TECHNICAL SUPPORT READ-ONLY MODE (BRD MỤC 10) */}
+          {/* SECTION 2: FULL BUSINESS OPERATIONS & TECHNICAL SUPPORT (FULL ACCESS + FULL AUDIT LOG) */}
           {section === "support" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div
                 style={{
-                  background: "#eff6ff",
-                  border: "1px solid #93c5fd",
+                  background: "#ecfdf5",
+                  border: "1px solid #6ee7b7",
                   borderRadius: 12,
                   padding: "12px 16px",
-                  color: "#1e3a8a",
+                  color: "#065f46",
                   fontSize: 13,
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
                 }}
               >
-                <strong>Chế độ Hỗ trợ kỹ thuật (CHỈ ĐỌC — READ-ONLY):</strong> Cho phép <code>sysadmin</code> kiểm tra toàn bộ số liệu kho, giá vốn, đơn hàng, phiếu nhập/xuất, khu chờ hủy và snapshot cuối ngày. Mọi thao tác ghi/sửa/xóa/duyệt nghiệp vụ đều bị chặn cứng (<code>403 SYSADMIN_READ_ONLY</code>), và mọi lượt xem đều được ghi vào <code>inventory_audit_logs</code> kèm IP & thời gian UTC+7.
+                <div>
+                  <strong>Toàn quyền Vận hành &amp; Hỗ trợ (SYSADMIN Full Access):</strong> Tài khoản <code>sysadmin</code> có đầy đủ quyền đọc/ghi/duyệt trên kho, đơn hàng, nhập/xuất, giá vốn, khu chờ hủy và snapshot. Mọi thao tác đều được ghi đầy đủ vào <code>inventory_audit_logs</code> kèm <code>actor_type = SYSADMIN</code>, IP và thời gian UTC+7.
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ whiteSpace: "nowrap" }}
+                  onClick={() => void handleRunEodFromPortal()}
+                >
+                  Chạy Job Chốt sổ &amp; Snapshot
+                </button>
               </div>
 
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
@@ -1560,7 +1610,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                   style={{ marginLeft: "auto" }}
                   onClick={() => void loadSupportTab(supportTab)}
                 >
-                  Tải lại (Read-only)
+                  Tải lại dữ liệu
                 </button>
               </div>
 
@@ -1697,6 +1747,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                                 <th style={{ padding: "9px 10px" }}>NCC</th>
                                 <th style={{ padding: "9px 10px" }}>Trạng thái</th>
                                 <th style={{ padding: "9px 10px" }}>Chi tiết (SL × Đơn giá nhập)</th>
+                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Thao tác</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -1708,6 +1759,20 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                                   <td style={{ padding: "8px 10px" }}>{d.doc_status}</td>
                                   <td style={{ padding: "8px 10px", fontSize: 12 }}>
                                     {d.items.map((it) => `${it.sku_code}: ${it.qty}${it.unit} × ${fmtMoney(it.unit_cost)}`).join(" | ")}
+                                  </td>
+                                  <td style={{ padding: "8px 10px", textAlign: "right" }}>
+                                    {d.doc_status === "NEW" ? (
+                                      <button
+                                        type="button"
+                                        className="btn-primary"
+                                        style={{ padding: "4px 10px", fontSize: 12 }}
+                                        onClick={() => void handleConfirmInboundFromPortal(d.id, d.document_no)}
+                                      >
+                                        Xác nhận nhập
+                                      </button>
+                                    ) : (
+                                      <span style={{ fontSize: 12, color: "var(--muted)" }}>—</span>
+                                    )}
                                   </td>
                                 </tr>
                               ))}
@@ -1729,6 +1794,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                                 <th style={{ padding: "9px 10px" }}>Lý do / Người nhận</th>
                                 <th style={{ padding: "9px 10px" }}>Trạng thái</th>
                                 <th style={{ padding: "9px 10px" }}>Chi tiết SKU</th>
+                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Thao tác</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -1740,6 +1806,20 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                                   <td style={{ padding: "8px 10px" }}>{d.doc_status}</td>
                                   <td style={{ padding: "8px 10px", fontSize: 12 }}>
                                     {d.items.map((it) => `${it.sku_code}: ${it.qty}${it.unit}`).join(" | ")}
+                                  </td>
+                                  <td style={{ padding: "8px 10px", textAlign: "right" }}>
+                                    {d.doc_status === "NEW" ? (
+                                      <button
+                                        type="button"
+                                        className="btn-primary"
+                                        style={{ padding: "4px 10px", fontSize: 12 }}
+                                        onClick={() => void handleConfirmOutboundFromPortal(d.id, d.document_no)}
+                                      >
+                                        Xác nhận xuất
+                                      </button>
+                                    ) : (
+                                      <span style={{ fontSize: 12, color: "var(--muted)" }}>—</span>
+                                    )}
                                   </td>
                                 </tr>
                               ))}

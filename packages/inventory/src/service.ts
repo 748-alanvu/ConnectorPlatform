@@ -412,6 +412,8 @@ export class BinhAnInventoryService {
       entity_id?: string;
       target?: string | null;
       filters?: Record<string, unknown> | null;
+      old_values?: Record<string, unknown> | null;
+      new_values?: Record<string, unknown> | null;
       reason?: string | null;
     },
   ): AuditLogEntry {
@@ -428,16 +430,17 @@ export class BinhAnInventoryService {
       action_type: input.action_type,
       entity_table: input.entity_table,
       entity_id: input.entity_id ?? "00000000-0000-0000-0000-000000000001",
-      old_values: null,
+      old_values: input.old_values ?? null,
       new_values: {
         actor_type: "SYSADMIN",
         username: actor.sysAdminUsername ?? "sysadmin",
         target: input.target ?? input.entity_table,
-        filters: input.filters ?? {},
+        ...(input.filters ? { filters: input.filters } : {}),
+        ...(input.new_values ?? {}),
         ip_address: actor.ipAddress ?? null,
         occurred_at_utc7: nowVn,
       },
-      reason: input.reason ?? `SysAdmin truy cập xem ${input.entity_table} (Read-only)`,
+      reason: input.reason ?? `SysAdmin thực hiện ${input.action_type} trên ${input.entity_table}`,
     };
     this.auditLogs.push(entry);
     return structuredClone(entry);

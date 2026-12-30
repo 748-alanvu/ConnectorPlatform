@@ -159,7 +159,7 @@ export function SysAdminLoginForm({ sessionRevoked = false }: { sessionRevoked?:
             lineHeight: 1.5,
           }}
         >
-          Phiên quản trị được bảo vệ bằng cookie <code>HttpOnly</code> và kiểm tra <code>session_version</code> theo thời gian thực. Chế độ Hỗ trợ kỹ thuật trên dữ liệu nghiệp vụ chỉ cho phép <strong>CHỈ ĐỌC</strong> và ghi đầy đủ vào <code>inventory_audit_logs</code>.
+          Phiên quản trị được bảo vệ bằng cookie <code>HttpOnly</code> và kiểm tra <code>session_version</code> theo thời gian thực. Tài khoản <code>sysadmin</code> có <strong>toàn quyền vận hành kho &amp; cấu hình hệ thống</strong> và mọi thao tác đều được ghi đầy đủ vào <code>inventory_audit_logs</code> (kèm IP &amp; UTC+7).
         </div>
       </div>
     </div>

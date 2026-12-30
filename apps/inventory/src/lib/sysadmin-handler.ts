@@ -1,14 +1,26 @@
 import {
   ApproveUserSchema,
+  BatchDisposalHoldSchema,
   ChangeSysAdminPasswordSchema,
+  ConfirmOutboundSchema,
+  CreateInboundSchema,
+  CreateOddLotDisposalSchema,
+  CreateOrderSchema,
+  CreateOutboundSchema,
+  CreateProductSchema,
+  CreateRetroactiveRequestSchema,
   CreateRoleSchema,
   CreateUserSchema,
   DEFAULT_ROLE_PERMISSIONS,
+  ExecuteRefundSchema,
   InventoryError,
   RejectUserSchema,
+  ReviewRetroactiveRequestSchema,
   RevokeUserSessionSchema,
   RoleKeySchema,
+  RunEodJobSchema,
   SysAdminLoginSchema,
+  UpdateProductSchema,
   UpdateRoleSchema,
   UpdateSysConfigSchema,
   UpdateUserWarehouseSchema,
@@ -35,7 +47,7 @@ import {
   verifySysAdminSession,
 } from "./sysadmin-session";
 
-export const BUSINESS_READ_ONLY_RESOURCES = new Set([
+export const BUSINESS_RESOURCES = new Set([
   "support",
   "products",
   "orders",
@@ -46,9 +58,18 @@ export const BUSINESS_READ_ONLY_RESOURCES = new Set([
   "disposals",
   "disposal-holds",
   "retroactive-requests",
+  "jobs",
   "suppliers",
   "locations",
 ]);
+
+async function safeResolve<T>(fn: () => T | Promise<T>): Promise<T | null> {
+  try {
+    return await fn();
+  } catch {
+    return null;
+  }
+}
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -336,7 +357,9 @@ async function resolveSysAdminActor(
     };
   }
 
-  const userId = req.headers.get("x-inventory-user-id")?.trim() || (decision.actorKind === "SYSADMIN" ? "sysadmin" : "u-01");
+  const userId =
+    req.headers.get("x-inventory-user-id")?.trim() ||
+    (decision.actorKind === "SYSADMIN" ? "sysadmin" : "u-01");
   return {
     ok: true,
     ctx: {
@@ -375,7 +398,7 @@ export async function handleSysAdminApi(
 ): Promise<Response> {
   try {
     const method = req.method.toUpperCase();
-    const [resource, id, sub] = path;
+    const [resource, id, sub, sub2] = path;
     const clientIp = extractClientIp(req);
 
     // -------------------------------------------------------------------------
@@ -522,20 +545,19 @@ export async function handleSysAdminApi(
       return jsonResponse({ error: { code: "NOT_FOUND", message: "SysAdmin auth route not found." } }, 404);
     }
 
-    // Read-only audit & job history guards
+    // Immutable audit trail guard: audit_logs and job_runs history are strictly append-only
     if (method !== "GET" && (resource === "audit-logs" || resource === "job-runs")) {
       return jsonResponse(
         {
           error: {
             code: "READ_ONLY_RESOURCE",
-            message: "Tài nguyên này ở chế độ chỉ đọc trên /sysadmin.",
+            message: "Nhật ký kiểm toán và lịch sử chạy job là bất biến (chỉ đọc).",
           },
         },
         405,
       );
     }
 
-    // Authenticate actor before enforcing Read-Only Support vs Governance rules
     const resolved = await resolveSysAdminActor(req, service, options);
     if (!resolved.ok) return resolved.response;
 
@@ -544,211 +566,595 @@ export async function handleSysAdminApi(
     const sp = url.searchParams;
 
     // -------------------------------------------------------------------------
-    // BRD Mục 10: Technical Support Mode (Read-Only) for Business Data
-    // GET -> Allowed (200) + Mandatory Audit Log (actor_type='SYSADMIN', IP, UTC+7)
-    // POST/PUT/PATCH/DELETE -> Strictly Blocked (403 SYSADMIN_READ_ONLY) + Audit Log
+    // Full Business Access for SysAdmin (Read + Write + Confirm + Approve)
+    // Every read/write/confirm/delete MUST record full Audit Log (actor_type='SYSADMIN', IP, UTC+7, old/new values)
+    // Supports both `/api/sysadmin/<resource>` and `/api/sysadmin/support/<resource>`
     // -------------------------------------------------------------------------
-    if (resource && BUSINESS_READ_ONLY_RESOURCES.has(resource)) {
-      const supportTarget = resource === "support" ? (id ?? "") : resource;
-      const supportSubId = resource === "support" ? sub : id;
+    if (resource && BUSINESS_RESOURCES.has(resource)) {
+      const bizTarget = resource === "support" ? (id ?? "") : resource;
+      const bizId = resource === "support" ? sub : id;
+      const bizSub = resource === "support" ? sub2 : sub;
 
-      if (method !== "GET") {
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_WRITE_BLOCKED",
-          entity_table: supportTarget || resource,
-          target: `${method} /api/sysadmin/${path.join("/")}`,
-          reason: `Chặn thao tác ghi nghiệp vụ (${method}) của tài khoản sysadmin (Read-only Support Mode)`,
-        });
-        return jsonResponse(
-          {
-            error: {
-              code: "SYSADMIN_READ_ONLY",
-              message:
-                "Tài khoản sysadmin chỉ có quyền xem (Read-only) dữ liệu nghiệp vụ để hỗ trợ kỹ thuật; không được tạo/sửa/xóa/duyệt nghiệp vụ.",
+      if (method === "GET") {
+        if (bizTarget === "nxt") {
+          const filters = {
+            sku_q: sp.get("sku_q") ?? undefined,
+            order_q: sp.get("order_q") ?? undefined,
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+          };
+          const data = await service.getNxtReport(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_NXT_COST",
+            entity_table: "nxt_report",
+            target: "Báo cáo Nhập-Xuất-Tồn & Giá vốn",
+            filters,
+            reason: "SysAdmin xem báo cáo NXT & giá vốn",
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "products") {
+          const filters = {
+            q: sp.get("q") ?? undefined,
+            item_type: sp.get("item_type") ?? undefined,
+            include_archived: sp.get("include_archived") === "true",
+          };
+          const data = bizId
+            ? await service.getProductById(actor, bizId)
+            : await service.listProducts(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_PRODUCTS_COST",
+            entity_table: "products",
+            entity_id: bizId,
+            target: bizId ? `SKU ${bizId}` : "Danh mục SKU, tồn kho & giá vốn",
+            filters,
+            reason: "SysAdmin xem danh mục SKU & giá vốn",
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "orders") {
+          const filters = {
+            q: sp.get("q") ?? undefined,
+            order_status: sp.get("order_status") ?? undefined,
+            fulfillment_status: sp.get("fulfillment_status") ?? undefined,
+            payment_status: sp.get("payment_status") ?? undefined,
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+          };
+          const data =
+            bizId && bizSub === "provisional-slip"
+              ? await service.getProvisionalSlip(actor, bizId)
+              : bizId
+                ? await service.getOrderById(actor, bizId)
+                : await service.listOrders(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_ORDERS",
+            entity_table: "orders",
+            entity_id: bizId,
+            target: bizId ? `Đơn hàng ${bizId}` : "Danh sách đơn hàng",
+            filters,
+            reason: "SysAdmin xem dữ liệu đơn hàng",
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "inbound") {
+          const filters = {
+            q: sp.get("q") ?? undefined,
+            status: sp.get("status") ?? undefined,
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+          };
+          const data = await service.listInboundReceipts(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_INBOUND_COST",
+            entity_table: "inventory_documents",
+            target: "Phiếu nhập kho & đơn giá nhập",
+            filters,
+            reason: "SysAdmin xem phiếu nhập kho & đơn giá nhập",
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "outbound") {
+          const filters = {
+            q: sp.get("q") ?? undefined,
+            reason: sp.get("reason") ?? undefined,
+            status: sp.get("status") ?? undefined,
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+          };
+          const data = await service.listOutboundSlips(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_OUTBOUND",
+            entity_table: "inventory_documents",
+            target: "Phiếu xuất kho",
+            filters,
+            reason: "SysAdmin xem phiếu xuất kho",
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "disposal-holds" || bizTarget === "disposals") {
+          const filters = {
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+            status: sp.get("status") ?? undefined,
+          };
+          const [holds, oddLots] = await Promise.all([
+            service.getDisposalHoldReport(actor, filters),
+            service.getOddLotDisposalOverview(actor),
+          ]);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_DISPOSALS",
+            entity_table: "disposal_hold_lots",
+            target: "Khu chờ hủy & đề xuất vải lẻ < 1m",
+            filters,
+            reason: "SysAdmin xem khu chờ hủy & đề xuất vải lẻ",
+          });
+          return jsonResponse({
+            data: { holds, odd_lots: oddLots },
+            mode: "SYSADMIN_FULL_ACCESS",
+          });
+        }
+
+        if (bizTarget === "snapshots") {
+          const filters = {
+            from: sp.get("from") ?? undefined,
+            to: sp.get("to") ?? undefined,
+            sku_q: sp.get("sku_q") ?? undefined,
+          };
+          const data = await service.listDailySnapshots(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_SNAPSHOTS",
+            entity_table: "daily_inventory_snapshots",
+            target: "Snapshot tồn đầu/cuối kỳ NXT",
+            filters,
+            reason: "SysAdmin xem bảng snapshot cuối ngày",
+          });
+          return jsonResponse({
+            data,
+            schedule: service.getEodScheduleConfig(),
+            mode: "SYSADMIN_FULL_ACCESS",
+          });
+        }
+
+        if (bizTarget === "jobs" && bizId === "eod-runs") {
+          const data = await service.listJobRuns(actor);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_JOB_RUNS",
+            entity_table: "inventory_job_runs",
+            target: "Lịch sử chạy Job cuối ngày",
+          });
+          return jsonResponse({ data, schedule: service.getEodScheduleConfig() });
+        }
+
+        if (bizTarget === "retroactive-requests") {
+          const filters = { status: sp.get("status") ?? undefined };
+          const data = await service.listRetroactiveApprovalRequests(actor, filters);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_RETROACTIVE_REQUESTS",
+            entity_table: "retroactive_approval_requests",
+            target: "Hàng đợi duyệt hồi tố",
+            filters,
+          });
+          return jsonResponse({ data, mode: "SYSADMIN_FULL_ACCESS" });
+        }
+
+        if (bizTarget === "suppliers") {
+          const data = await service.listSuppliers(actor);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_SUPPLIERS",
+            entity_table: "suppliers",
+            target: "Danh sách nhà cung cấp",
+          });
+          return jsonResponse({ data });
+        }
+
+        if (bizTarget === "locations") {
+          const data = await service.listLocations(actor);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_VIEW_LOCATIONS",
+            entity_table: "storage_locations",
+            target: "Danh mục vị trí kho",
+          });
+          return jsonResponse({ data });
+        }
+
+        return jsonResponse({ error: { code: "NOT_FOUND", message: "Business route not found." } }, 404);
+      }
+
+      // Business WRITE / CONFIRM / APPROVE / DELETE (Full access for sysadmin + mandatory audit log)
+      const body = method === "DELETE" ? {} : ((await req.json().catch(() => ({}))) as Record<string, unknown>);
+
+      if (bizTarget === "products") {
+        if (method === "POST" && bizId && bizSub === "archive") {
+          const prev = await safeResolve(() => service.getProductById(actor, bizId));
+          const data = await service.archiveProduct(
+            actor,
+            bizId,
+            typeof body.reason === "string" ? body.reason : undefined,
+          );
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_ARCHIVE_PRODUCT",
+            entity_table: "products",
+            entity_id: bizId,
+            old_values: prev ? { status: prev.status, sku_code: prev.sku_code } : null,
+            new_values: { status: "ARCHIVED", sku_code: prev?.sku_code },
+            reason: typeof body.reason === "string" ? body.reason : "SysAdmin chuyển Ngừng kinh doanh SKU",
+          });
+          return jsonResponse({ data });
+        }
+        if (method === "POST" && !bizId) {
+          const parsed = CreateProductSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu sản phẩm không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createProduct(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_PRODUCT",
+            entity_table: "products",
+            entity_id: created.id,
+            old_values: null,
+            new_values: {
+              sku_code: created.sku_code,
+              width_cm: created.width_cm,
+              name: created.name,
+              default_cost: created.default_cost,
+              sale_price: created.sale_price,
             },
+            reason: `SysAdmin tạo mới SKU ${created.sku_code}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+        if ((method === "PATCH" || method === "PUT") && bizId) {
+          const parsed = UpdateProductSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu cập nhật sản phẩm không hợp lệ." } },
+              400,
+            );
+          }
+          const prev = await safeResolve(() => service.getProductById(actor, bizId));
+          const updated = await service.updateProduct(actor, bizId, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_UPDATE_PRODUCT",
+            entity_table: "products",
+            entity_id: updated.id,
+            old_values: prev
+              ? { name: prev.name, default_cost: prev.default_cost, sale_price: prev.sale_price }
+              : null,
+            new_values: { name: updated.name, default_cost: updated.default_cost, sale_price: updated.sale_price },
+            reason: `SysAdmin cập nhật SKU ${updated.sku_code}`,
+          });
+          return jsonResponse({ data: updated });
+        }
+        if (method === "DELETE" && bizId) {
+          const prev = await safeResolve(() => service.getProductById(actor, bizId));
+          const res = await service.deleteProductGuard(actor, bizId);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_DELETE_PRODUCT",
+            entity_table: "products",
+            entity_id: bizId,
+            old_values: prev ? { sku_code: prev.sku_code, name: prev.name } : null,
+            new_values: { deleted: true },
+            reason: `SysAdmin xóa SKU ${prev?.sku_code ?? bizId}`,
+          });
+          return jsonResponse({ data: res });
+        }
+      }
+
+      if (bizTarget === "orders") {
+        if (method === "POST" && bizId && bizSub === "refund") {
+          const parsed = ExecuteRefundSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu hoàn tiền không hợp lệ." } },
+              400,
+            );
+          }
+          const data = await service.executeRefund(actor, bizId, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_REFUND_ORDER",
+            entity_table: "refunds",
+            entity_id: data.refund.id,
+            new_values: { order_id: bizId, amount: data.refund.amount, method: data.refund.method },
+            reason: parsed.data.note ?? `SysAdmin xác nhận hoàn tiền đơn ${data.order.order_no}`,
+          });
+          return jsonResponse({ data });
+        }
+        if (method === "POST" && !bizId) {
+          const parsed = CreateOrderSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu đơn hàng không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createOrderSnapshot(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_ORDER",
+            entity_table: "orders",
+            entity_id: created.id,
+            old_values: null,
+            new_values: {
+              order_no: created.order_no,
+              customer_name: created.customer_name,
+              total_amount: created.total_amount,
+            },
+            reason: `SysAdmin tạo đơn hàng ${created.order_no}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+        if ((method === "PATCH" || method === "PUT") && bizId) {
+          const prev = await safeResolve(() => service.getOrderById(actor, bizId));
+          const updated = await service.updateOrder(actor, bizId, body);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_UPDATE_ORDER",
+            entity_table: "orders",
+            entity_id: updated.id,
+            old_values: prev
+              ? { order_status: prev.order_status, payment_status: prev.payment_status }
+              : null,
+            new_values: { order_status: updated.order_status, payment_status: updated.payment_status, patch: body },
+            reason: `SysAdmin cập nhật đơn hàng ${updated.order_no}`,
+          });
+          return jsonResponse({ data: updated });
+        }
+        if (method === "DELETE" && bizId) {
+          const prev = await safeResolve(() => service.getOrderById(actor, bizId));
+          const res = await service.deleteOrder(actor, bizId);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_DELETE_ORDER",
+            entity_table: "orders",
+            entity_id: bizId,
+            old_values: prev ? { order_no: prev.order_no, order_status: prev.order_status } : null,
+            new_values: { deleted: true },
+            reason: `SysAdmin xóa đơn hàng ${prev?.order_no ?? bizId}`,
+          });
+          return jsonResponse({ data: res });
+        }
+      }
+
+      if (bizTarget === "inbound") {
+        if (method === "POST" && bizId && bizSub === "confirm") {
+          const data = await service.confirmInboundReceipt(bizId, actor);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CONFIRM_INBOUND",
+            entity_table: "inventory_documents",
+            entity_id: bizId,
+            new_values: { document_id: bizId, status: "CONFIRMED" },
+            reason: `SysAdmin xác nhận phiếu nhập ${bizId}`,
+          });
+          return jsonResponse({ data });
+        }
+        if (method === "POST" && bizId && bizSub === "retroactive-edit") {
+          const effectiveDate =
+            typeof body.effective_date === "string"
+              ? body.effective_date
+              : new Date().toISOString().slice(0, 10);
+          const data = await service.recalculateFromRetroactiveEdit(effectiveDate, actor, {
+            documentId: bizId,
+            reason: typeof body.reason === "string" ? body.reason : undefined,
+          });
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_RETROACTIVE_RECALC",
+            entity_table: "cost_recalc_jobs",
+            entity_id: data.job.id,
+            new_values: { document_id: bizId, effective_date: effectiveDate },
+            reason: typeof body.reason === "string" ? body.reason : "SysAdmin kích hoạt chạy lại giá vốn hồi tố",
+          });
+          return jsonResponse({ data }, 202);
+        }
+        if (method === "POST" && !bizId) {
+          const parsed = CreateInboundSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu phiếu nhập không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createInboundReceipt(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_INBOUND",
+            entity_table: "inventory_documents",
+            entity_id: created.id,
+            new_values: {
+              document_no: created.document_no,
+              doc_date: created.doc_date,
+              item_count: created.items.length,
+            },
+            reason: `SysAdmin tạo phiếu nhập ${created.document_no}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+        if ((method === "PATCH" || method === "PUT") && bizId) {
+          const updated = await service.updateInboundReceipt(actor, bizId, body);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_UPDATE_INBOUND",
+            entity_table: "inventory_documents",
+            entity_id: updated.id,
+            new_values: { document_no: updated.document_no, patch: body },
+            reason: `SysAdmin cập nhật phiếu nhập ${updated.document_no}`,
+          });
+          return jsonResponse({ data: updated });
+        }
+        if (method === "DELETE" && bizId) {
+          const res = await service.deleteInboundReceipt(actor, bizId);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_DELETE_INBOUND",
+            entity_table: "inventory_documents",
+            entity_id: bizId,
+            new_values: { deleted: true },
+            reason: `SysAdmin xóa phiếu nhập ${bizId}`,
+          });
+          return jsonResponse({ data: res });
+        }
+      }
+
+      if (bizTarget === "outbound") {
+        if (method === "POST" && bizId && bizSub === "confirm") {
+          const parsed = ConfirmOutboundSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: "Tham số xác nhận phiếu xuất không hợp lệ." } },
+              400,
+            );
+          }
+          const data = await service.confirmOutboundSlip(bizId, actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CONFIRM_OUTBOUND",
+            entity_table: "inventory_documents",
+            entity_id: bizId,
+            new_values: { document_id: bizId, status: "CONFIRMED", disposal_holds: parsed.data.disposal_holds?.length ?? 0 },
+            reason: `SysAdmin xác nhận phiếu xuất ${bizId}`,
+          });
+          return jsonResponse({ data });
+        }
+        if (method === "POST" && !bizId) {
+          const parsed = CreateOutboundSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu phiếu xuất không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createOutboundSlip(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_OUTBOUND",
+            entity_table: "inventory_documents",
+            entity_id: created.id,
+            new_values: { document_no: created.document_no, outbound_reason: created.outbound_reason },
+            reason: `SysAdmin tạo phiếu xuất ${created.document_no}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+        if (method === "DELETE" && bizId) {
+          const res = await service.deleteOutboundSlip(actor, bizId);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_DELETE_OUTBOUND",
+            entity_table: "inventory_documents",
+            entity_id: bizId,
+            new_values: { deleted: true },
+            reason: `SysAdmin xóa phiếu xuất ${bizId}`,
+          });
+          return jsonResponse({ data: res });
+        }
+      }
+
+      if (bizTarget === "disposals" || bizTarget === "disposal-holds") {
+        if (method === "POST" && bizId === "odd-lots") {
+          const parsed = CreateOddLotDisposalSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: "Dữ liệu xuất hủy vải lẻ không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createOddLotDisposalSlip(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_ODD_LOT_DISPOSAL",
+            entity_table: "inventory_documents",
+            entity_id: created.id,
+            new_values: { document_no: created.document_no, product_id: parsed.data.product_id },
+            reason: `SysAdmin tạo phiếu xuất hủy vải lẻ ${created.document_no}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+        if (method === "POST" && bizId === "holds" && bizSub === "batch-slip") {
+          const parsed = BatchDisposalHoldSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: "Vui lòng chọn ít nhất 1 khúc chờ hủy." } },
+              400,
+            );
+          }
+          const created = await service.createBatchDisposalSlipFromHolds(actor, parsed.data);
+          const batchDocId = "document_id" in created ? created.document_id : created.document.id;
+          const batchDocNo = "document_no" in created ? created.document_no : created.document.document_no;
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_BATCH_DISPOSAL",
+            entity_table: "inventory_documents",
+            entity_id: batchDocId,
+            new_values: { document_no: batchDocNo, lot_count: created.lot_count },
+            reason: `SysAdmin gộp phiếu xuất hủy ${batchDocNo}`,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
+      }
+
+      if (bizTarget === "jobs" && method === "POST" && bizId === "eod-recalc") {
+        const parsed = RunEodJobSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            { error: { code: "VALIDATION_ERROR", message: "Tham số chạy job cuối ngày không hợp lệ." } },
+            400,
+          );
+        }
+        const data = await service.runEodWacAndSnapshotJob(actor, parsed.data);
+        await service.recordSysAdminAccessLog(actor, {
+          action_type: "SYSADMIN_RUN_EOD_JOB",
+          entity_table: "inventory_job_runs",
+          entity_id: data.job_run_id,
+          new_values: {
+            start_date: data.start_date,
+            end_date: data.end_date,
+            snapshots_upserted: data.snapshots_upserted,
           },
-          403,
-        );
+          reason: `SysAdmin chạy job chốt tồn & giá vốn cuối ngày (${data.start_date} -> ${data.end_date})`,
+        });
+        return jsonResponse({ data });
       }
 
-      if (supportTarget === "nxt") {
-        const filters = {
-          sku_q: sp.get("sku_q") ?? undefined,
-          order_q: sp.get("order_q") ?? undefined,
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-        };
-        const data = await service.getNxtReport(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_NXT_COST",
-          entity_table: "nxt_report",
-          target: "Báo cáo Nhập-Xuất-Tồn & Giá vốn",
-          filters,
-          reason: "SysAdmin xem báo cáo NXT & giá vốn (Chế độ Hỗ trợ kỹ thuật Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
+      if (bizTarget === "retroactive-requests") {
+        if (method === "POST" && bizId && bizSub === "review") {
+          const parsed = ReviewRetroactiveRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: "Tham số duyệt yêu cầu hồi tố không hợp lệ." } },
+              400,
+            );
+          }
+          const data = await service.reviewRetroactiveApprovalRequest(actor, bizId, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_REVIEW_RETROACTIVE_REQUEST",
+            entity_table: "retroactive_approval_requests",
+            entity_id: bizId,
+            new_values: { decision: parsed.data.decision },
+            reason: parsed.data.note ?? `SysAdmin duyệt yêu cầu hồi tố (${parsed.data.decision})`,
+          });
+          return jsonResponse({ data });
+        }
+        if (method === "POST" && !bizId) {
+          const parsed = CreateRetroactiveRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            return jsonResponse(
+              { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu yêu cầu hồi tố không hợp lệ." } },
+              400,
+            );
+          }
+          const created = await service.createRetroactiveApprovalRequest(actor, parsed.data);
+          await service.recordSysAdminAccessLog(actor, {
+            action_type: "SYSADMIN_CREATE_RETROACTIVE_REQUEST",
+            entity_table: "retroactive_approval_requests",
+            entity_id: created.request.id,
+            new_values: {
+              entity_type: created.request.entity_type,
+              entity_no: created.request.entity_no,
+              action_type: created.request.action_type,
+            },
+            reason: parsed.data.reason,
+          });
+          return jsonResponse({ data: created }, 201);
+        }
       }
 
-      if (supportTarget === "products") {
-        const filters = {
-          q: sp.get("q") ?? undefined,
-          item_type: sp.get("item_type") ?? undefined,
-          include_archived: sp.get("include_archived") === "true",
-        };
-        const data = supportSubId
-          ? await service.getProductById(actor, supportSubId)
-          : await service.listProducts(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_PRODUCTS_COST",
-          entity_table: "products",
-          entity_id: supportSubId,
-          target: supportSubId ? `SKU ${supportSubId}` : "Danh mục SKU, tồn kho & giá vốn",
-          filters,
-          reason: "SysAdmin xem danh mục SKU & giá vốn (Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "orders") {
-        const filters = {
-          q: sp.get("q") ?? undefined,
-          order_status: sp.get("order_status") ?? undefined,
-          fulfillment_status: sp.get("fulfillment_status") ?? undefined,
-          payment_status: sp.get("payment_status") ?? undefined,
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-        };
-        const data = supportSubId
-          ? await service.getOrderById(actor, supportSubId)
-          : await service.listOrders(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_ORDERS",
-          entity_table: "orders",
-          entity_id: supportSubId,
-          target: supportSubId ? `Đơn hàng ${supportSubId}` : "Danh sách đơn hàng",
-          filters,
-          reason: "SysAdmin xem dữ liệu đơn hàng (Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "inbound") {
-        const filters = {
-          q: sp.get("q") ?? undefined,
-          status: sp.get("status") ?? undefined,
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-        };
-        const data = await service.listInboundReceipts(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_INBOUND_COST",
-          entity_table: "inventory_documents",
-          target: "Phiếu nhập kho & đơn giá nhập",
-          filters,
-          reason: "SysAdmin xem phiếu nhập kho & đơn giá nhập (Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "outbound") {
-        const filters = {
-          q: sp.get("q") ?? undefined,
-          reason: sp.get("reason") ?? undefined,
-          status: sp.get("status") ?? undefined,
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-        };
-        const data = await service.listOutboundSlips(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_OUTBOUND",
-          entity_table: "inventory_documents",
-          target: "Phiếu xuất kho",
-          filters,
-          reason: "SysAdmin xem phiếu xuất kho (Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "disposal-holds" || supportTarget === "disposals") {
-        const filters = {
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-          status: sp.get("status") ?? undefined,
-        };
-        const [holds, oddLots] = await Promise.all([
-          service.getDisposalHoldReport(actor, filters),
-          service.getOddLotDisposalOverview(actor),
-        ]);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_DISPOSALS",
-          entity_table: "disposal_hold_lots",
-          target: "Khu chờ hủy & đề xuất vải lẻ < 1m",
-          filters,
-          reason: "SysAdmin xem báo cáo khu chờ hủy & vải lẻ (Read-only)",
-        });
-        return jsonResponse({
-          data: { holds, odd_lots: oddLots },
-          read_only: true,
-          mode: "SYSADMIN_TECHNICAL_SUPPORT",
-        });
-      }
-
-      if (supportTarget === "snapshots") {
-        const filters = {
-          from: sp.get("from") ?? undefined,
-          to: sp.get("to") ?? undefined,
-          sku_q: sp.get("sku_q") ?? undefined,
-        };
-        const data = await service.listDailySnapshots(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_SNAPSHOTS",
-          entity_table: "daily_inventory_snapshots",
-          target: "Snapshot tồn đầu/cuối kỳ NXT",
-          filters,
-          reason: "SysAdmin xem bảng snapshot cuối ngày (Read-only)",
-        });
-        return jsonResponse({
-          data,
-          schedule: service.getEodScheduleConfig(),
-          read_only: true,
-          mode: "SYSADMIN_TECHNICAL_SUPPORT",
-        });
-      }
-
-      if (supportTarget === "retroactive-requests") {
-        const filters = { status: sp.get("status") ?? undefined };
-        const data = await service.listRetroactiveApprovalRequests(actor, filters);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_RETROACTIVE_REQUESTS",
-          entity_table: "retroactive_approval_requests",
-          target: "Hàng đợi duyệt hồi tố",
-          filters,
-          reason: "SysAdmin xem hàng đợi yêu cầu hồi tố (Read-only)",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "suppliers") {
-        const data = await service.listSuppliers(actor);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_SUPPLIERS",
-          entity_table: "suppliers",
-          target: "Danh sách nhà cung cấp",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      if (supportTarget === "locations") {
-        const data = await service.listLocations(actor);
-        await service.recordSysAdminAccessLog(actor, {
-          action_type: "SYSADMIN_VIEW_LOCATIONS",
-          entity_table: "storage_locations",
-          target: "Danh mục vị trí kho",
-        });
-        return jsonResponse({ data, read_only: true, mode: "SYSADMIN_TECHNICAL_SUPPORT" });
-      }
-
-      return jsonResponse({ error: { code: "NOT_FOUND", message: "Support read-only route not found." } }, 404);
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "Business route not found." } }, 404);
     }
 
     // -------------------------------------------------------------------------

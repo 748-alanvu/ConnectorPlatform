@@ -133,32 +133,25 @@ async function resolveActor(req: NextRequest, service: InventoryBackend): Promis
   };
 }
 
-async function guardSysAdminBusinessWrite(
+async function auditSysAdminBusinessWrite(
   actor: ActorContext,
   service: InventoryBackend,
   method: string,
   path: string[],
-): Promise<NextResponse | null> {
-  const [resource] = path;
+  payload?: Record<string, unknown>,
+): Promise<void> {
+  const [resource, id, sub] = path;
   if (!actor.isSysAdmin || !resource || !BUSINESS_MUTATION_RESOURCES.has(resource)) {
-    return null;
+    return;
   }
   await service.recordSysAdminAccessLog(actor, {
-    action_type: "SYSADMIN_WRITE_BLOCKED",
+    action_type: `SYSADMIN_${method}_${resource.toUpperCase()}${sub ? `_${sub.toUpperCase()}` : ""}`,
     entity_table: resource,
+    entity_id: id,
     target: `${method} /api/inventory/${path.join("/")}`,
-    reason: `Chặn thao tác ghi nghiệp vụ (${method}) của sysadmin trên /api/inventory`,
+    new_values: payload && Object.keys(payload).length > 0 ? { payload } : undefined,
+    reason: `SysAdmin thực hiện thao tác nghiệp vụ ${method} /api/inventory/${path.join("/")}`,
   });
-  return NextResponse.json(
-    {
-      error: {
-        code: "SYSADMIN_READ_ONLY",
-        message:
-          "Tài khoản sysadmin chỉ có quyền xem (Read-only) dữ liệu nghiệp vụ để hỗ trợ kỹ thuật; không được tạo/sửa/xóa/duyệt nghiệp vụ.",
-      },
-    },
-    { status: 403 },
-  );
 }
 
 function errorResponse(err: unknown): NextResponse {
@@ -364,9 +357,8 @@ export async function POST(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
-    const blocked = await guardSysAdminBusinessWrite(actor, service, "POST", path);
-    if (blocked) return blocked;
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    await auditSysAdminBusinessWrite(actor, service, "POST", path, body);
     const [resource, id, sub] = path;
 
     if (resource === "reset") {
@@ -570,9 +562,8 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
-    const blocked = await guardSysAdminBusinessWrite(actor, service, "PATCH", path);
-    if (blocked) return blocked;
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    await auditSysAdminBusinessWrite(actor, service, "PATCH", path, body);
     const [resource, id, sub] = path;
 
     if (resource === "products" && id) {
@@ -633,8 +624,7 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
-    const blocked = await guardSysAdminBusinessWrite(actor, service, "DELETE", path);
-    if (blocked) return blocked;
+    await auditSysAdminBusinessWrite(actor, service, "DELETE", path);
     const [resource, id] = path;
 
     if (resource === "products" && id) {

@@ -2205,21 +2205,25 @@ export class PgBinhAnInventoryService {
       entity_id?: string;
       target?: string | null;
       filters?: Record<string, unknown> | null;
+      old_values?: Record<string, unknown> | null;
+      new_values?: Record<string, unknown> | null;
       reason?: string | null;
     },
   ): Promise<AuditLogEntry> {
     const nowIso = new Date().toISOString();
     const nowVn = formatVietnamTimestamp(nowIso);
     const entityUuid = input.entity_id && UUID_RE.test(input.entity_id) ? input.entity_id : this.tenantId;
-    const payload = {
+    const oldPayload = input.old_values ?? null;
+    const newPayload = {
       actor_type: "SYSADMIN",
       username: actor.sysAdminUsername ?? "sysadmin",
       target: input.target ?? input.entity_table,
-      filters: input.filters ?? {},
+      ...(input.filters ? { filters: input.filters } : {}),
+      ...(input.new_values ?? {}),
       ip_address: actor.ipAddress ?? null,
       occurred_at_utc7: nowVn,
     };
-    const reason = input.reason ?? `SysAdmin truy cập xem ${input.entity_table} (Read-only)`;
+    const reason = input.reason ?? `SysAdmin thực hiện ${input.action_type} trên ${input.entity_table}`;
 
     const insertedId = await withInventoryActorTransaction(
       this.makeCtx({ userId: "sysadmin", role: "OWNER" }),
@@ -2228,7 +2232,7 @@ export class PgBinhAnInventoryService {
           `INSERT INTO inventory_audit_logs (
              tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
              old_values, new_values, reason
-           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN', $2::varchar, $3::varchar, $4::varchar, $5::uuid, NULL, $6::jsonb, $7::text)
+           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN', $2::varchar, $3::varchar, $4::varchar, $5::uuid, $6::jsonb, $7::jsonb, $8::text)
            RETURNING id`,
           [
             this.tenantId,
@@ -2236,7 +2240,8 @@ export class PgBinhAnInventoryService {
             input.action_type,
             input.entity_table,
             entityUuid,
-            JSON.stringify(payload),
+            oldPayload ? JSON.stringify(oldPayload) : null,
+            JSON.stringify(newPayload),
             reason,
           ],
         );
@@ -2255,8 +2260,8 @@ export class PgBinhAnInventoryService {
       action_type: input.action_type,
       entity_table: input.entity_table,
       entity_id: entityUuid,
-      old_values: null,
-      new_values: payload,
+      old_values: oldPayload,
+      new_values: newPayload,
       reason,
     };
   }

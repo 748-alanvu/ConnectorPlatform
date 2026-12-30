@@ -293,12 +293,11 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     expect(() => svc.listSysConfig(SALES)).toThrow(/FORBIDDEN|quyền/i);
   });
 
-  it("enforces BRD Section 10 Technical Support Read-Only mode (GET=200 + audit, WRITE=403 SYSADMIN_READ_ONLY) and read-only audit/job logs", async () => {
+  it("grants sysadmin full business read/write/confirm/job permissions with mandatory full audit logging (actor_type=SYSADMIN, IP, UTC+7, old/new values) while keeping audit-logs immutable", async () => {
     const svc = new BinhAnInventoryService({ seed: true });
-    svc.runEodWacAndSnapshotJob(OWNER, { target_date: "2026-12-29" });
     svc.updateSysConfig(OWNER, { loss_threshold_pct: 3.0, reason: "Xác nhận ngưỡng hao hụt 3%" });
 
-    // 1. Unauthorized business roles calling /api/sysadmin/* get 403 + redirect_to
+    // 1. Unauthorized business roles calling /api/sysadmin/* still get 403 + redirect_to
     const salesRes = await handleSysAdminApi(
       new Request("http://localhost/api/sysadmin/overview", {
         method: "GET",
@@ -325,19 +324,43 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     const accErr = (await accRes.json()) as { error: { redirect_to: string } };
     expect(accErr.error.redirect_to).toBe("/");
 
-    // 2. SysAdmin Technical Support Mode: GET on ALL business endpoints succeeds (200, read_only=true) including cost/NXT/orders/snapshots
+    // 2. Authenticate via standalone sysadmin login (scrypt + HttpOnly cookie)
+    const loginRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.42" },
+        body: JSON.stringify({ username: "sysadmin", password: "abcd@1234" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(loginRes.status).toBe(200);
+    const cookiePair = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
     const sysHeaders = {
-      "x-inventory-role": "SYSADMIN",
+      cookie: cookiePair,
       "x-forwarded-for": "203.0.113.42",
+      "content-type": "application/json",
     };
+
+    // Verify sysadmin account stays hidden from normal business staff list
+    const staffRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/users", { headers: sysHeaders }),
+      ["users"],
+      svc,
+    );
+    expect(staffRes.status).toBe(200);
+    const staffJson = (await staffRes.json()) as { data: { users: Array<{ account_identifier: string; email: string | null }> } };
+    expect(staffJson.data.users.some((u) => u.account_identifier.toLowerCase() === "sysadmin")).toBe(false);
+
+    // 3. Full READ across all business views (including cost/NXT/orders/disposals/snapshots)
     const [nxtRes, prodRes, ordRes, inbRes, outRes, dispRes, snapRes] = await Promise.all([
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/nxt", { headers: sysHeaders }), ["support", "nxt"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/products", { headers: sysHeaders }), ["support", "products"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/orders", { headers: sysHeaders }), ["support", "orders"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/inbound", { headers: sysHeaders }), ["support", "inbound"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/outbound", { headers: sysHeaders }), ["support", "outbound"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/disposal-holds", { headers: sysHeaders }), ["support", "disposal-holds"], svc, { oauthConfigured: false }),
-      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/snapshots", { headers: sysHeaders }), ["support", "snapshots"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/nxt", { headers: sysHeaders }), ["support", "nxt"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/products", { headers: sysHeaders }), ["support", "products"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/orders", { headers: sysHeaders }), ["support", "orders"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/inbound", { headers: sysHeaders }), ["support", "inbound"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/outbound", { headers: sysHeaders }), ["support", "outbound"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/disposal-holds", { headers: sysHeaders }), ["support", "disposal-holds"], svc),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/snapshots", { headers: sysHeaders }), ["support", "snapshots"], svc),
     ]);
     expect(nxtRes.status).toBe(200);
     expect(prodRes.status).toBe(200);
@@ -347,77 +370,177 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     expect(dispRes.status).toBe(200);
     expect(snapRes.status).toBe(200);
 
-    const nxtJson = (await nxtRes.json()) as { data: Array<{ unit_cost?: number; closing_val?: number }>; read_only: boolean };
-    expect(nxtJson.read_only).toBe(true);
+    const nxtJson = (await nxtRes.json()) as { data: Array<{ unit_cost?: number }> };
     expect(typeof nxtJson.data[0]?.unit_cost).toBe("number");
 
-    // 3. SysAdmin business mutations (POST/PUT/PATCH/DELETE) MUST be strictly blocked with 403 SYSADMIN_READ_ONLY
-    for (const targetPath of [["products"], ["orders"], ["inbound"], ["outbound"], ["support", "orders"], ["support", "products"]]) {
-      for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
-        const res = await handleSysAdminApi(
-          new Request(`http://localhost/api/sysadmin/${targetPath.join("/")}`, {
-            method,
-            headers: { ...sysHeaders, "content-type": "application/json" },
-            body: method === "DELETE" ? undefined : JSON.stringify({}),
-          }),
-          targetPath,
-          svc,
-          { oauthConfigured: false },
-        );
-        expect(res.status).toBe(403);
-        const body = (await res.json()) as { error: { code: string } };
-        expect(body.error.code).toBe("SYSADMIN_READ_ONLY");
-      }
-    }
+    // 4. Full WRITE / CONFIRM / JOB operations succeed (200/201) — NO 403 SYSADMIN_READ_ONLY!
+    const createProdRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/products", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({
+          sku_code: "BA-SYS-01",
+          width_cm: 280,
+          name: "Vải test tạo bởi SysAdmin",
+          default_cost: 90000,
+          sale_price: 135000,
+          on_hand_qty: 0,
+        }),
+      }),
+      ["products"],
+      svc,
+    );
+    expect(createProdRes.status).toBe(201);
+    const createdProd = ((await createProdRes.json()) as { data: { id: string; sku_code: string } }).data;
 
-    // 4. audit-logs and job-runs remain strictly read-only (POST/PATCH/DELETE -> 405)
+    const patchProdRes = await handleSysAdminApi(
+      new Request(`http://localhost/api/sysadmin/products/${createdProd.id}`, {
+        method: "PATCH",
+        headers: sysHeaders,
+        body: JSON.stringify({ name: "Vải test cập nhật bởi SysAdmin", sale_price: 140000 }),
+      }),
+      ["products", createdProd.id],
+      svc,
+    );
+    expect(patchProdRes.status).toBe(200);
+
+    const createInbRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/inbound", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({
+          supplier_code: "NCC-01",
+          items: [{ product_id: createdProd.id, qty: 40, unit_cost: 92000 }],
+        }),
+      }),
+      ["inbound"],
+      svc,
+    );
+    expect(createInbRes.status).toBe(201);
+    const createdInb = ((await createInbRes.json()) as { data: { id: string } }).data;
+
+    const confirmInbRes = await handleSysAdminApi(
+      new Request(`http://localhost/api/sysadmin/inbound/${createdInb.id}/confirm`, {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({}),
+      }),
+      ["inbound", createdInb.id, "confirm"],
+      svc,
+    );
+    expect(confirmInbRes.status).toBe(200);
+
+    const createOrdRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/orders", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({
+          customer_name: "Khách SysAdmin Test",
+          customer_phone: "0909123456",
+          items: [{ product_id: createdProd.id, qty: 10, unit_price: 140000 }],
+        }),
+      }),
+      ["orders"],
+      svc,
+    );
+    expect(createOrdRes.status).toBe(201);
+
+    const createOutRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/outbound", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({
+          receiver_name: "Khách SysAdmin Test",
+          items: [{ product_id: createdProd.id, qty: 10 }],
+        }),
+      }),
+      ["outbound"],
+      svc,
+    );
+    expect(createOutRes.status).toBe(201);
+    const createdOut = ((await createOutRes.json()) as { data: { id: string } }).data;
+
+    const confirmOutRes = await handleSysAdminApi(
+      new Request(`http://localhost/api/sysadmin/outbound/${createdOut.id}/confirm`, {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({}),
+      }),
+      ["outbound", createdOut.id, "confirm"],
+      svc,
+    );
+    expect(confirmOutRes.status).toBe(200);
+
+    const runEodRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/jobs/eod-recalc", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({ target_date: "2026-12-29" }),
+      }),
+      ["jobs", "eod-recalc"],
+      svc,
+    );
+    expect(runEodRes.status).toBe(200);
+
+    // 5. audit-logs and job-runs history remain immutable (POST/PATCH/DELETE -> 405)
     for (const ro of ["audit-logs", "job-runs"]) {
       for (const method of ["POST", "PATCH", "DELETE"] as const) {
         const res = await handleSysAdminApi(
           new Request(`http://localhost/api/sysadmin/${ro}`, {
             method,
-            headers: { ...sysHeaders, "content-type": "application/json" },
+            headers: sysHeaders,
             body: method === "DELETE" ? undefined : JSON.stringify({}),
           }),
           [ro],
           svc,
-          { oauthConfigured: false },
         );
         expect(res.status).toBe(405);
       }
     }
 
-    // 5. All sensitive reads & blocked writes by sysadmin MUST be recorded in inventory_audit_logs with actor_type='SYSADMIN', IP & UTC+7 time
+    // 6. Verify EVERY read, write, confirm, and job run by sysadmin is recorded in inventory_audit_logs with actor_type='SYSADMIN', IP, UTC+7 & old/new values
     const logsRes = await handleSysAdminApi(
       new Request("http://localhost/api/sysadmin/audit-logs?actor_type=SYSADMIN&limit=200", {
         headers: sysHeaders,
       }),
       ["audit-logs"],
       svc,
-      { oauthConfigured: false },
     );
     expect(logsRes.status).toBe(200);
     const logsJson = (await logsRes.json()) as {
-      data: Array<{ actor_type: string; action_type: string; ip_address: string | null; occurred_at_vn: string }>;
+      data: Array<{
+        actor_type: string;
+        action_type: string;
+        ip_address: string | null;
+        occurred_at_vn: string;
+        old_values: Record<string, unknown> | null;
+        new_values: Record<string, unknown> | null;
+      }>;
       read_only: boolean;
     };
     expect(logsJson.read_only).toBe(true);
     const actions = new Set(logsJson.data.map((l) => l.action_type));
+    expect(actions.has("SYSADMIN_LOGIN")).toBe(true);
     expect(actions.has("SYSADMIN_VIEW_NXT_COST")).toBe(true);
     expect(actions.has("SYSADMIN_VIEW_PRODUCTS_COST")).toBe(true);
     expect(actions.has("SYSADMIN_VIEW_ORDERS")).toBe(true);
-    expect(actions.has("SYSADMIN_VIEW_INBOUND_COST")).toBe(true);
-    expect(actions.has("SYSADMIN_VIEW_OUTBOUND")).toBe(true);
-    expect(actions.has("SYSADMIN_VIEW_DISPOSALS")).toBe(true);
-    expect(actions.has("SYSADMIN_VIEW_SNAPSHOTS")).toBe(true);
-    expect(actions.has("SYSADMIN_WRITE_BLOCKED")).toBe(true);
+    expect(actions.has("SYSADMIN_CREATE_PRODUCT")).toBe(true);
+    expect(actions.has("SYSADMIN_UPDATE_PRODUCT")).toBe(true);
+    expect(actions.has("SYSADMIN_CREATE_INBOUND")).toBe(true);
+    expect(actions.has("SYSADMIN_CONFIRM_INBOUND")).toBe(true);
+    expect(actions.has("SYSADMIN_CREATE_ORDER")).toBe(true);
+    expect(actions.has("SYSADMIN_CREATE_OUTBOUND")).toBe(true);
+    expect(actions.has("SYSADMIN_CONFIRM_OUTBOUND")).toBe(true);
+    expect(actions.has("SYSADMIN_RUN_EOD_JOB")).toBe(true);
 
-    const nxtAudit = logsJson.data.find((l) => l.action_type === "SYSADMIN_VIEW_NXT_COST")!;
-    expect(nxtAudit.actor_type).toBe("SYSADMIN");
-    expect(nxtAudit.ip_address).toBe("203.0.113.42");
-    expect(nxtAudit.occurred_at_vn).toMatch(/\+07:00$/);
+    const updateProdLog = logsJson.data.find((l) => l.action_type === "SYSADMIN_UPDATE_PRODUCT")!;
+    expect(updateProdLog.actor_type).toBe("SYSADMIN");
+    expect(updateProdLog.ip_address).toBe("203.0.113.42");
+    expect(updateProdLog.occurred_at_vn).toMatch(/\+07:00$/);
+    expect(updateProdLog.old_values).toMatchObject({ sale_price: 135000 });
+    expect(updateProdLog.new_values).toMatchObject({ sale_price: 140000 });
 
-    // 6. Redaction helper continues to work for optional redaction callers
+    // 7. Redaction utility continues to work when invoked directly
     const redacted = redactBusinessDataFromAuditPayload({
       status: "APPROVED",
       unit_cost: 95000,
@@ -609,11 +732,11 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
       "utf8",
     );
 
-    // SysAdminPortal must ONLY call /api/sysadmin/* (never direct mutating /api/inventory/*)
+    // SysAdminPortal routes through /api/sysadmin/* with full access (no SYSADMIN_READ_ONLY block)
     expect(sysAdminUi).toContain("/api/sysadmin/");
     expect(sysAdminUi).not.toContain("/api/inventory/");
     expect(sysAdminUi).toContain("support/nxt");
-    expect(sysAdminUi).toContain("SYSADMIN_READ_ONLY");
+    expect(sysAdminUi).not.toContain("SYSADMIN_READ_ONLY");
 
     // Business Web Admin (/) and PWA (/pwa) stay cleanly isolated without links to /sysadmin
     expect(webAdminUi.toLowerCase()).not.toContain("/sysadmin");
