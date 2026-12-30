@@ -26,6 +26,10 @@ import {
   normalizeAndValidateSysConfigUpdates,
   redactBusinessDataFromAuditPayload,
 } from "./sysadmin.js";
+import {
+  hashSysAdminPassword,
+  verifySysAdminPassword,
+} from "./sysadmin-auth.js";
 import { BINH_AN_WAREHOUSE_ID } from "./seed-data.js";
 import type {
   CreateInboundInput,
@@ -39,6 +43,7 @@ import {
   type ActorContext,
   type AuditLogEntry,
   type AuditLogFilter,
+  type ChangeSysAdminPasswordInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -67,6 +72,7 @@ import {
   type StaffUser,
   type StorageLocation,
   type Supplier,
+  type SysAdminAccountPublic,
   type SysConfigEntry,
   type SysConfigUpdateInput,
   type UserStatus,
@@ -2270,6 +2276,178 @@ export class PgBinhAnInventoryService {
         };
       });
     });
+  }
+
+  private mapSysAdminAccountRow(r: Record<string, unknown>): SysAdminAccountPublic {
+    return {
+      id: String(r.id),
+      username: String(r.username),
+      display_name: String(r.display_name ?? "Quản trị Hệ thống"),
+      must_change_password: Boolean(r.must_change_password),
+      status: (r.status === "SUSPENDED" ? "SUSPENDED" : "ACTIVE") as "ACTIVE" | "SUSPENDED",
+      session_version: Number(r.session_version ?? 1),
+      last_login_at: r.last_login_at ? new Date(String(r.last_login_at)).toISOString() : null,
+      password_changed_at: r.password_changed_at ? new Date(String(r.password_changed_at)).toISOString() : null,
+      updated_at: new Date(String(r.updated_at ?? new Date().toISOString())).toISOString(),
+    };
+  }
+
+  public async authenticateSysAdmin(username: string, password: string): Promise<SysAdminAccountPublic> {
+    const cleanUser = username.trim().toLowerCase();
+    try {
+      return await withTenantTransaction(
+        this.pool,
+        this.tenantId,
+        async (client) => {
+          const res = await client.query<Record<string, unknown>>(
+            `SELECT id, username, display_name, password_hash, must_change_password, status,
+                    session_version, last_login_at, password_changed_at, updated_at
+             FROM inventory_sysadmin_accounts
+             WHERE LOWER(username) = $1
+             LIMIT 1
+             FOR UPDATE`,
+            [cleanUser],
+          );
+          const row = res.rows[0];
+          if (!row || !verifySysAdminPassword(password, String(row.password_hash ?? ""))) {
+            throw new InventoryError(
+              "INVALID_CREDENTIALS",
+              "Tên đăng nhập hoặc mật khẩu SysAdmin không chính xác.",
+              401,
+            );
+          }
+          if (row.status !== "ACTIVE") {
+            throw new InventoryError("ACCOUNT_SUSPENDED", "Tài khoản SysAdmin đang bị tạm khóa.", 403);
+          }
+          const upd = await client.query<Record<string, unknown>>(
+            `UPDATE inventory_sysadmin_accounts
+             SET last_login_at = NOW(), updated_at = NOW()
+             WHERE id = $1::uuid
+             RETURNING id, username, display_name, must_change_password, status,
+                       session_version, last_login_at, password_changed_at, updated_at`,
+            [row.id],
+          );
+          return this.mapSysAdminAccountRow(upd.rows[0]!);
+        },
+        { enforceAppRole: this.enforceAppRole },
+      );
+    } catch (error) {
+      mapPgError(error);
+    }
+  }
+
+  public async getSysAdminAccountById(sysadminId: string): Promise<SysAdminAccountPublic | null> {
+    if (!UUID_RE.test(sysadminId)) return null;
+    try {
+      return await withTenantTransaction(
+        this.pool,
+        this.tenantId,
+        async (client) => {
+          const res = await client.query<Record<string, unknown>>(
+            `SELECT id, username, display_name, must_change_password, status,
+                    session_version, last_login_at, password_changed_at, updated_at
+             FROM inventory_sysadmin_accounts
+             WHERE id = $1::uuid
+             LIMIT 1`,
+            [sysadminId],
+          );
+          const row = res.rows[0];
+          return row ? this.mapSysAdminAccountRow(row) : null;
+        },
+        { enforceAppRole: this.enforceAppRole },
+      );
+    } catch (error) {
+      mapPgError(error);
+    }
+  }
+
+  public async changeSysAdminPassword(
+    sysadminId: string,
+    input: ChangeSysAdminPasswordInput,
+  ): Promise<SysAdminAccountPublic> {
+    if (!UUID_RE.test(sysadminId)) {
+      throw new InventoryError("UNAUTHORIZED", "Phiên SysAdmin không hợp lệ.", 401);
+    }
+    if (input.new_password.length < 8) {
+      throw new InventoryError("VALIDATION_ERROR", "Mật khẩu mới phải có tối thiểu 8 ký tự.", 400);
+    }
+    if (input.new_password !== input.confirm_password) {
+      throw new InventoryError("VALIDATION_ERROR", "Xác nhận mật khẩu mới không khớp.", 400);
+    }
+    if (input.new_password === input.current_password) {
+      throw new InventoryError("VALIDATION_ERROR", "Mật khẩu mới phải khác mật khẩu hiện tại.", 400);
+    }
+
+    const updated = await withInventoryActorTransaction(
+      this.makeCtx({ userId: "sysadmin", role: "OWNER" }),
+      async (client) => {
+        const curRes = await client.query<Record<string, unknown>>(
+          `SELECT id, username, display_name, password_hash, must_change_password, status, session_version
+           FROM inventory_sysadmin_accounts
+           WHERE id = $1::uuid
+           FOR UPDATE`,
+          [sysadminId],
+        );
+        const cur = curRes.rows[0];
+        if (!cur || cur.status !== "ACTIVE") {
+          throw new InventoryError("UNAUTHORIZED", "Phiên SysAdmin không hợp lệ.", 401);
+        }
+        if (!verifySysAdminPassword(input.current_password, String(cur.password_hash ?? ""))) {
+          throw new InventoryError(
+            "INVALID_CURRENT_PASSWORD",
+            "Mật khẩu hiện tại không chính xác.",
+            400,
+          );
+        }
+
+        const nextHash = hashSysAdminPassword(input.new_password);
+        const updRes = await client.query<Record<string, unknown>>(
+          `UPDATE inventory_sysadmin_accounts
+           SET password_hash = $2,
+               must_change_password = FALSE,
+               session_version = session_version + 1,
+               password_changed_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $1::uuid
+           RETURNING id, username, display_name, must_change_password, status,
+                     session_version, last_login_at, password_changed_at, updated_at`,
+          [sysadminId, nextHash],
+        );
+        const mapped = this.mapSysAdminAccountRow(updRes.rows[0]!);
+
+        await client.query(
+          `INSERT INTO inventory_audit_logs (
+             tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+             old_values, new_values, reason
+           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN_PASSWORD_CHANGED', 'inventory_sysadmin_accounts', $2::uuid, $3::jsonb, $4::jsonb, $5::text)`,
+          [
+            this.tenantId,
+            mapped.id,
+            JSON.stringify({
+              must_change_password: Boolean(cur.must_change_password),
+              session_version: Number(cur.session_version ?? 1),
+            }),
+            JSON.stringify({
+              must_change_password: false,
+              session_version: mapped.session_version,
+            }),
+            "Đổi mật khẩu tài khoản quản trị /sysadmin",
+          ],
+        );
+
+        return mapped;
+      },
+    );
+
+    this.cache.invalidateOnMutation({
+      type: "sysadmin.password_changed",
+      entityId: updated.id,
+      entityKey: `sysadmin:${updated.id}`,
+      prefixes: [`sysadmin_session:${updated.id}`],
+      version: updated.session_version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
   }
 
   private mapUserRow(u: Record<string, unknown>): StaffUser {

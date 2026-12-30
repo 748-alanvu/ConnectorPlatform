@@ -5,7 +5,9 @@ import {
   BINH_AN_WAREHOUSE_ID,
   BinhAnInventoryService,
   DEFAULT_ROLE_PERMISSIONS,
+  DEFAULT_SYSADMIN_PASSWORD_HASH,
   redactBusinessDataFromAuditPayload,
+  verifySysAdminPassword,
   type ActorContext,
 } from "@connector-platform/inventory";
 import {
@@ -17,6 +19,7 @@ import {
   INVENTORY_SESSION_COOKIE,
   signInventorySession,
 } from "../../apps/inventory/src/lib/auth-session";
+import { SYSADMIN_SESSION_COOKIE } from "../../apps/inventory/src/lib/sysadmin-session";
 
 const OWNER: ActorContext = { userId: "u-01", role: "OWNER" };
 const ACCOUNTANT: ActorContext = { userId: "u-02", role: "ACCOUNTANT" };
@@ -438,5 +441,224 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     // Business Web Admin (/) and PWA (/pwa) stay cleanly isolated without links to /sysadmin
     expect(webAdminUi.toLowerCase()).not.toContain("/sysadmin");
     expect(pwaUi.toLowerCase()).not.toContain("/sysadmin");
+
+    // /sysadmin page uses standalone SysAdminLoginForm (NO Google OAuth redirect to /login)
+    const sysAdminPage = readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/app/sysadmin/page.tsx"),
+      "utf8",
+    );
+    const sysAdminLoginUi = readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/SysAdminLoginForm.tsx"),
+      "utf8",
+    );
+    expect(sysAdminPage).toContain("SysAdminLoginForm");
+    expect(sysAdminPage).not.toContain('"/login');
+    expect(sysAdminLoginUi).toContain("/api/sysadmin/auth/login");
+    expect(sysAdminLoginUi).not.toContain("/auth/v1/authorize");
+    expect(sysAdminLoginUi).not.toContain("/api/auth/oauth-sync");
+    expect(sysAdminLoginUi).not.toContain('href="/login"');
+
+    // Default password hash stored as salted scrypt (NEVER plaintext abcd@1234 in migration or seed)
+    const mig0014 = readFileSync(
+      path.resolve(__dirname, "../../infrastructure/migrations/0014_inventory_sysadmin_auth.up.sql"),
+      "utf8",
+    );
+    const authModule = readFileSync(
+      path.resolve(__dirname, "../../packages/inventory/src/sysadmin-auth.ts"),
+      "utf8",
+    );
+    expect(mig0014).toContain("scrypt$");
+    expect(mig0014).not.toContain("abcd@1234");
+    expect(authModule).toContain("scrypt$");
+    expect(authModule).not.toContain("abcd@1234");
+    expect(verifySysAdminPassword("abcd@1234", DEFAULT_SYSADMIN_PASSWORD_HASH)).toBe(true);
+    expect(verifySysAdminPassword("wrong-pass", DEFAULT_SYSADMIN_PASSWORD_HASH)).toBe(false);
+  });
+
+  it("enforces standalone SysAdmin username/password login (sysadmin / abcd@1234), blocks wrong password, and invalidates old password & old cookie after password change", async () => {
+    const svc = new BinhAnInventoryService({ seed: true });
+
+    // 1. Unauthenticated /api/sysadmin/overview returns 401 requiring standalone SysAdmin login (no Google OAuth redirect)
+    const unauthRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/overview", { method: "GET" }),
+      ["overview"],
+      svc,
+      { oauthConfigured: true },
+    );
+    expect(unauthRes.status).toBe(401);
+    const unauthJson = (await unauthRes.json()) as {
+      error: { code: string; require_sysadmin_login?: boolean; redirect_to?: string };
+    };
+    expect(unauthJson.error.code).toBe("SYSADMIN_AUTH_REQUIRED");
+    expect(unauthJson.error.require_sysadmin_login).toBe(true);
+    expect(unauthJson.error.redirect_to).toBeUndefined();
+
+    // 2. Wrong password is blocked with 401 and sets NO session cookie
+    const wrongPassRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "sysadmin", password: "wrong-password" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(wrongPassRes.status).toBe(401);
+    expect(wrongPassRes.headers.get("set-cookie")).toBeNull();
+
+    // 3. Correct default credentials (sysadmin / abcd@1234) succeed & issue HttpOnly cookie
+    const loginRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "sysadmin", password: "abcd@1234" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(loginRes.status).toBe(200);
+    const setCookieV1 = loginRes.headers.get("set-cookie") ?? "";
+    expect(setCookieV1).toContain(`${SYSADMIN_SESSION_COOKIE}=`);
+    expect(setCookieV1).toContain("HttpOnly");
+    const cookieV1Pair = setCookieV1.split(";")[0]!;
+
+    const loginJson = (await loginRes.json()) as {
+      data: {
+        authenticated: boolean;
+        account: { username: string; must_change_password: boolean; session_version: number; password_hash?: string };
+      };
+    };
+    expect(loginJson.data.authenticated).toBe(true);
+    expect(loginJson.data.account.username).toBe("sysadmin");
+    expect(loginJson.data.account.must_change_password).toBe(true);
+    expect(loginJson.data.account.session_version).toBe(1);
+    expect(loginJson.data.account.password_hash).toBeUndefined();
+
+    // 4. Valid SysAdmin cookie accesses /api/sysadmin/overview (and still blocks business data!)
+    const ovRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/overview", {
+        method: "GET",
+        headers: { cookie: cookieV1Pair },
+      }),
+      ["overview"],
+      svc,
+      { oauthConfigured: true },
+    );
+    expect(ovRes.status).toBe(200);
+    const ovJson = (await ovRes.json()) as {
+      data: { actor: { kind: string; username: string; must_change_password: boolean } };
+    };
+    expect(ovJson.data.actor.kind).toBe("SYSADMIN");
+    expect(ovJson.data.actor.username).toBe("sysadmin");
+    expect(ovJson.data.actor.must_change_password).toBe(true);
+
+    // 5. Change password rejects wrong current_password
+    const badChangeRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/change-password", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieV1Pair },
+        body: JSON.stringify({
+          current_password: "wrong@current",
+          new_password: "BinhAn@2026#Secure",
+          confirm_password: "BinhAn@2026#Secure",
+        }),
+      }),
+      ["auth", "change-password"],
+      svc,
+    );
+    expect(badChangeRes.status).toBe(400);
+
+    // 6. Change password succeeds -> must_change_password = false, session_version = 2, writes audit log, refreshes cookie
+    const changeRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/change-password", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieV1Pair },
+        body: JSON.stringify({
+          current_password: "abcd@1234",
+          new_password: "BinhAn@2026#Secure",
+          confirm_password: "BinhAn@2026#Secure",
+        }),
+      }),
+      ["auth", "change-password"],
+      svc,
+    );
+    expect(changeRes.status).toBe(200);
+    const setCookieV2 = changeRes.headers.get("set-cookie") ?? "";
+    expect(setCookieV2).toContain(`${SYSADMIN_SESSION_COOKIE}=`);
+    const cookieV2Pair = setCookieV2.split(";")[0]!;
+
+    const changeJson = (await changeRes.json()) as {
+      data: { changed: boolean; account: { must_change_password: boolean; session_version: number } };
+    };
+    expect(changeJson.data.changed).toBe(true);
+    expect(changeJson.data.account.must_change_password).toBe(false);
+    expect(changeJson.data.account.session_version).toBe(2);
+
+    // 7. Old v1 cookie is IMMEDIATELY revoked (401 SESSION_REVOKED), while refreshed v2 cookie works!
+    const oldCookieRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/overview", {
+        method: "GET",
+        headers: { cookie: cookieV1Pair },
+      }),
+      ["overview"],
+      svc,
+    );
+    expect(oldCookieRes.status).toBe(401);
+    const oldCookieErr = (await oldCookieRes.json()) as { error: { code: string } };
+    expect(oldCookieErr.error.code).toBe("SESSION_REVOKED");
+
+    const newCookieLogsRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/audit-logs", {
+        method: "GET",
+        headers: { cookie: cookieV2Pair },
+      }),
+      ["audit-logs"],
+      svc,
+    );
+    expect(newCookieLogsRes.status).toBe(200);
+    const auditText = await newCookieLogsRes.text();
+    expect(auditText).toContain("SYSADMIN_PASSWORD_CHANGED");
+    expect(auditText).not.toContain("abcd@1234");
+    expect(auditText).not.toContain("BinhAn@2026#Secure");
+
+    // 8. Old default password (abcd@1234) can NO LONGER log in; new password succeeds
+    const oldPwLoginRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "sysadmin", password: "abcd@1234" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(oldPwLoginRes.status).toBe(401);
+
+    const newPwLoginRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "sysadmin", password: "BinhAn@2026#Secure" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(newPwLoginRes.status).toBe(200);
+    const newPwJson = (await newPwLoginRes.json()) as {
+      data: { account: { must_change_password: boolean; session_version: number } };
+    };
+    expect(newPwJson.data.account.must_change_password).toBe(false);
+    expect(newPwJson.data.account.session_version).toBe(2);
+
+    // 9. Logout clears the HttpOnly cookie (Max-Age=0)
+    const logoutRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/logout", {
+        method: "POST",
+        headers: { cookie: cookieV2Pair },
+      }),
+      ["auth", "logout"],
+      svc,
+    );
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 });

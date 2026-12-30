@@ -5,6 +5,7 @@ export * from "./rbac.js";
 export * from "./cache.js";
 export * from "./retroactive.js";
 export * from "./sysadmin.js";
+export * from "./sysadmin-auth.js";
 export * from "./seed-data.js";
 export * from "./service.js";
 export * from "./pg-repository.js";

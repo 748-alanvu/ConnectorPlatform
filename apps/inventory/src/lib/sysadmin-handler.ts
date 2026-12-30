@@ -1,16 +1,19 @@
 import {
   ApproveUserSchema,
+  ChangeSysAdminPasswordSchema,
   CreateUserSchema,
   DEFAULT_ROLE_PERMISSIONS,
   InventoryError,
   RejectUserSchema,
   RevokeUserSessionSchema,
   RoleKeySchema,
+  SysAdminLoginSchema,
   UpdateSysConfigSchema,
   UpdateUserWarehouseSchema,
   type ActorContext,
   type PermissionCode,
   type RoleKey,
+  type SysAdminAccountPublic,
 } from "@connector-platform/inventory";
 import {
   INVENTORY_SESSION_COOKIE,
@@ -22,6 +25,12 @@ import {
   evaluateSysAdminAccess,
   type SysAdminRoleOrBusiness,
 } from "./sysadmin-guard";
+import {
+  buildSysAdminClearCookieHeader,
+  buildSysAdminSetCookieHeader,
+  SYSADMIN_SESSION_COOKIE,
+  verifySysAdminSession,
+} from "./sysadmin-session";
 
 export const BLOCKED_BUSINESS_RESOURCES = new Set([
   "products",
@@ -36,10 +45,13 @@ export const BLOCKED_BUSINESS_RESOURCES = new Set([
   "locations",
 ]);
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
   });
 }
 
@@ -62,6 +74,7 @@ interface ResolvedSysAdminContext {
   actorKind: "SYSADMIN" | "USERS_MANAGE";
   displayEmail: string | null;
   displayName: string;
+  sysadminAccount: SysAdminAccountPublic | null;
 }
 
 export interface HandleSysAdminOptions {
@@ -70,12 +83,77 @@ export interface HandleSysAdminOptions {
   sysAdminEmails?: readonly string[];
 }
 
+async function resolveSysAdminCookieSession(
+  req: Request,
+  service: InventoryBackend,
+): Promise<
+  | { state: "NONE" }
+  | { state: "REVOKED"; reason: string }
+  | { state: "VALID"; account: SysAdminAccountPublic }
+> {
+  const rawToken = readCookieFromHeader(req.headers.get("cookie"), SYSADMIN_SESSION_COOKIE);
+  if (!rawToken) return { state: "NONE" };
+  const verified = verifySysAdminSession(rawToken);
+  if (!verified) {
+    return { state: "REVOKED", reason: "Phiên đăng nhập SysAdmin không hợp lệ hoặc đã hết hạn." };
+  }
+  const live = await service.getSysAdminAccountById(verified.sysadminId);
+  if (!live || live.status !== "ACTIVE") {
+    return { state: "REVOKED", reason: "Tài khoản SysAdmin không tồn tại hoặc đang bị tạm khóa." };
+  }
+  if (live.session_version !== verified.sessionVersion) {
+    return {
+      state: "REVOKED",
+      reason: "Phiên đăng nhập SysAdmin đã bị thu hồi (mật khẩu hoặc trạng thái đã thay đổi). Vui lòng đăng nhập lại.",
+    };
+  }
+  return { state: "VALID", account: live };
+}
+
 async function resolveSysAdminActor(
   req: Request,
   service: InventoryBackend,
   options: HandleSysAdminOptions = {},
 ): Promise<{ ok: true; ctx: ResolvedSysAdminContext } | { ok: false; response: Response }> {
   const previewHeader = req.headers.get("x-inventory-preview-mode");
+
+  // 1. Priority: Dedicated standalone SysAdmin HttpOnly session cookie (independent from Google OAuth)
+  if (previewHeader !== "1") {
+    const sysCookie = await resolveSysAdminCookieSession(req, service);
+    if (sysCookie.state === "VALID") {
+      return {
+        ok: true,
+        ctx: {
+          actor: {
+            userId: "sysadmin",
+            role: "OWNER",
+          },
+          actorKind: "SYSADMIN",
+          displayEmail: null,
+          displayName: sysCookie.account.display_name,
+          sysadminAccount: sysCookie.account,
+        },
+      };
+    }
+    if (sysCookie.state === "REVOKED") {
+      return {
+        ok: false,
+        response: jsonResponse(
+          {
+            error: {
+              code: "SESSION_REVOKED",
+              message: sysCookie.reason,
+              require_sysadmin_login: true,
+            },
+          },
+          401,
+          { "set-cookie": buildSysAdminClearCookieHeader() },
+        ),
+      };
+    }
+  }
+
+  // 2. Fallback: Business OAuth session cookie (blocks unauthorized business roles with redirect_to)
   const rawCookie = readCookieFromHeader(req.headers.get("cookie"), INVENTORY_SESSION_COOKIE);
   const session = verifyInventorySession(rawCookie);
   const ua = req.headers.get("user-agent");
@@ -91,7 +169,7 @@ async function resolveSysAdminActor(
             error: {
               code: "SESSION_REVOKED",
               message: "Phiên đăng nhập không còn hợp lệ.",
-              redirect_to: "/login?next=/sysadmin",
+              require_sysadmin_login: true,
             },
           },
           401,
@@ -107,7 +185,7 @@ async function resolveSysAdminActor(
             error: {
               code: "SESSION_REVOKED",
               message: "Phiên làm việc đã bị thu hồi hoặc vai trò đã thay đổi. Vui lòng đăng nhập lại.",
-              redirect_to: liveUser.status === "ACTIVE" ? "/login?next=/sysadmin" : "/pending-approval?next=/sysadmin",
+              require_sysadmin_login: true,
             },
           },
           401,
@@ -165,14 +243,30 @@ async function resolveSysAdminActor(
         actorKind: decision.actorKind === "SYSADMIN" ? "SYSADMIN" : "USERS_MANAGE",
         displayEmail: liveUser.email,
         displayName: liveUser.full_name,
+        sysadminAccount: null,
       },
     };
   }
 
-  // Dev / Header-based mode (used in route tests & local preview when OAuth is off)
-  const rawRole = (req.headers.get("x-inventory-role") ?? (oauthConfigured ? "" : "SYSADMIN"))
-    .trim()
-    .toUpperCase();
+  // 3. Explicit header-based mode (used in unit/route tests when OAuth is off)
+  const rawRoleHeader = req.headers.get("x-inventory-role");
+  if (!rawRoleHeader) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: {
+            code: "SYSADMIN_AUTH_REQUIRED",
+            message: "Vui lòng đăng nhập cổng quản trị /sysadmin bằng tài khoản quản trị.",
+            require_sysadmin_login: true,
+          },
+        },
+        401,
+      ),
+    };
+  }
+
+  const rawRole = rawRoleHeader.trim().toUpperCase();
   const rawEmail = req.headers.get("x-inventory-email")?.trim() || null;
 
   let roleForGuard: SysAdminRoleOrBusiness | null = null;
@@ -231,6 +325,7 @@ async function resolveSysAdminActor(
       displayEmail: rawEmail ?? "sysadmin@binhan.local",
       displayName:
         decision.actorKind === "SYSADMIN" ? "Quản trị hệ thống (SYSADMIN)" : "Quản trị phân quyền",
+      sysadminAccount: null,
     },
   };
 }
@@ -256,6 +351,151 @@ export async function handleSysAdminApi(
     const method = req.method.toUpperCase();
     const [resource, id, sub] = path;
 
+    // -------------------------------------------------------------------------
+    // Dedicated SysAdmin Authentication Endpoints (/api/sysadmin/auth/*)
+    // -------------------------------------------------------------------------
+    if (resource === "auth") {
+      if (method === "GET" && id === "me") {
+        const sysCookie = await resolveSysAdminCookieSession(req, service);
+        if (sysCookie.state === "VALID") {
+          return jsonResponse({
+            data: {
+              authenticated: true,
+              account: sysCookie.account,
+              session_revoked: false,
+            },
+          });
+        }
+        if (sysCookie.state === "REVOKED") {
+          return jsonResponse(
+            {
+              data: {
+                authenticated: false,
+                account: null,
+                session_revoked: true,
+                message: sysCookie.reason,
+              },
+            },
+            200,
+            { "set-cookie": buildSysAdminClearCookieHeader() },
+          );
+        }
+        return jsonResponse({
+          data: {
+            authenticated: false,
+            account: null,
+            session_revoked: false,
+          },
+        });
+      }
+
+      if (method === "POST" && id === "login") {
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const parsed = SysAdminLoginSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: parsed.error.issues[0]?.message ?? "Vui lòng nhập tên đăng nhập và mật khẩu.",
+              },
+            },
+            400,
+          );
+        }
+        const account = await service.authenticateSysAdmin(
+          parsed.data.username,
+          parsed.data.password,
+        );
+        const setCookie = buildSysAdminSetCookieHeader({
+          sysadminId: account.id,
+          username: account.username,
+          displayName: account.display_name,
+          sessionVersion: account.session_version,
+        });
+        return jsonResponse(
+          {
+            data: {
+              authenticated: true,
+              account,
+            },
+          },
+          200,
+          { "set-cookie": setCookie },
+        );
+      }
+
+      if (method === "POST" && id === "logout") {
+        return jsonResponse(
+          { data: { logged_out: true } },
+          200,
+          { "set-cookie": buildSysAdminClearCookieHeader() },
+        );
+      }
+
+      if (method === "POST" && id === "change-password") {
+        const sysCookie = await resolveSysAdminCookieSession(req, service);
+        if (sysCookie.state !== "VALID") {
+          return jsonResponse(
+            {
+              error: {
+                code: "SESSION_REVOKED",
+                message:
+                  sysCookie.state === "REVOKED"
+                    ? sysCookie.reason
+                    : "Vui lòng đăng nhập bằng tài khoản SysAdmin để đổi mật khẩu.",
+                require_sysadmin_login: true,
+              },
+            },
+            401,
+            sysCookie.state === "REVOKED"
+              ? { "set-cookie": buildSysAdminClearCookieHeader() }
+              : undefined,
+          );
+        }
+
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const parsed = ChangeSysAdminPasswordSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: parsed.error.issues[0]?.message ?? "Dữ liệu đổi mật khẩu không hợp lệ.",
+              },
+            },
+            400,
+          );
+        }
+
+        const updatedAccount = await service.changeSysAdminPassword(
+          sysCookie.account.id,
+          parsed.data,
+        );
+        const refreshedCookie = buildSysAdminSetCookieHeader({
+          sysadminId: updatedAccount.id,
+          username: updatedAccount.username,
+          displayName: updatedAccount.display_name,
+          sessionVersion: updatedAccount.session_version,
+        });
+        return jsonResponse(
+          {
+            data: {
+              changed: true,
+              account: updatedAccount,
+            },
+          },
+          200,
+          { "set-cookie": refreshedCookie },
+        );
+      }
+
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "SysAdmin auth route not found." } }, 404);
+    }
+
+    // -------------------------------------------------------------------------
+    // Strict Business Data Isolation & Read-Only Resource Guards
+    // -------------------------------------------------------------------------
     if (resource && BLOCKED_BUSINESS_RESOURCES.has(resource)) {
       return jsonResponse(
         {
@@ -296,7 +536,7 @@ export async function handleSysAdminApi(
     const resolved = await resolveSysAdminActor(req, service, options);
     if (!resolved.ok) return resolved.response;
 
-    const { actor, actorKind, displayEmail, displayName } = resolved.ctx;
+    const { actor, actorKind, displayEmail, displayName, sysadminAccount } = resolved.ctx;
     const url = new URL(req.url);
     const sp = url.searchParams;
 
@@ -314,6 +554,9 @@ export async function handleSysAdminApi(
               kind: actorKind,
               name: displayName,
               email: displayEmail,
+              username: sysadminAccount?.username ?? null,
+              must_change_password: sysadminAccount?.must_change_password ?? false,
+              session_version: sysadminAccount?.session_version ?? null,
             },
             counts: {
               pending_users: rbac.pending_users.length,

@@ -461,6 +461,24 @@ export interface AuditLogFilter {
   redact_business_data?: boolean;
 }
 
+export interface SysAdminAccountPublic {
+  id: string;
+  username: string;
+  display_name: string;
+  must_change_password: boolean;
+  status: "ACTIVE" | "SUSPENDED";
+  session_version: number;
+  last_login_at: string | null;
+  password_changed_at: string | null;
+  updated_at: string;
+}
+
+export interface ChangeSysAdminPasswordInput {
+  current_password: string;
+  new_password: string;
+  confirm_password: string;
+}
+
 export interface RecalcJob {
   id: string;
   trigger_document_id: string | null;
@@ -594,6 +612,7 @@ export type InventoryMutationEventType =
   | "user.status_changed"
   | "user.session_revoked"
   | "sys_config.updated"
+  | "sysadmin.password_changed"
   | "rbac.updated";
 
 export interface CacheInvalidationEvent {

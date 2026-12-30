@@ -36,10 +36,18 @@ import {
   redactBusinessDataFromAuditPayload,
 } from "./sysadmin.js";
 import {
+  DEFAULT_SYSADMIN_ID,
+  DEFAULT_SYSADMIN_PASSWORD_HASH,
+  DEFAULT_SYSADMIN_USERNAME,
+  hashSysAdminPassword,
+  verifySysAdminPassword,
+} from "./sysadmin-auth.js";
+import {
   InventoryError,
   type ActorContext,
   type AuditLogEntry,
   type AuditLogFilter,
+  type ChangeSysAdminPasswordInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -71,6 +79,7 @@ import {
   type StockMovementEntry,
   type StorageLocation,
   type Supplier,
+  type SysAdminAccountPublic,
   type SysConfigEntry,
   type SysConfigUpdateInput,
   type UnitConversion,
@@ -233,6 +242,7 @@ export class BinhAnInventoryService {
   private eodJobLocked = false;
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private sysConfig = new Map<string, SysConfigEntry>();
+  private sysAdminAccounts: Array<SysAdminAccountPublic & { password_hash: string }> = [];
   private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
 
@@ -267,6 +277,20 @@ export class BinhAnInventoryService {
         { ...e, updated_at: nowIso },
       ]),
     );
+    this.sysAdminAccounts = [
+      {
+        id: DEFAULT_SYSADMIN_ID,
+        username: DEFAULT_SYSADMIN_USERNAME,
+        display_name: "Quản trị Hệ thống",
+        password_hash: DEFAULT_SYSADMIN_PASSWORD_HASH,
+        must_change_password: true,
+        status: "ACTIVE",
+        session_version: 1,
+        last_login_at: null,
+        password_changed_at: null,
+        updated_at: nowIso,
+      },
+    ];
     this.rolePermMap = createDefaultRolePermMap();
     this.cache.clearAll();
   }
@@ -2758,6 +2782,108 @@ export class BinhAnInventoryService {
         }
         return cloned;
       });
+  }
+
+  public authenticateSysAdmin(username: string, password: string): SysAdminAccountPublic {
+    const cleanUser = username.trim().toLowerCase();
+    const account = this.sysAdminAccounts.find((a) => a.username.toLowerCase() === cleanUser);
+    if (!account || !verifySysAdminPassword(password, account.password_hash)) {
+      throw new InventoryError(
+        "INVALID_CREDENTIALS",
+        "Tên đăng nhập hoặc mật khẩu SysAdmin không chính xác.",
+        401,
+      );
+    }
+    if (account.status !== "ACTIVE") {
+      throw new InventoryError("ACCOUNT_SUSPENDED", "Tài khoản SysAdmin đang bị tạm khóa.", 403);
+    }
+    const nowIso = new Date().toISOString();
+    account.last_login_at = nowIso;
+    account.updated_at = nowIso;
+
+    this.auditLogs.push({
+      id: randomUUID(),
+      occurred_at: nowIso,
+      user_id: null,
+      user_role: "SYSADMIN",
+      action_type: "SYSADMIN_LOGIN",
+      entity_table: "inventory_sysadmin_accounts",
+      entity_id: account.id,
+      old_values: null,
+      new_values: { username: account.username, session_version: account.session_version },
+      reason: "Đăng nhập cổng quản trị /sysadmin",
+    });
+
+    const { password_hash: _ph, ...pub } = account;
+    return structuredClone(pub);
+  }
+
+  public getSysAdminAccountById(sysadminId: string): SysAdminAccountPublic | null {
+    const account = this.sysAdminAccounts.find((a) => a.id === sysadminId);
+    if (!account) return null;
+    const { password_hash: _ph, ...pub } = account;
+    return structuredClone(pub);
+  }
+
+  public changeSysAdminPassword(
+    sysadminId: string,
+    input: ChangeSysAdminPasswordInput,
+  ): SysAdminAccountPublic {
+    const account = this.sysAdminAccounts.find((a) => a.id === sysadminId);
+    if (!account || account.status !== "ACTIVE") {
+      throw new InventoryError("UNAUTHORIZED", "Phiên SysAdmin không hợp lệ.", 401);
+    }
+    if (!verifySysAdminPassword(input.current_password, account.password_hash)) {
+      throw new InventoryError(
+        "INVALID_CURRENT_PASSWORD",
+        "Mật khẩu hiện tại không chính xác.",
+        400,
+      );
+    }
+    if (input.new_password.length < 8) {
+      throw new InventoryError("VALIDATION_ERROR", "Mật khẩu mới phải có tối thiểu 8 ký tự.", 400);
+    }
+    if (input.new_password !== input.confirm_password) {
+      throw new InventoryError("VALIDATION_ERROR", "Xác nhận mật khẩu mới không khớp.", 400);
+    }
+    if (input.new_password === input.current_password) {
+      throw new InventoryError("VALIDATION_ERROR", "Mật khẩu mới phải khác mật khẩu hiện tại.", 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevMustChange = account.must_change_password;
+    const prevSessionVer = account.session_version;
+
+    account.password_hash = hashSysAdminPassword(input.new_password);
+    account.must_change_password = false;
+    account.session_version += 1;
+    account.password_changed_at = nowIso;
+    account.updated_at = nowIso;
+
+    this.auditLogs.push({
+      id: randomUUID(),
+      occurred_at: nowIso,
+      user_id: null,
+      user_role: "SYSADMIN",
+      action_type: "SYSADMIN_PASSWORD_CHANGED",
+      entity_table: "inventory_sysadmin_accounts",
+      entity_id: account.id,
+      old_values: { must_change_password: prevMustChange, session_version: prevSessionVer },
+      new_values: { must_change_password: false, session_version: account.session_version },
+      reason: "Đổi mật khẩu tài khoản quản trị /sysadmin",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "sysadmin.password_changed",
+      entityId: account.id,
+      entityKey: `sysadmin:${account.id}`,
+      prefixes: [`sysadmin_session:${account.id}`],
+      version: account.session_version,
+      updated_at: nowIso,
+    });
+
+    const { password_hash: _ph, ...pub } = account;
+    return structuredClone(pub);
   }
 
   public toggleRolePermission(

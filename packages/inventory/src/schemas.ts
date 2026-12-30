@@ -249,3 +249,23 @@ export const UpdateUserWarehouseSchema = z.object({
 export const RevokeUserSessionSchema = z.object({
   reason: z.string().trim().max(500).nullable().optional(),
 });
+
+export const SysAdminLoginSchema = z.object({
+  username: z.string().trim().min(1, "Vui lòng nhập tên đăng nhập.").max(64),
+  password: z.string().min(1, "Vui lòng nhập mật khẩu.").max(256),
+});
+
+export const ChangeSysAdminPasswordSchema = z
+  .object({
+    current_password: z.string().min(1, "Vui lòng nhập mật khẩu hiện tại.").max(256),
+    new_password: z.string().min(8, "Mật khẩu mới phải có tối thiểu 8 ký tự.").max(256),
+    confirm_password: z.string().min(1, "Vui lòng xác nhận mật khẩu mới.").max(256),
+  })
+  .refine((d) => d.new_password === d.confirm_password, {
+    message: "Xác nhận mật khẩu mới không khớp.",
+    path: ["confirm_password"],
+  })
+  .refine((d) => d.new_password !== d.current_password, {
+    message: "Mật khẩu mới phải khác mật khẩu hiện tại.",
+    path: ["new_password"],
+  });

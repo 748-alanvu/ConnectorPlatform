@@ -21,6 +21,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0011_inventory_floor_meter_and_disposal",
       "0012_inventory_disposal_hold",
       "0013_inventory_eod_snapshot_and_retroactive_approval",
+      "0014_inventory_sysadmin_auth",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -72,6 +73,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "daily_inventory_snapshots",
       "inventory_job_runs",
       "retroactive_approval_requests",
+      "inventory_sysadmin_accounts",
     ];
 
     for (const table of expectedTables) {
@@ -129,5 +131,11 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("rpc_create_retroactive_approval_request");
     expect(combinedUp).toContain("rpc_review_retroactive_approval_request");
     expect(combinedUp).toContain("rpc_get_daily_snapshots");
+
+    // Binh An Standalone /sysadmin Local Auth checks (0014)
+    expect(combinedUp).toContain("inventory_sysadmin_accounts");
+    expect(combinedUp).toContain("must_change_password");
+    expect(combinedUp).toContain("scrypt$");
+    expect(combinedUp).not.toContain("abcd@1234");
   });
 });

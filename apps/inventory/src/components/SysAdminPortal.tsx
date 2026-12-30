@@ -12,14 +12,17 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 
-type SysAdminSection = "users" | "config" | "audit";
+type SysAdminSection = "users" | "config" | "audit" | "security";
 
 interface InitialSysAdminActor {
   kind: "SYSADMIN" | "USERS_MANAGE";
+  username?: string | null;
   name: string;
   email: string | null;
   roleLabel: string;
   authenticated: boolean;
+  mustChangePassword?: boolean;
+  sessionVersion?: number;
 }
 
 interface RbacMetadataPayload {
@@ -113,6 +116,18 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   // Read-only audit filter
   const [auditFilter, setAuditFilter] = useState({ action_type: "", entity_table: "", q: "" });
 
+  // Local SysAdmin password & default-password reminder state
+  const [mustChangePassword, setMustChangePassword] = useState(
+    Boolean(initialActor.mustChangePassword),
+  );
+  const [sessionVersion, setSessionVersion] = useState<number>(initialActor.sessionVersion ?? 1);
+  const [pwForm, setPwForm] = useState({
+    current_password: "",
+    new_password: "",
+    confirm_password: "",
+  });
+  const [savingPw, setSavingPw] = useState(false);
+
   const showNotice = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToast({ text, kind });
     setTimeout(() => {
@@ -137,10 +152,12 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
       });
       const json = (await res.json().catch(() => ({}))) as {
         data?: T;
-        error?: { code?: string; message?: string; redirect_to?: string | null };
+        error?: { code?: string; message?: string; redirect_to?: string | null; require_sysadmin_login?: boolean };
       };
       if (res.status === 401 || res.status === 403) {
-        if (json.error?.redirect_to && typeof window !== "undefined") {
+        if (json.error?.require_sysadmin_login && typeof window !== "undefined") {
+          window.location.replace("/sysadmin");
+        } else if (json.error?.redirect_to && typeof window !== "undefined") {
           window.location.replace(json.error.redirect_to);
         }
         throw new Error(json.error?.message || "Không có quyền truy cập /sysadmin.");
@@ -405,9 +422,42 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pwForm.new_password.length < 8) {
+      showNotice("Mật khẩu mới phải có tối thiểu 8 ký tự.", "err");
+      return;
+    }
+    if (pwForm.new_password !== pwForm.confirm_password) {
+      showNotice("Xác nhận mật khẩu mới không khớp.", "err");
+      return;
+    }
+    setSavingPw(true);
+    try {
+      const res = await sysFetch<{
+        changed: boolean;
+        account: { must_change_password: boolean; session_version: number };
+      }>("auth/change-password", {
+        method: "POST",
+        body: JSON.stringify(pwForm),
+      });
+      setMustChangePassword(Boolean(res.account.must_change_password));
+      setSessionVersion(res.account.session_version);
+      setPwForm({ current_password: "", new_password: "", confirm_password: "" });
+      showNotice(
+        `Đã đổi mật khẩu SysAdmin thành công (session v${res.account.session_version}). Các phiên cũ đã bị thu hồi.`,
+      );
+      await Promise.all([loadAll(), loadAuditLogs()]);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Đổi mật khẩu thất bại.", "err");
+    } finally {
+      setSavingPw(false);
+    }
+  };
+
   const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    window.location.href = "/login?next=/sysadmin";
+    await fetch("/api/sysadmin/auth/logout", { method: "POST" });
+    window.location.replace("/sysadmin");
   };
 
   const managedUsers = useMemo(
@@ -446,7 +496,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               fontWeight: 700,
             }}
           >
-            {initialActor.kind === "SYSADMIN" ? "SYSADMIN" : `QUẢN TRỊ (${initialActor.roleLabel})`}
+            {initialActor.kind === "SYSADMIN"
+              ? `SYSADMIN${initialActor.username ? ` · ${initialActor.username}` : ""} (v${sessionVersion})`
+              : `QUẢN TRỊ (${initialActor.roleLabel})`}
             {initialActor.email ? ` · ${initialActor.email}` : ""}
           </span>
           <button
@@ -519,6 +571,29 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             <span>Nhật ký & Job (Chỉ đọc)</span>
           </button>
 
+          <button
+            type="button"
+            className={`nav-btn ${section === "security" ? "active" : ""}`}
+            onClick={() => setSection("security")}
+          >
+            <span>Đổi mật khẩu</span>
+            {mustChangePassword && (
+              <span
+                style={{
+                  marginLeft: "auto",
+                  background: "#eab308",
+                  color: "#111827",
+                  borderRadius: 999,
+                  padding: "1px 7px",
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                }}
+              >
+                Mặc định
+              </span>
+            )}
+          </button>
+
           <div
             style={{
               marginTop: "auto",
@@ -538,6 +613,39 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
         </aside>
 
         <main className="main-area" style={{ padding: 20, flex: 1, minWidth: 0 }}>
+          {mustChangePassword && (
+            <div
+              role="note"
+              style={{
+                marginBottom: 14,
+                padding: "11px 14px",
+                borderRadius: 10,
+                background: "#fffbeb",
+                color: "#92400e",
+                border: "1px solid #fcd34d",
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <div style={{ fontSize: 13, fontWeight: 600 }}>
+                Khuyến nghị bảo mật: Bạn đang sử dụng mật khẩu mặc định (<code>must_change_password = TRUE</code>). Hãy đổi sang mật khẩu mạnh riêng ngay.
+              </div>
+              {section !== "security" && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: "6px 12px", fontSize: 12.5 }}
+                  onClick={() => setSection("security")}
+                >
+                  Đổi mật khẩu ngay
+                </button>
+              )}
+            </div>
+          )}
+
           {toast && (
             <div
               role="status"
@@ -1473,6 +1581,82 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                 </section>
               )}
             </div>
+          )}
+
+          {/* SECTION 4: CHANGE SYSADMIN PASSWORD */}
+          {section === "security" && (
+            <section
+              style={{
+                background: "#fff",
+                border: "1px solid var(--border)",
+                borderRadius: 12,
+                padding: 20,
+                maxWidth: 560,
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: 16, color: "var(--navy)" }}>
+                Đổi mật khẩu tài khoản SysAdmin (<code>{initialActor.username ?? "sysadmin"}</code>)
+              </h2>
+              <p style={{ margin: "6px 0 16px", fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+                Mật khẩu mới được lưu bằng băm <code>scrypt</code> có muối ngẫu nhiên. Sau khi đổi, cờ <code>must_change_password</code> chuyển về <code>FALSE</code>, <code>session_version</code> tự động tăng (thu hồi phiên cũ trên thiết bị khác) và ghi vào <code>inventory_audit_logs</code>.
+              </p>
+
+              <form
+                onSubmit={(e) => void handleChangePassword(e)}
+                style={{ display: "flex", flexDirection: "column", gap: 14 }}
+              >
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13, fontWeight: 600 }}>
+                  Mật khẩu hiện tại
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={pwForm.current_password}
+                    onChange={(e) => setPwForm((f) => ({ ...f, current_password: e.target.value }))}
+                    placeholder="Nhập mật khẩu hiện tại"
+                    style={{ padding: "9px 11px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                  />
+                </label>
+
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13, fontWeight: 600 }}>
+                  Mật khẩu mới (tối thiểu 8 ký tự)
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={pwForm.new_password}
+                    onChange={(e) => setPwForm((f) => ({ ...f, new_password: e.target.value }))}
+                    placeholder="Nhập mật khẩu mới"
+                    style={{ padding: "9px 11px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                  />
+                </label>
+
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13, fontWeight: 600 }}>
+                  Xác nhận mật khẩu mới
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={pwForm.confirm_password}
+                    onChange={(e) => setPwForm((f) => ({ ...f, confirm_password: e.target.value }))}
+                    placeholder="Nhập lại mật khẩu mới"
+                    style={{ padding: "9px 11px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                  />
+                </label>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 4 }}>
+                  <button type="submit" className="btn-primary" disabled={savingPw}>
+                    {savingPw ? "Đang cập nhật..." : "Cập nhật mật khẩu"}
+                  </button>
+                  <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                    Phiên hiện tại: <strong className="tabular">v{sessionVersion}</strong> ·{" "}
+                    {mustChangePassword ? "Đang dùng mật khẩu mặc định" : "Đã đổi mật khẩu mặc định"}
+                  </span>
+                </div>
+              </form>
+            </section>
           )}
         </main>
       </div>
