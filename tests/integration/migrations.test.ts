@@ -46,7 +46,7 @@ describe.skipIf(!DATABASE_URL)("Integration: SQL Migrations up -> down -> up (Re
     // Ensure clean baseline, then apply up
     await migrateDownAll(pool, migrationsDir);
     const firstUp = await migrateUp(pool, migrationsDir);
-    expect(firstUp).toHaveLength(10);
+    expect(firstUp).toHaveLength(11);
 
     // Verify core + RBAC tables exist
     const tablesRes = await pool.query<{ table_name: string }>(
@@ -96,7 +96,7 @@ describe.skipIf(!DATABASE_URL)("Integration: SQL Migrations up -> down -> up (Re
 
     // Roll back all migrations cleanly
     const downVersions = await migrateDownAll(pool, migrationsDir);
-    expect(downVersions).toHaveLength(10);
+    expect(downVersions).toHaveLength(11);
 
     const afterDownRes = await pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -106,6 +106,6 @@ describe.skipIf(!DATABASE_URL)("Integration: SQL Migrations up -> down -> up (Re
 
     // Re-apply all migrations cleanly (idempotency & repeatability)
     const secondUp = await migrateUp(pool, migrationsDir);
-    expect(secondUp).toHaveLength(10);
+    expect(secondUp).toHaveLength(11);
   });
 });

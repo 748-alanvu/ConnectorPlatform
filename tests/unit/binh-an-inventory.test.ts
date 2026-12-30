@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   BinhAnInventoryService,
+  calcFloorSellableQty,
   calcLeftoverReturnCost,
+  calcOddLotRemainder,
   calcOrderTotals,
   calcWeightedAverageCost,
   calcWeightedAverageCostBatch,
@@ -505,5 +507,66 @@ describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks
     expect(actions).toContain("USER_OAUTH_REGISTERED_PENDING");
     expect(actions).toContain("USER_APPROVED");
     expect(actions).toContain("USER_REJECTED");
+  });
+
+  it("enforces FLOOR_METER whole-meter sellable rounding, odd-lot (< 1m) disposal suggestions, 2-step IS_DISPOSAL workflow, cost masking & Ton_Tam_Giu CSV header", async () => {
+    // 1. FLOOR_METER rounding math (DB stays NUMERIC(12,2), sellable rounds down to integer meters for FABRIC)
+    expect(calcFloorSellableQty(0.5, "FABRIC", "FLOOR_METER")).toBe(0);
+    expect(calcFloorSellableQty(1.5, "FABRIC", "FLOOR_METER")).toBe(1);
+    expect(calcFloorSellableQty(26.95, "FABRIC", "FLOOR_METER")).toBe(26);
+    expect(calcFloorSellableQty(2.5, "ACCESSORY", "FLOOR_METER")).toBe(2.5);
+    expect(calcOddLotRemainder(0.5, "FABRIC")).toBe(0.5);
+    expect(calcOddLotRemainder(120.5, "FABRIC")).toBe(0.5);
+    expect(calcOddLotRemainder(120.0, "FABRIC")).toBe(0);
+    expect(calcOddLotRemainder(10.5, "ACCESSORY")).toBe(0);
+
+    const svc = new BinhAnInventoryService();
+
+    // 2. Seeded prod-ba01-3-320 has 120.5m -> detected as 0.5m odd lot (< 1m) with cost visible to OWNER/MANAGER
+    const ownerOverview = svc.getOddLotDisposalOverview(OWNER);
+    expect(ownerOverview.rounding_mode).toBe("FLOOR_METER");
+    const ba013Sug = ownerOverview.suggestions.find((s) => s.product_id === "prod-ba01-3-320");
+    expect(ba013Sug).toBeDefined();
+    expect(ba013Sug?.on_hand_qty).toBe(120.5);
+    expect(ba013Sug?.sellable_floor_qty).toBe(120);
+    expect(ba013Sug?.odd_lot_qty).toBe(0.5);
+    expect(ba013Sug?.unit_cost).toBe(102000);
+    expect(ba013Sug?.estimated_disposal_value).toBe(51000);
+
+    // 3. SALES and WAREHOUSE_STAFF NEVER see unit_cost or disposal valuation (nxt.view_cost masking)
+    const salesOverview = svc.getOddLotDisposalOverview(SALES);
+    const salesSug = salesOverview.suggestions.find((s) => s.product_id === "prod-ba01-3-320");
+    expect(salesSug?.odd_lot_qty).toBe(0.5);
+    expect("unit_cost" in (salesSug ?? {})).toBe(false);
+    expect("estimated_disposal_value" in (salesSug ?? {})).toBe(false);
+    expect("total_disposed_value" in salesOverview.summary).toBe(false);
+
+    // 4. 2-step disposal workflow: Step 1 creates NEW slip with is_disposal=true, Step 2 confirms & deducts 0.5m
+    const slip = svc.createOddLotDisposalSlip(MANAGER, { product_id: "prod-ba01-3-320" });
+    expect(slip.is_disposal).toBe(true);
+    expect(slip.outbound_reason).toBe("DISPOSAL");
+    expect(slip.doc_status).toBe("NEW");
+    expect(slip.items[0]?.qty).toBe(0.5);
+
+    const midOverview = svc.getOddLotDisposalOverview(OWNER);
+    expect(midOverview.summary.pending_slip_count).toBe(1);
+    expect(midOverview.suggestions.find((s) => s.product_id === "prod-ba01-3-320")?.has_pending_disposal_slip).toBe(true);
+
+    const confirmed = await svc.confirmOutboundSlip(slip.id, MANAGER);
+    expect(confirmed.document.doc_status).toBe("CONFIRMED");
+    expect(svc.getProductById(OWNER, "prod-ba01-3-320").on_hand_qty).toBe(120);
+    expect(svc.getProductById(OWNER, "prod-ba01-3-320").odd_lot_qty).toBe(0);
+
+    const afterOverview = svc.getOddLotDisposalOverview(OWNER);
+    expect(afterOverview.suggestions.some((s) => s.product_id === "prod-ba01-3-320")).toBe(false);
+    expect(afterOverview.summary.confirmed_slip_count).toBe(1);
+    expect(afterOverview.summary.total_disposed_qty).toBe(0.5);
+    expect(afterOverview.summary.total_disposed_value).toBe(51000);
+
+    // 5. CSV export labels reserved_qty as Ton_Tam_Giu (no Cho_Giao)
+    const csv = svc.exportProductsCsv(OWNER);
+    expect(csv.split("\n")[0]).toContain("Ton_Tam_Giu");
+    expect(csv.split("\n")[0]).toContain("Kha_Dung_Ban_FLOOR");
+    expect(csv).not.toContain("Cho_Giao");
   });
 });

@@ -181,7 +181,7 @@ export function createInitialSeedData(): {
       default_cost: 102000,
       avg_cost_price: 102000,
       sale_price: 138000,
-      on_hand_qty: 120,
+      on_hand_qty: 120.5,
       reserved_qty: 0,
       damaged_qty: 0,
       unit_conversions: [{ from_unit: "cây", to_unit: "m", factor: 50 }],

@@ -197,27 +197,33 @@ export function PwaMobileApp() {
         />
       </div>
       {filteredProducts.map((p) => {
-        const available = Math.max(0, +(p.on_hand_qty - p.reserved_qty).toFixed(2));
+        const availableFloor =
+          typeof p.sellable_qty === "number"
+            ? p.sellable_qty
+            : p.item_type === "FABRIC"
+              ? Math.floor(Math.max(0, p.on_hand_qty - p.reserved_qty))
+              : Math.max(0, +(p.on_hand_qty - p.reserved_qty).toFixed(2));
+        const oddLot = p.odd_lot_qty ?? 0;
         return (
           <div key={p.id} className="card" style={{ padding: 12, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <div style={{ width: 38, height: 38, borderRadius: 10, background: p.color_hex, border: "1px solid #cbd5e1", flexShrink: 0 }} />
               <div style={{ minWidth: 0 }}>
-                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                  <span style={{ fontWeight: 800, color: "#1e3a8a", fontFamily: "monospace", fontSize: 12.5 }}>{p.sku_code}</span>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 800, color: "#1B498E", fontFamily: "monospace", fontSize: 12.5 }}>{p.sku_code}</span>
                   {p.width_cm && <span className="badge badge-sky">{p.width_cm}cm</span>}
-                  <span className="badge">{p.color_name}</span>
+                  {oddLot > 0 && <span className="badge badge-gold">Lẻ {oddLot}m</span>}
                 </div>
                 <div style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</div>
-                <div style={{ fontSize: 11, color: "#64748b" }}>{p.pack_spec} • Vị trí: {p.location_code ?? "DEFAULT"}</div>
+                <div style={{ fontSize: 11, color: "#4B5563" }}>{p.pack_spec} • Vị trí: {p.location_code ?? "DEFAULT"} • Tạm giữ: <strong className="tabular">{p.reserved_qty}</strong></div>
               </div>
             </div>
             <div style={{ textAlign: "right", flexShrink: 0 }}>
-              <div style={{ fontSize: 10, fontWeight: 700, color: "#64748b", textTransform: "uppercase" }}>
-                {showAvailableOnly ? "Tồn khả dụng" : "Tồn kho"}
+              <div style={{ fontSize: 10, fontWeight: 700, color: "#4B5563", textTransform: "uppercase" }}>
+                {showAvailableOnly ? "Khả dụng (FLOOR)" : "Tồn thực tế"}
               </div>
-              <div style={{ fontSize: 20, fontWeight: 800, color: "#047857" }}>
-                {showAvailableOnly ? available : p.on_hand_qty} <span style={{ fontSize: 12 }}>{p.unit}</span>
+              <div className="tabular" style={{ fontSize: 20, fontWeight: 800, color: "#047857" }}>
+                {showAvailableOnly ? availableFloor : p.on_hand_qty} <span style={{ fontSize: 12 }}>{p.unit}</span>
               </div>
             </div>
           </div>
@@ -230,15 +236,15 @@ export function PwaMobileApp() {
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div className="card" style={{ padding: 12 }}>
         <div style={{ fontWeight: 700 }}>XNT rút gọn</div>
-        <div style={{ fontSize: 11.5, color: "#64748b" }}>Mã SP • SL tồn thực tế • SL chờ giao</div>
+        <div style={{ fontSize: 11.5, color: "#4B5563" }}>Mã SP • SL tồn thực tế • Tồn tạm giữ</div>
       </div>
       <div className="card-table">
         <table className="data-table">
           <thead>
             <tr>
               <th>Mã SP</th>
-              <th className="num">Tồn kho</th>
-              <th className="num" style={{ color: "#b45309" }}>SL chờ giao</th>
+              <th className="num">Tồn thực</th>
+              <th className="num" style={{ color: "#b45309" }}>Tạm giữ</th>
             </tr>
           </thead>
           <tbody>
@@ -247,7 +253,7 @@ export function PwaMobileApp() {
                 <td>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <span className="swatch" style={{ background: p.color_hex }} />
-                    <span style={{ fontWeight: 700, fontFamily: "monospace", color: "#1e3a8a" }}>{p.sku_code}</span>
+                    <span style={{ fontWeight: 700, fontFamily: "monospace", color: "#1B498E" }}>{p.sku_code}</span>
                   </div>
                 </td>
                 <td className="num" style={{ fontWeight: 700 }}>{p.on_hand_qty} {p.unit}</td>
@@ -332,7 +338,8 @@ export function PwaMobileApp() {
       <div className="pwa-outer">
         <div className="pwa-frame" style={{ justifyContent: "center", padding: 20 }}>
           <div className="card" style={{ padding: 20, textAlign: "center", display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ fontSize: 34 }}>{authUser.status === "REJECTED" ? "⛔" : authUser.status === "SUSPENDED" ? "🔒" : "⏳"}</div>
+            <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" style={{ width: 56, height: 56, objectFit: "contain", margin: "0 auto", display: "block" }} />
+            <div style={{ fontSize: 12, fontWeight: 800, color: "#7A1C24" }}>KHO XƯỞNG BÌNH AN</div>
             <h2 style={{ margin: 0, fontSize: 18 }}>
               {authUser.status === "REJECTED"
                 ? "Tài khoản bị từ chối"
@@ -340,7 +347,7 @@ export function PwaMobileApp() {
                   ? "Tài khoản đang bị tạm khóa"
                   : "Tài khoản đang chờ Admin phê duyệt"}
             </h2>
-            <p style={{ margin: 0, fontSize: 12.5, color: "#475569", lineHeight: 1.5 }}>
+            <p style={{ margin: 0, fontSize: 12.5, color: "#4B5563", lineHeight: 1.5 }}>
               Email <strong style={{ fontFamily: "monospace" }}>{authUser.email ?? authUser.account_identifier}</strong> hiện ở trạng thái{" "}
               <strong>{authUser.status}</strong> và chưa có quyền truy cập dữ liệu kho.
             </p>
@@ -361,10 +368,14 @@ export function PwaMobileApp() {
       <div className="pwa-frame">
         <header className="pwa-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div style={{ width: 32, height: 32, borderRadius: 8, background: "rgba(255,255,255,0.18)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 12 }}>BA</div>
+            <img
+              src="/logo-binhan.png"
+              alt="Kho Xưởng Bình An"
+              style={{ width: 34, height: 34, objectFit: "contain", flexShrink: 0 }}
+            />
             <div>
-              <div style={{ fontWeight: 800, fontSize: 14 }}>Kho Bình An (PWA)</div>
-              <div style={{ fontSize: 11, opacity: 0.85 }}>{authUser ? `${authUser.email ?? authUser.full_name} • ${authUser.role}` : subtitle}</div>
+              <div style={{ fontWeight: 800, fontSize: 14 }}>Kho Xưởng Bình An</div>
+              <div style={{ fontSize: 11, opacity: 0.9 }}>{authUser ? `${authUser.email ?? authUser.full_name} • ${authUser.role}` : subtitle}</div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -518,7 +529,7 @@ export function PwaMobileApp() {
                         + Tạo phiếu xuất kho
                       </button>
                     ) : (
-                      <span className="badge badge-amber" style={{ marginTop: 8 }}>Chờ giao hàng</span>
+                      <span className="badge badge-amber" style={{ marginTop: 8 }}>Đã xuất — Chưa đi giao</span>
                     )}
                   </div>
                 ))}

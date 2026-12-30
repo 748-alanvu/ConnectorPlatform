@@ -51,20 +51,24 @@ function PendingApprovalContent() {
     user?.status === "REJECTED" || user?.status === "SUSPENDED" ? "badge-rose" : "badge-amber";
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "#f1f5f9" }}>
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "#F4F6F9" }}>
       <div className="card" style={{ maxWidth: 480, width: "100%", padding: 28, display: "flex", flexDirection: "column", gap: 16 }}>
         <div style={{ textAlign: "center" }}>
-          <div className="brand-logo" style={{ width: 52, height: 52, fontSize: 18, margin: "0 auto 12px" }}>BA</div>
+          <img
+            src="/logo-binhan.png"
+            alt="Kho Xưởng Bình An"
+            style={{ width: 64, height: 64, objectFit: "contain", margin: "0 auto 10px", display: "block" }}
+          />
           <span className={`badge ${badgeClass}`} style={{ marginBottom: 10 }}>
             {user?.status ?? "PENDING_APPROVAL"}
           </span>
-          <h1 style={{ margin: "6px 0", fontSize: 20 }}>{title}</h1>
-          <p style={{ margin: 0, fontSize: 13, color: "#475569", lineHeight: 1.55 }}>
+          <h1 style={{ margin: "6px 0", fontSize: 20, color: "#111827" }}>{title}</h1>
+          <p style={{ margin: 0, fontSize: 13, color: "#4B5563", lineHeight: 1.55 }}>
             {user?.status === "REJECTED"
               ? `Lý do: ${user.rejection_reason || "Tài khoản không thuộc danh sách nhân sự được cấp quyền."}`
               : user?.status === "SUSPENDED"
                 ? "Phiên làm việc của bạn đã bị thu hồi. Vui lòng liên hệ Chủ doanh nghiệp / Quản trị viên để mở khóa."
-                : "Gmail của bạn đã được ghi nhận vào hệ thống Xưởng Kho Bình An. Vui lòng liên hệ Chủ doanh nghiệp / Quản trị viên để duyệt, gán vai trò và kho mặc định trước khi truy cập dữ liệu kho."}
+                : "Gmail của bạn đã được ghi nhận vào hệ thống Kho Xưởng Bình An. Vui lòng liên hệ Chủ doanh nghiệp / Quản trị viên để duyệt, gán vai trò và kho mặc định trước khi truy cập dữ liệu kho."}
           </p>
         </div>
 

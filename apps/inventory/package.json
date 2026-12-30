@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Xưởng Kho Bình An — Web Admin v9 & PWA Mobile (Next.js 15 App Router)",
+  "description": "Kho Xưởng Bình An — Web Admin v9 & PWA Mobile (Next.js 15 App Router)",
   "dependencies": {
     "@connector-platform/database": "workspace:*",
     "@connector-platform/inventory": "workspace:*",

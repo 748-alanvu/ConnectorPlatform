@@ -6,7 +6,14 @@ import {
   type TenantTransactionOptions,
 } from "@connector-platform/database";
 import { InventoryCacheManager } from "./cache.js";
-import { calcLeftoverReturnCost, calcOrderTotals, roundMoney, roundQty } from "./costing.js";
+import {
+  calcFloorSellableQty,
+  calcLeftoverReturnCost,
+  calcOddLotRemainder,
+  calcOrderTotals,
+  roundMoney,
+  roundQty,
+} from "./costing.js";
 import { RBAC_PERMISSIONS, RBAC_ROLES } from "./rbac.js";
 import { BINH_AN_WAREHOUSE_ID } from "./seed-data.js";
 import type {
@@ -19,9 +26,12 @@ import type {
 import {
   InventoryError,
   type ActorContext,
+  type DisposalSummary,
   type InventoryDocumentRecord,
   type NxtRow,
   type NxtRowFull,
+  type OddLotDisposalOverview,
+  type OddLotDisposalSuggestion,
   type OrderItemSnapshot,
   type OrderRecord,
   type PermissionCode,
@@ -1254,25 +1264,27 @@ export class PgBinhAnInventoryService {
     const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "outbound.create");
       const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+      const isDisposal = Boolean(input.is_disposal || input.outbound_reason === "DISPOSAL");
       const docNo =
         input.document_no?.trim() ||
-        `PX-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+        `${isDisposal ? "PXH" : "PX"}-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
       const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
       const docRes = await client.query<Record<string, unknown>>(
         `INSERT INTO inventory_documents (
            tenant_id, document_no, doc_type, doc_status, outbound_reason, warehouse_id,
-           ref_order_code, receiver_name, pickup_address, doc_date, note, created_by
-         ) VALUES ($1,$2,'OUTBOUND','NEW',$3,$4,$5,$6,$7,COALESCE($8::date, CURRENT_DATE),$9,$10)
+           ref_order_code, receiver_name, pickup_address, doc_date, is_disposal, note, created_by
+         ) VALUES ($1,$2,'OUTBOUND','NEW',$3,$4,$5,$6,$7,COALESCE($8::date, CURRENT_DATE),$9,$10,$11)
          RETURNING *`,
         [
           this.tenantId,
           docNo,
-          input.outbound_reason ?? "SALE",
+          isDisposal ? "DISPOSAL" : (input.outbound_reason ?? "SALE"),
           warehouseId,
           input.ref_order_code ?? null,
           input.receiver_name.trim(),
-          input.pickup_address ?? "Kho Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+          input.pickup_address ?? "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
           input.doc_date ?? null,
+          isDisposal,
           input.note ?? null,
           actorUuid,
         ],
@@ -1346,6 +1358,110 @@ export class PgBinhAnInventoryService {
 
   public async deleteOutboundSlip(actor: ActorContext, slipId: string): Promise<{ deleted: true; document_id: string }> {
     return this.deleteInboundReceipt(actor, slipId);
+  }
+
+  public async getOddLotDisposalOverview(actor: ActorContext): Promise<OddLotDisposalOverview> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const [sugRes, sumRes] = await Promise.all([
+        client.query<Record<string, unknown>>("SELECT * FROM rpc_get_odd_lot_disposal_suggestions()"),
+        client.query<{ summary: Record<string, unknown> }>("SELECT rpc_get_disposal_summary() AS summary"),
+      ]);
+      const rawSum = sumRes.rows[0]?.summary ?? {};
+      const roundingMode = rawSum.rounding_mode === "EXACT" ? "EXACT" : "FLOOR_METER";
+      const summary: DisposalSummary = {
+        rounding_mode: roundingMode,
+        confirmed_slip_count: Number(rawSum.confirmed_slip_count ?? 0),
+        pending_slip_count: Number(rawSum.pending_slip_count ?? 0),
+        total_disposed_qty: Number(rawSum.total_disposed_qty ?? 0),
+        ...(canCost && rawSum.total_disposed_value !== null && rawSum.total_disposed_value !== undefined
+          ? { total_disposed_value: Number(rawSum.total_disposed_value) }
+          : {}),
+      };
+      const suggestions: OddLotDisposalSuggestion[] = sugRes.rows.map((r) => ({
+        product_id: String(r.product_id),
+        sku_code: String(r.sku_code),
+        width_cm: r.width_cm !== null && r.width_cm !== undefined ? Number(r.width_cm) : null,
+        product_name: String(r.product_name),
+        color_hex: String(r.color_hex ?? "#64748b"),
+        pack_spec: String(r.pack_spec ?? ""),
+        unit: String(r.unit ?? "m"),
+        location_code: (r.location_code as string | null) ?? "DEFAULT",
+        on_hand_qty: Number(r.on_hand_qty ?? 0),
+        reserved_qty: Number(r.reserved_qty ?? 0),
+        sellable_floor_qty: Number(r.sellable_floor_qty ?? 0),
+        odd_lot_qty: Number(r.odd_lot_qty ?? 0),
+        ...(canCost && r.unit_cost !== null && r.unit_cost !== undefined
+          ? {
+              unit_cost: Number(r.unit_cost),
+              estimated_disposal_value: Number(r.estimated_disposal_value ?? 0),
+            }
+          : {}),
+        has_pending_disposal_slip: Boolean(r.has_pending_disposal_slip),
+      }));
+      return { rounding_mode: roundingMode, suggestions, summary };
+    });
+  }
+
+  public async createOddLotDisposalSlip(
+    actor: ActorContext,
+    input: { product_id: string; qty?: number; receiver_name?: string; note?: string | null },
+  ): Promise<InventoryDocumentRecord> {
+    const prod = await this.getProductById(actor, input.product_id);
+    const oddLot = calcOddLotRemainder(prod.on_hand_qty, prod.item_type);
+    const qty = input.qty !== undefined ? roundQty(input.qty) : oddLot;
+    if (qty <= 0 || qty >= 1) {
+      throw new InventoryError(
+        "INVALID_ODD_LOT_QTY",
+        `SKU ${prod.sku_code} không có phần vải lẻ (< 1m) hợp lệ để đề xuất xuất hủy (SL lẻ hiện tại: ${oddLot}m).`,
+        400,
+      );
+    }
+    return this.createOutboundSlip(actor, {
+      outbound_reason: "DISPOSAL",
+      is_disposal: true,
+      receiver_name: input.receiver_name?.trim() || "Hội đồng xuất hủy vải lẻ — Kho Xưởng Bình An",
+      note:
+        input.note?.trim() ||
+        `Đề xuất xuất hủy vải lẻ (< 1m) theo quy tắc FLOOR_METER (${prod.sku_code}: ${qty}${prod.unit})`,
+      items: [{ product_id: prod.id, qty, note: "Vải lẻ < 1m (Bước 1/2 chờ xác nhận hủy)" }],
+    });
+  }
+
+  public async exportProductsCsv(
+    actor: ActorContext,
+    filter: { q?: string; item_type?: string } = {},
+  ): Promise<string> {
+    const rows = await this.listProducts(actor, filter);
+    const headers = [
+      "Ma_SP",
+      "Ten_San_Pham",
+      "Kho_cm",
+      "Vi_Tri_Kho",
+      "Ton_Thuc_Te",
+      "Ton_Tam_Giu",
+      "Kha_Dung_Ban_FLOOR",
+      "Vai_Le_Duoi_1m",
+      "DVT",
+    ];
+    return [
+      headers.join(","),
+      ...rows.map((p) =>
+        [
+          p.sku_code,
+          p.name,
+          p.width_cm ?? "",
+          p.location_code ?? "DEFAULT",
+          p.on_hand_qty,
+          p.reserved_qty,
+          p.sellable_qty ?? 0,
+          p.odd_lot_qty ?? 0,
+          p.unit,
+        ]
+          .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
+          .join(","),
+      ),
+    ].join("\n");
   }
 
   public async getNxtReport(
@@ -1801,6 +1917,15 @@ export class PgBinhAnInventoryService {
       on_hand_qty: Number(r.on_hand_qty ?? 0),
       reserved_qty: Number(r.reserved_qty ?? 0),
       damaged_qty: Number(r.damaged_qty ?? 0),
+      sellable_qty: calcFloorSellableQty(
+        Math.max(0, roundQty(Number(r.on_hand_qty ?? 0) - Number(r.reserved_qty ?? 0))),
+        (r.item_type as Product["item_type"]) ?? "FABRIC",
+        "FLOOR_METER",
+      ),
+      odd_lot_qty: calcOddLotRemainder(
+        Number(r.on_hand_qty ?? 0),
+        (r.item_type as Product["item_type"]) ?? "FABRIC",
+      ),
       unit_conversions: [],
       attributes: (r.attributes as Record<string, unknown>) ?? {},
       status: (r.status as Product["status"]) ?? "ACTIVE",
@@ -1867,6 +1992,7 @@ export class PgBinhAnInventoryService {
       external_doc_no: (d.external_doc_no as string | null) ?? null,
       receiver_name: (d.receiver_name as string | null) ?? null,
       pickup_address: (d.pickup_address as string | null) ?? null,
+      is_disposal: Boolean(d.is_disposal || d.outbound_reason === "DISPOSAL"),
       is_leftover_return: Boolean(d.is_leftover_return),
       allow_overdraft: Boolean(d.allow_overdraft),
       override_reason: (d.override_reason as string | null) ?? null,

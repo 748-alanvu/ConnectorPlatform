@@ -150,7 +150,41 @@ export interface Product {
 export type PublicProduct = Omit<Product, "default_cost" | "avg_cost_price"> & {
   default_cost?: number;
   avg_cost_price?: number;
+  sellable_qty?: number;
+  odd_lot_qty?: number;
 };
+
+export interface OddLotDisposalSuggestion {
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  product_name: string;
+  color_hex: string;
+  pack_spec: string;
+  unit: string;
+  location_code: string | null;
+  on_hand_qty: number;
+  reserved_qty: number;
+  sellable_floor_qty: number;
+  odd_lot_qty: number;
+  unit_cost?: number;
+  estimated_disposal_value?: number;
+  has_pending_disposal_slip: boolean;
+}
+
+export interface DisposalSummary {
+  rounding_mode: "FLOOR_METER" | "EXACT";
+  confirmed_slip_count: number;
+  pending_slip_count: number;
+  total_disposed_qty: number;
+  total_disposed_value?: number;
+}
+
+export interface OddLotDisposalOverview {
+  rounding_mode: "FLOOR_METER" | "EXACT";
+  suggestions: OddLotDisposalSuggestion[];
+  summary: DisposalSummary;
+}
 
 export interface Supplier {
   code: string;
@@ -238,6 +272,7 @@ export interface InventoryDocumentRecord {
   external_doc_no: string | null;
   receiver_name: string | null;
   pickup_address: string | null;
+  is_disposal?: boolean;
   is_leftover_return: boolean;
   allow_overdraft: boolean;
   override_reason: string | null;

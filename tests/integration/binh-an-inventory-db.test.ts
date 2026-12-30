@@ -188,6 +188,44 @@ describe.skipIf(!DATABASE_URL)(
       expect(liveProfile?.status).toBe("ACTIVE");
       expect(liveProfile?.role).toBe("WAREHOUSE_STAFF");
       expect(liveProfile?.default_warehouse_id).toBe(warehouses[0]!.id);
+
+      // 8. FLOOR_METER odd-lot (< 1m) detection & 2-step IS_DISPOSAL workflow on real PostgreSQL
+      const oddSku = `BA-ODD-${suffix}`;
+      const oddProd = await svc.createProduct(OWNER, {
+        sku_code: oddSku,
+        width_cm: 280,
+        name: `Vải Lẻ Integration ${suffix}`,
+        default_cost: 100000,
+        sale_price: 140000,
+        on_hand_qty: 1.5,
+      });
+      createdProductIds.push(oddProd.id);
+
+      const ownerOdd = await svc.getOddLotDisposalOverview(OWNER);
+      expect(ownerOdd.rounding_mode).toBe("FLOOR_METER");
+      const sug = ownerOdd.suggestions.find((s) => s.product_id === oddProd.id);
+      expect(sug?.on_hand_qty).toBe(1.5);
+      expect(sug?.sellable_floor_qty).toBe(1);
+      expect(sug?.odd_lot_qty).toBe(0.5);
+      expect(sug?.estimated_disposal_value).toBe(50000);
+
+      // Cost masked for SALES at DB RPC layer
+      const salesOdd = await svc.getOddLotDisposalOverview(SALES);
+      const salesSug = salesOdd.suggestions.find((s) => s.product_id === oddProd.id);
+      expect(salesSug?.odd_lot_qty).toBe(0.5);
+      expect("unit_cost" in (salesSug ?? {})).toBe(false);
+      expect("estimated_disposal_value" in (salesSug ?? {})).toBe(false);
+
+      // Step 1: Create disposal slip (is_disposal=true) -> Step 2: Confirm disposal -> 1.5m becomes 1.0m
+      const dispSlip = await svc.createOddLotDisposalSlip(OWNER, { product_id: oddProd.id });
+      createdDocIds.push(dispSlip.id);
+      expect(dispSlip.is_disposal).toBe(true);
+      expect(dispSlip.outbound_reason).toBe("DISPOSAL");
+      await svc.confirmOutboundSlip(dispSlip.id, OWNER);
+
+      const oddProdAfter = await svc.getProductById(OWNER, oddProd.id);
+      expect(oddProdAfter.on_hand_qty).toBe(1);
+      expect(oddProdAfter.odd_lot_qty).toBe(0);
     });
   },
 );

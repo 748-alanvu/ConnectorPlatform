@@ -18,6 +18,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0008_inventory_rls_and_rpcs",
       "0009_inventory_seed_rbac_and_catalog",
       "0010_inventory_oauth_approval",
+      "0011_inventory_floor_meter_and_disposal",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -102,5 +103,11 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("rpc_approve_inventory_user");
     expect(combinedUp).toContain("rpc_reject_inventory_user");
     expect(combinedUp).toContain("rpc_update_inventory_user_access");
+
+    // Binh An FLOOR_METER & Odd-Lot Disposal checks (0011)
+    expect(combinedUp).toContain("sellable_rounding_mode");
+    expect(combinedUp).toContain("FLOOR_METER");
+    expect(combinedUp).toContain("rpc_get_odd_lot_disposal_suggestions");
+    expect(combinedUp).toContain("rpc_get_disposal_summary");
   });
 });

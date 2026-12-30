@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { InventoryCacheManager } from "./cache.js";
 import {
+  calcFloorSellableQty,
   calcLeftoverReturnCost,
+  calcOddLotRemainder,
   calcOrderTotals,
   calcWeightedAverageCost,
   roundMoney,
   roundQty,
+  type SellableRoundingMode,
 } from "./costing.js";
 import {
   canRefundOrder,
@@ -28,6 +31,8 @@ import {
   type ItemType,
   type NxtRow,
   type NxtRowFull,
+  type OddLotDisposalOverview,
+  type OddLotDisposalSuggestion,
   type OrderItemSnapshot,
   type OrderRecord,
   type OutboundReason,
@@ -158,6 +163,7 @@ export interface CreateOutboundInput {
   document_no?: string;
   doc_date?: string;
   outbound_reason?: OutboundReason;
+  is_disposal?: boolean;
   ref_order_code?: string | null;
   receiver_name: string;
   pickup_address?: string;
@@ -192,6 +198,7 @@ export class BinhAnInventoryService {
   private refunds: RefundRecord[] = [];
   private auditLogs: AuditLogEntry[] = [];
   private recalcJobs: RecalcJob[] = [];
+  private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
 
@@ -330,6 +337,16 @@ export class BinhAnInventoryService {
   // ---------------------------------------------------------------------------
   // 2. Products (SKU + width_cm + raw_spec_label + storage_locations + Delete Guard)
   // ---------------------------------------------------------------------------
+  private toPublicProduct(prod: Product, perms: ReadonlySet<PermissionCode>): PublicProduct {
+    const masked = maskProductCostForRole(prod, perms);
+    const availableRaw = Math.max(0, roundQty(prod.on_hand_qty - prod.reserved_qty));
+    return {
+      ...masked,
+      sellable_qty: calcFloorSellableQty(availableRaw, prod.item_type, this.sellableRoundingMode),
+      odd_lot_qty: calcOddLotRemainder(prod.on_hand_qty, prod.item_type),
+    };
+  }
+
   public listProducts(
     actor: ActorContext,
     filter: { q?: string; item_type?: string; include_archived?: boolean } = {},
@@ -349,7 +366,7 @@ export class BinhAnInventoryService {
           (p.location_code ?? "").toLowerCase().includes(q)
         );
       })
-      .map((p) => maskProductCostForRole(p, perms));
+      .map((p) => this.toPublicProduct(p, perms));
   }
 
   public getProductById(actor: ActorContext, idOrSku: string): PublicProduct {
@@ -358,7 +375,43 @@ export class BinhAnInventoryService {
     if (!prod) {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy sản phẩm ${idOrSku}.`, 404);
     }
-    return maskProductCostForRole(prod, perms);
+    return this.toPublicProduct(prod, perms);
+  }
+
+  public exportProductsCsv(
+    actor: ActorContext,
+    filter: { q?: string; item_type?: string } = {},
+  ): string {
+    const rows = this.listProducts(actor, filter);
+    const headers = [
+      "Ma_SP",
+      "Ten_San_Pham",
+      "Kho_cm",
+      "Vi_Tri_Kho",
+      "Ton_Thuc_Te",
+      "Ton_Tam_Giu",
+      "Kha_Dung_Ban_FLOOR",
+      "Vai_Le_Duoi_1m",
+      "DVT",
+    ];
+    return [
+      headers.join(","),
+      ...rows.map((p) =>
+        [
+          p.sku_code,
+          p.name,
+          p.width_cm ?? "",
+          p.location_code ?? "DEFAULT",
+          p.on_hand_qty,
+          p.reserved_qty,
+          p.sellable_qty ?? 0,
+          p.odd_lot_qty ?? 0,
+          p.unit,
+        ]
+          .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
+          .join(","),
+      ),
+    ].join("\n");
   }
 
   public createProduct(actor: ActorContext, input: CreateProductInput): Product {
@@ -1336,16 +1389,18 @@ export class BinhAnInventoryService {
       };
     });
 
-    const outCount = this.documents.filter((d) => d.doc_type === "OUTBOUND").length;
+    const isDisposal = Boolean(input.is_disposal || input.outbound_reason === "DISPOSAL");
+    const outCount = this.documents.filter((d) => d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL").length;
     const now = new Date().toISOString();
 
     const doc: InventoryDocumentRecord = {
       id: randomUUID(),
       document_no:
-        input.document_no?.trim() || `PX-2026-${String(outCount + 1).padStart(3, "0")}`,
+        input.document_no?.trim() ||
+        `${isDisposal ? "PXH" : "PX"}-2026-${String(outCount + 1).padStart(3, "0")}`,
       doc_type: "OUTBOUND",
       doc_status: "NEW",
-      outbound_reason: input.outbound_reason ?? "SALE",
+      outbound_reason: isDisposal ? "DISPOSAL" : (input.outbound_reason ?? "SALE"),
       doc_date: input.doc_date || now.slice(0, 10),
       ref_order_code: input.ref_order_code ?? null,
       supplier_code: null,
@@ -1353,7 +1408,8 @@ export class BinhAnInventoryService {
       external_doc_no: null,
       receiver_name: input.receiver_name.trim(),
       pickup_address:
-        input.pickup_address ?? "Kho Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+        input.pickup_address ?? "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+      is_disposal: isDisposal,
       is_leftover_return: false,
       allow_overdraft: false,
       override_reason: null,
@@ -1523,6 +1579,115 @@ export class BinhAnInventoryService {
       updated_at: new Date().toISOString(),
     });
     return { deleted: true, document_id: doc.id };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5B. FLOOR_METER Odd-Lot (< 1m) Disposal Suggestions & 2-Step Disposal Slip
+  // ---------------------------------------------------------------------------
+  public getOddLotDisposalOverview(actor: ActorContext): OddLotDisposalOverview {
+    const perms = this.getActorPermissions(actor);
+    if (!hasPermission(perms, "outbound.view") && !hasPermission(perms, "products.view")) {
+      throw new InventoryError("FORBIDDEN", "Không có quyền xem đề xuất xuất hủy vải lẻ.", 403);
+    }
+    const canCost = hasPermission(perms, "nxt.view_cost");
+
+    const disposalDocs = this.documents.filter(
+      (d) => Boolean(d.is_disposal) || d.outbound_reason === "DISPOSAL" || d.doc_type === "DISPOSAL",
+    );
+    const pendingProductIds = new Set(
+      disposalDocs
+        .filter((d) => d.doc_status === "NEW" || d.doc_status === "PENDING")
+        .flatMap((d) => d.items.map((it) => it.product_id)),
+    );
+
+    const suggestions: OddLotDisposalSuggestion[] = [];
+    for (const p of this.products) {
+      if (p.status !== "ACTIVE" || p.item_type !== "FABRIC") continue;
+      const oddLot = calcOddLotRemainder(p.on_hand_qty, p.item_type);
+      if (oddLot <= 0) continue;
+      const effCost = roundMoney(p.avg_cost_price > 0 ? p.avg_cost_price : p.default_cost);
+      const availRaw = Math.max(0, roundQty(p.on_hand_qty - p.reserved_qty));
+      suggestions.push({
+        product_id: p.id,
+        sku_code: p.sku_code,
+        width_cm: p.width_cm,
+        product_name: p.name,
+        color_hex: p.color_hex,
+        pack_spec: p.pack_spec,
+        unit: p.unit,
+        location_code: p.location_code,
+        on_hand_qty: p.on_hand_qty,
+        reserved_qty: p.reserved_qty,
+        sellable_floor_qty: calcFloorSellableQty(availRaw, p.item_type, this.sellableRoundingMode),
+        odd_lot_qty: oddLot,
+        ...(canCost
+          ? {
+              unit_cost: effCost,
+              estimated_disposal_value: roundMoney(oddLot * effCost),
+            }
+          : {}),
+        has_pending_disposal_slip: pendingProductIds.has(p.id),
+      });
+    }
+
+    const confirmedDisposals = disposalDocs.filter((d) => d.doc_status === "CONFIRMED");
+    const pendingDisposals = disposalDocs.filter((d) => d.doc_status === "NEW" || d.doc_status === "PENDING");
+    let totalDisposedQty = 0;
+    let totalDisposedVal = 0;
+    for (const d of confirmedDisposals) {
+      for (const it of d.items) {
+        totalDisposedQty = roundQty(totalDisposedQty + it.qty);
+        const prod = this.products.find((p) => p.id === it.product_id);
+        const cost =
+          typeof it.unit_cost === "number"
+            ? it.unit_cost
+            : prod
+              ? prod.avg_cost_price || prod.default_cost
+              : 0;
+        totalDisposedVal += roundMoney(it.qty * cost);
+      }
+    }
+
+    return {
+      rounding_mode: this.sellableRoundingMode,
+      suggestions,
+      summary: {
+        rounding_mode: this.sellableRoundingMode,
+        confirmed_slip_count: confirmedDisposals.length,
+        pending_slip_count: pendingDisposals.length,
+        total_disposed_qty: totalDisposedQty,
+        ...(canCost ? { total_disposed_value: roundMoney(totalDisposedVal) } : {}),
+      },
+    };
+  }
+
+  public createOddLotDisposalSlip(
+    actor: ActorContext,
+    input: { product_id: string; qty?: number; receiver_name?: string; note?: string | null },
+  ): InventoryDocumentRecord {
+    this.assertPerm(actor, "outbound.create");
+    const prod = this.products.find((p) => p.id === input.product_id || p.sku_code === input.product_id);
+    if (!prod) {
+      throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy sản phẩm ${input.product_id}.`, 404);
+    }
+    const oddLot = calcOddLotRemainder(prod.on_hand_qty, prod.item_type);
+    const qty = input.qty !== undefined ? roundQty(input.qty) : oddLot;
+    if (qty <= 0 || qty >= 1) {
+      throw new InventoryError(
+        "INVALID_ODD_LOT_QTY",
+        `SKU ${prod.sku_code} không có phần vải lẻ (< 1m) hợp lệ để đề xuất xuất hủy (SL lẻ hiện tại: ${oddLot}m).`,
+        400,
+      );
+    }
+    return this.createOutboundSlip(actor, {
+      outbound_reason: "DISPOSAL",
+      is_disposal: true,
+      receiver_name: input.receiver_name?.trim() || "Hội đồng xuất hủy vải lẻ — Kho Xưởng Bình An",
+      note:
+        input.note?.trim() ||
+        `Đề xuất xuất hủy vải lẻ (< 1m) theo quy tắc FLOOR_METER (${prod.sku_code}: ${qty}${prod.unit})`,
+      items: [{ product_id: prod.id, qty, note: `Vải lẻ < 1m (Bước 1/2 chờ xác nhận hủy)` }],
+    });
   }
 
   // ---------------------------------------------------------------------------

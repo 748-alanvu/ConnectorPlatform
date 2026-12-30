@@ -1,10 +1,24 @@
 {
-  "name": "Xưởng Kho Bình An — Quản lý Tồn kho",
+  "name": "Kho Xưởng Bình An — Quản lý Tồn kho",
   "short_name": "Kho Bình An",
-  "description": "PWA Mobile-first quản lý tồn kho vải, đơn hàng và phiếu nhập/xuất cho Chủ DN, Kho và Sale.",
+  "description": "PWA Mobile-first quản lý tồn kho vải, đơn hàng và phiếu nhập/xuất cho Kho Xưởng Bình An (triển khai độc lập trên subdomain).",
   "start_url": "/pwa",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#1e3a8a",
-  "icons": []
+  "background_color": "#F4F6F9",
+  "theme_color": "#1B498E",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
 }

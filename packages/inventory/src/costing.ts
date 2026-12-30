@@ -1,4 +1,38 @@
-import { InventoryError } from "./types.js";
+import { InventoryError, type ItemType } from "./types.js";
+
+export type SellableRoundingMode = "FLOOR_METER" | "EXACT";
+
+/**
+ * FLOOR whole-meter rounding rule for sellable fabric display/sales:
+ * DB keeps NUMERIC(12,2) for NCC / MISA reconciliation, while sellable fabric meters
+ * round down to whole integers (e.g. 0.5m -> 0m, 1.5m -> 1m, 26.5m -> 26m).
+ */
+export function calcFloorSellableQty(
+  qty: number,
+  itemType: ItemType = "FABRIC",
+  mode: SellableRoundingMode = "FLOOR_METER",
+): number {
+  if (!Number.isFinite(qty) || qty <= 0) {
+    return 0;
+  }
+  if (mode === "FLOOR_METER" && itemType === "FABRIC") {
+    return Math.floor(roundQty(qty, 2));
+  }
+  return roundQty(qty, 2);
+}
+
+/**
+ * Detects fractional odd-lot fabric remainder (< 1m) eligible for 2-step disposal suggestion:
+ * qty - FLOOR(qty) (e.g. 1.5m -> 0.5m, 0.5m -> 0.5m, 2.0m -> 0m).
+ */
+export function calcOddLotRemainder(qty: number, itemType: ItemType = "FABRIC"): number {
+  if (!Number.isFinite(qty) || qty <= 0 || itemType !== "FABRIC") {
+    return 0;
+  }
+  const cleanQty = roundQty(qty, 2);
+  const remainder = roundQty(cleanQty - Math.floor(cleanQty), 2);
+  return remainder > 0 && remainder < 1 ? remainder : 0;
+}
 
 /**
  * Standard mathematical Round Half Up (BRD Section 3.3, STT 15 temporary lock: 2 decimals / 0.01m).

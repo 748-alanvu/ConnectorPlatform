@@ -128,6 +128,7 @@ export const CreateOutboundSchema = z.object({
   outbound_reason: z
     .enum(["SALE", "SAMPLE", "RETURN_SUPPLIER", "DISPOSAL", "PRODUCTION"])
     .default("SALE"),
+  is_disposal: z.boolean().optional(),
   ref_order_code: z.string().trim().max(50).nullable().optional(),
   receiver_name: z.string().trim().min(1).max(150),
   pickup_address: z
@@ -177,4 +178,11 @@ export const ApproveUserSchema = z.object({
 
 export const RejectUserSchema = z.object({
   reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const CreateOddLotDisposalSchema = z.object({
+  product_id: z.string().trim().min(1),
+  qty: z.number().positive().lt(1).optional(),
+  receiver_name: z.string().trim().min(1).max(150).optional(),
+  note: z.string().trim().max(500).nullable().optional(),
 });

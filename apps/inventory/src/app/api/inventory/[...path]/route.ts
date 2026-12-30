@@ -4,6 +4,7 @@ import {
   BinhAnInventoryService,
   ConfirmOutboundSchema,
   CreateInboundSchema,
+  CreateOddLotDisposalSchema,
   CreateOrderSchema,
   CreateOutboundSchema,
   CreateProductSchema,
@@ -127,6 +128,20 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data });
     }
 
+    if (resource === "products" && id === "export.csv") {
+      const csv = await service.exportProductsCsv(actor, {
+        q: sp.get("q") ?? undefined,
+        item_type: sp.get("item_type") ?? undefined,
+      });
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="ton_kho_kho_xuong_binh_an.csv"',
+        },
+      });
+    }
+
     if (resource === "products") {
       if (id) {
         return NextResponse.json({ data: await service.getProductById(actor, id) });
@@ -188,6 +203,10 @@ export async function GET(req: NextRequest, context: RouteContext) {
         to: sp.get("to") ?? undefined,
       });
       return NextResponse.json({ data });
+    }
+
+    if (resource === "disposals" && id === "odd-lots") {
+      return NextResponse.json({ data: await service.getOddLotDisposalOverview(actor) });
     }
 
     if (resource === "users") {
@@ -318,6 +337,17 @@ export async function POST(req: NextRequest, context: RouteContext) {
         );
       }
       return NextResponse.json({ data: await service.createOutboundSlip(actor, parsed.data) }, { status: 201 });
+    }
+
+    if (resource === "disposals" && id === "odd-lots") {
+      const parsed = CreateOddLotDisposalSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu đề xuất xuất hủy không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.createOddLotDisposalSlip(actor, parsed.data) }, { status: 201 });
     }
 
     if (resource === "users" && id && sub === "approve") {

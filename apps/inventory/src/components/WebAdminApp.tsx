@@ -6,6 +6,7 @@ import type {
   InventoryDocumentRecord,
   NxtRow,
   NxtRowFull,
+  OddLotDisposalOverview,
   OrderRecord,
   PermissionCode,
   PublicProduct,
@@ -69,6 +70,7 @@ export function WebAdminApp() {
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [inboundList, setInboundList] = useState<InventoryDocumentRecord[]>([]);
   const [outboundList, setOutboundList] = useState<InventoryDocumentRecord[]>([]);
+  const [oddLotOverview, setOddLotOverview] = useState<OddLotDisposalOverview | null>(null);
   const [rbacMeta, setRbacMeta] = useState<RbacMetadataPayload | null>(null);
 
   // Selected detail views
@@ -288,6 +290,12 @@ export function WebAdminApp() {
         setOutboundList([]);
       }
 
+      if (permSet.has("outbound.view") || permSet.has("products.view")) {
+        setOddLotOverview(await apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"));
+      } else {
+        setOddLotOverview(null);
+      }
+
       if (permSet.has("users.manage")) {
         setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
       } else {
@@ -348,10 +356,48 @@ export function WebAdminApp() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "nhap_xuat_ton_binh_an.csv";
+    a.download = "nhap_xuat_ton_kho_xuong_binh_an.csv";
     a.click();
     URL.revokeObjectURL(url);
     showToast("Đã xuất báo cáo NXT (CSV).");
+  };
+
+  const handleExportProductsCsv = async () => {
+    const qs = new URLSearchParams();
+    if (productFilter.q) qs.set("q", productFilter.q);
+    if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
+    const exportHeaders: Record<string, string> = { "x-inventory-role": role };
+    if (isPreviewHeadersEnabled) {
+      exportHeaders["x-inventory-preview-mode"] = "1";
+    }
+    const res = await fetch(`/api/inventory/products/export.csv?${qs.toString()}`, {
+      headers: exportHeaders,
+    });
+    if (!res.ok) {
+      showToast("Không thể xuất CSV tồn kho sản phẩm.");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ton_kho_kho_xuong_binh_an.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Đã xuất CSV tồn kho (gồm cột Tồn tạm giữ & Khả dụng FLOOR).");
+  };
+
+  const handleCreateOddLotDisposal = async (productId: string, skuCode: string, oddLotQty: number) => {
+    try {
+      const slip = await apiFetch<InventoryDocumentRecord>("/api/inventory/disposals/odd-lots", {
+        method: "POST",
+        body: JSON.stringify({ product_id: productId }),
+      });
+      showToast(`Bước 1/2: Đã tạo phiếu xuất hủy ${slip.document_no} cho ${skuCode} (${oddLotQty}m lẻ). Chờ xác nhận hủy.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể tạo phiếu xuất hủy vải lẻ.");
+    }
   };
 
   const downloadSlipZaloPng = () => {
@@ -363,20 +409,20 @@ export function WebAdminApp() {
     if (!ctx) return;
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = "#0f172a";
+    ctx.strokeStyle = "#7A1C24";
     ctx.lineWidth = 6;
     ctx.strokeRect(24, 24, canvas.width - 48, canvas.height - 48);
-    ctx.fillStyle = "#0f172a";
-    ctx.font = "bold 32px Inter, sans-serif";
+    ctx.fillStyle = "#7A1C24";
+    ctx.font = "bold 32px 'Be Vietnam Pro', Inter, sans-serif";
     const title =
       slipPreview.kind === "PROVISIONAL"
-        ? "PHIẾU TẠM TÍNH — XƯỞNG KHO BÌNH AN"
+        ? "PHIẾU TẠM TÍNH — KHO XƯỞNG BÌNH AN"
         : slipPreview.kind === "INBOUND"
-          ? "PHIẾU NHẬP KHO — XƯỞNG KHO BÌNH AN"
-          : "PHIẾU XUẤT KHO — XƯỞNG KHO BÌNH AN";
+          ? "PHIẾU NHẬP KHO — KHO XƯỞNG BÌNH AN"
+          : "PHIẾU XUẤT KHO — KHO XƯỞNG BÌNH AN";
     ctx.fillText(title, 56, 92);
-    ctx.font = "600 22px Inter, sans-serif";
-    ctx.fillStyle = "#334155";
+    ctx.font = "600 22px 'Be Vietnam Pro', Inter, sans-serif";
+    ctx.fillStyle = "#1B498E";
     const code = slipPreview.kind === "PROVISIONAL" ? slipPreview.order.order_no : slipPreview.doc.document_no;
     ctx.fillText(`Số phiếu: ${code}  |  File: ${slipPreview.fileBase}.png`, 56, 138);
     const link = document.createElement("a");
@@ -604,10 +650,15 @@ export function WebAdminApp() {
     const isRejected = authUser.status === "REJECTED";
     const isSuspended = authUser.status === "SUSPENDED";
     return (
-      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, background: "#f8fafc" }}>
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, background: "#F4F6F9" }}>
         <div className="card" style={{ maxWidth: 500, width: "100%", padding: 28, textAlign: "center", display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ fontSize: 38 }}>{isRejected ? "⛔" : isSuspended ? "🔒" : "⏳"}</div>
-          <h2 style={{ margin: 0, fontSize: 21 }}>
+          <img
+            src="/logo-binhan.png"
+            alt="Kho Xưởng Bình An"
+            style={{ width: 64, height: 64, objectFit: "contain", margin: "0 auto", display: "block" }}
+          />
+          <div style={{ fontSize: 13, fontWeight: 800, color: "#7A1C24" }}>KHO XƯỞNG BÌNH AN</div>
+          <h2 style={{ margin: 0, fontSize: 21, color: "#111827" }}>
             {isRejected
               ? "Tài khoản bị từ chối cấp quyền"
               : isSuspended
@@ -647,12 +698,12 @@ export function WebAdminApp() {
       {/* HEADER */}
       <header className="top-header">
         <div className="brand-group">
-          <div className="brand-logo">BA</div>
+          <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" className="brand-logo-img" />
           <div>
-            <div style={{ fontWeight: 800, fontSize: 15 }}>
-              {lang === "vi" ? "Xưởng Kho Bình An" : "Binh An Warehouse"}
+            <div className="brand-title">
+              {lang === "vi" ? "Kho Xưởng Bình An" : "Binh An Warehouse"}
             </div>
-            <div style={{ fontSize: 11.5, color: "#64748b" }}>
+            <div style={{ fontSize: 11.5, color: "#4B5563" }}>
               {lang === "vi" ? "Web Admin v9 — Quản trị tồn kho & đơn hàng" : "Web Admin v9 — Inventory & Orders"}
             </div>
           </div>
@@ -1066,9 +1117,14 @@ export function WebAdminApp() {
                     Giữ mã hiển thị <code>BA01-1</code>, tách khổ <code>width_cm</code>, lưu tem gốc <code>raw_spec_label</code> & vị trí <code>storage_locations</code>.
                   </p>
                 </div>
-                {perms.has("products.create") && (
-                  <button className="btn btn-emerald" onClick={() => setShowProductModal(true)}>+ Thêm sản phẩm</button>
-                )}
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn btn-outline" onClick={handleExportProductsCsv}>
+                    Xuất CSV tồn kho
+                  </button>
+                  {perms.has("products.create") && (
+                    <button className="btn btn-primary" onClick={() => setShowProductModal(true)}>+ Thêm sản phẩm</button>
+                  )}
+                </div>
               </div>
 
               <div className="card">
@@ -1096,38 +1152,60 @@ export function WebAdminApp() {
                         <th>Loại</th>
                         <th>Quy cách / ĐVT</th>
                         <th className="num">Tồn thực tế</th>
+                        <th className="num">Tồn tạm giữ</th>
+                        <th className="num">Khả dụng bán (FLOOR)</th>
                         <th className="num">Giá vốn mặc định</th>
                         <th className="num">Thao tác</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {products.map((p) => (
-                        <tr key={p.id}>
-                          <td><button className="code-link" onClick={() => setSelectedProductId(p.id)}>{p.sku_code}</button></td>
-                          <td>{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
-                          <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
-                          <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
-                          <td>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                              <span className="swatch" style={{ background: p.color_hex }} />
-                              <span>{p.name}</span>
-                            </div>
-                          </td>
-                          <td><span className="badge">{p.item_type}</span></td>
-                          <td>{p.pack_spec} ({p.unit})</td>
-                          <td className="num" style={{ fontWeight: 700 }}>{p.on_hand_qty}</td>
-                          <td className="num">
-                            {canSeeCost && typeof p.default_cost === "number"
-                              ? fmtMoney(p.default_cost, lang)
-                              : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                          </td>
-                          <td className="num">
-                            <button className="btn btn-danger-outline btn-sm" onClick={() => handleDeleteOrArchiveProduct(p)}>
-                              Xóa / Archive
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {products.map((p) => {
+                        const floorSellable =
+                          typeof p.sellable_qty === "number"
+                            ? p.sellable_qty
+                            : p.item_type === "FABRIC"
+                              ? Math.floor(Math.max(0, p.on_hand_qty - p.reserved_qty))
+                              : Math.max(0, p.on_hand_qty - p.reserved_qty);
+                        const oddLot = p.odd_lot_qty ?? 0;
+                        return (
+                          <tr key={p.id}>
+                            <td><button className="code-link" onClick={() => setSelectedProductId(p.id)}>{p.sku_code}</button></td>
+                            <td className="tabular">{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
+                            <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
+                            <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                <span className="swatch" style={{ background: p.color_hex }} />
+                                <span>{p.name}</span>
+                              </div>
+                            </td>
+                            <td><span className="badge">{p.item_type}</span></td>
+                            <td>{p.pack_spec} ({p.unit})</td>
+                            <td className="num" style={{ fontWeight: 700 }}>
+                              {p.on_hand_qty}
+                              {oddLot > 0 && (
+                                <span className="badge badge-gold" style={{ marginLeft: 6, fontSize: 10.5 }}>
+                                  Lẻ {oddLot}m
+                                </span>
+                              )}
+                            </td>
+                            <td className="num" style={{ color: "#b45309", fontWeight: 600 }}>{p.reserved_qty}</td>
+                            <td className="num" style={{ color: "#047857", fontWeight: 800 }}>
+                              {floorSellable} {p.unit}
+                            </td>
+                            <td className="num">
+                              {canSeeCost && typeof p.default_cost === "number"
+                                ? fmtMoney(p.default_cost, lang)
+                                : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                            </td>
+                            <td className="num">
+                              <button className="btn btn-danger-outline btn-sm" onClick={() => handleDeleteOrArchiveProduct(p)}>
+                                Xóa / Archive
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1142,14 +1220,30 @@ export function WebAdminApp() {
               </button>
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
-                <div style={{ fontSize: 13, color: "#475569" }}>
+                <div style={{ fontSize: 13, color: "#4B5563" }}>
                   Loại: <strong>{selectedProduct.item_type}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "N/A"}</strong> • Tem gốc: <code>{selectedProduct.raw_spec_label ?? "—"}</code> • Vị trí kho: <code>{selectedProduct.location_code ?? "DEFAULT"}</code>
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10 }}>
-                  <div className="card">Trong kho: <strong>{selectedProduct.on_hand_qty} {selectedProduct.unit}</strong></div>
-                  <div className="card">Chờ giao: <strong>{selectedProduct.reserved_qty} {selectedProduct.unit}</strong></div>
-                  <div className="card">Khả dụng: <strong>{Math.max(0, selectedProduct.on_hand_qty - selectedProduct.reserved_qty)} {selectedProduct.unit}</strong></div>
-                  <div className="card">Lỗi/Hỏng: <strong>{selectedProduct.damaged_qty} {selectedProduct.unit}</strong></div>
+                <div className="kpi-grid">
+                  <div className="kpi-card">
+                    <div className="kpi-label">Tồn thực tế (NUMERIC 12,2)</div>
+                    <div className="kpi-value">{selectedProduct.on_hand_qty} {selectedProduct.unit}</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Tồn tạm giữ</div>
+                    <div className="kpi-value" style={{ color: "#b45309" }}>{selectedProduct.reserved_qty} {selectedProduct.unit}</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Khả dụng bán (FLOOR_METER)</div>
+                    <div className="kpi-value" style={{ color: "#047857" }}>
+                      {selectedProduct.sellable_qty ?? Math.floor(Math.max(0, selectedProduct.on_hand_qty - selectedProduct.reserved_qty))} {selectedProduct.unit}
+                    </div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Vải lẻ (&lt; 1m) / Lỗi hỏng</div>
+                    <div className="kpi-value" style={{ color: "#7A1C24" }}>
+                      {selectedProduct.odd_lot_qty ?? 0} / {selectedProduct.damaged_qty} {selectedProduct.unit}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1212,15 +1306,135 @@ export function WebAdminApp() {
             </div>
           )}
 
-          {/* 5. OUTBOUND */}
+          {/* 5. OUTBOUND + FLOOR_METER ODD-LOT (< 1m) DISPOSAL WORKFLOW */}
           {section === "outbound" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu xuất hàng</h2>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu xuất hàng &amp; Xuất hủy vải lẻ (&lt; 1m)</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
+                    Quy tắc bán mét nguyên <code>FLOOR_METER</code> (DB giữ <code>NUMERIC(12,2)</code>). Tự động đề xuất xuất hủy 2 bước (<code>IS_DISPOSAL = TRUE</code>) cho phần lẻ &lt; 1m.
+                  </p>
+                </div>
                 {perms.has("outbound.create") && (
-                  <button className="btn btn-emerald" onClick={() => setShowOutboundModal(true)}>+ Tạo phiếu xuất</button>
+                  <button className="btn btn-primary" onClick={() => setShowOutboundModal(true)}>+ Tạo phiếu xuất</button>
                 )}
               </div>
+
+              {/* Disposal KPI Summary Strip */}
+              {oddLotOverview && (
+                <div className="kpi-grid">
+                  <div className="kpi-card">
+                    <div className="kpi-label">Cấu hình làm tròn bán</div>
+                    <div className="kpi-value" style={{ fontSize: 17, color: "#1B498E" }}>{oddLotOverview.rounding_mode}</div>
+                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>VD: 0.5m → bán 0m; 1.5m → bán 1m</div>
+                  </div>
+                  <div className="kpi-card" style={{ borderLeft: "4px solid #EAB308" }}>
+                    <div className="kpi-label">SKU có vải lẻ (&lt; 1m)</div>
+                    <div className="kpi-value" style={{ color: "#854d0e" }}>{oddLotOverview.suggestions.length} SKU</div>
+                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Đề xuất tạo phiếu xuất hủy 2 bước</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Tổng SL hàng đã xuất hủy</div>
+                    <div className="kpi-value" style={{ color: "#7A1C24" }}>
+                      {oddLotOverview.summary.total_disposed_qty} m
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>
+                      {oddLotOverview.summary.confirmed_slip_count} phiếu đã xác nhận • {oddLotOverview.summary.pending_slip_count} chờ duyệt
+                    </div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Tổng giá trị hàng đã hủy</div>
+                    <div className="kpi-value" style={{ color: "#7A1C24" }}>
+                      {canSeeCost && typeof oddLotOverview.summary.total_disposed_value === "number"
+                        ? fmtMoney(oddLotOverview.summary.total_disposed_value, lang)
+                        : <span style={{ fontSize: 13, color: "#94a3b8", fontStyle: "italic" }}>Ẩn theo vai trò</span>}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Theo dõi riêng giá trị xuất hủy</div>
+                  </div>
+                </div>
+              )}
+
+              {/* Odd-Lot (< 1m) Disposal Suggestions Table */}
+              {oddLotOverview && (
+                <div className="card-table" style={{ borderColor: oddLotOverview.suggestions.length > 0 ? "#fde047" : "#e5e7eb" }}>
+                  <div style={{ padding: "12px 16px", background: "#FEFCE8", borderBottom: "1px solid #FDE047", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div>
+                      <strong style={{ color: "#854d0e", fontSize: 14 }}>
+                        Đề xuất xuất hủy vải lẻ (&lt; 1m) ({oddLotOverview.suggestions.length})
+                      </strong>
+                      <div style={{ fontSize: 12, color: "#713f12" }}>
+                        Phát hiện tự động phần lẻ <code>qty - FLOOR(qty)</code>. Bước 1: Tạo phiếu xuất hủy (<code>IS_DISPOSAL = TRUE</code>) → Bước 2: Xác nhận xuất hủy tại danh sách phiếu xuất bên dưới.
+                      </div>
+                    </div>
+                  </div>
+                  {oddLotOverview.suggestions.length === 0 ? (
+                    <div style={{ padding: 16, fontSize: 13, color: "#4B5563" }}>
+                      Hiện không có SKU vải nào phát sinh phần lẻ (&lt; 1m).
+                    </div>
+                  ) : (
+                    <div className="table-scroll">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Mã SP</th>
+                            <th>Tên sản phẩm</th>
+                            <th>Vị trí</th>
+                            <th className="num">Tồn thực tế</th>
+                            <th className="num">Khả dụng bán (FLOOR)</th>
+                            <th className="num">SL lẻ (&lt; 1m)</th>
+                            <th className="num">Đơn giá vốn</th>
+                            <th className="num">Giá trị dự kiến hủy</th>
+                            <th className="num">Thao tác (Bước 1)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {oddLotOverview.suggestions.map((s) => (
+                            <tr key={s.product_id}>
+                              <td style={{ fontWeight: 700, fontFamily: "monospace", color: "#1B498E" }}>
+                                {s.sku_code}{s.width_cm ? ` (${s.width_cm}cm)` : ""}
+                              </td>
+                              <td>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                  <span className="swatch" style={{ background: s.color_hex }} />
+                                  <span>{s.product_name}</span>
+                                </div>
+                              </td>
+                              <td><span className="badge badge-sky">{s.location_code ?? "DEFAULT"}</span></td>
+                              <td className="num">{s.on_hand_qty} {s.unit}</td>
+                              <td className="num" style={{ color: "#047857", fontWeight: 700 }}>{s.sellable_floor_qty} {s.unit}</td>
+                              <td className="num" style={{ color: "#7A1C24", fontWeight: 800 }}>{s.odd_lot_qty} {s.unit}</td>
+                              <td className="num">
+                                {canSeeCost && typeof s.unit_cost === "number"
+                                  ? fmtMoney(s.unit_cost, lang)
+                                  : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                              </td>
+                              <td className="num" style={{ fontWeight: 700, color: "#7A1C24" }}>
+                                {canSeeCost && typeof s.estimated_disposal_value === "number"
+                                  ? fmtMoney(s.estimated_disposal_value, lang)
+                                  : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                              </td>
+                              <td className="num">
+                                {s.has_pending_disposal_slip ? (
+                                  <span className="badge badge-gold">Đã có phiếu chờ duyệt</span>
+                                ) : (
+                                  <button
+                                    className="btn btn-primary btn-sm"
+                                    disabled={!perms.has("outbound.create")}
+                                    onClick={() => void handleCreateOddLotDisposal(s.product_id, s.sku_code, s.odd_lot_qty)}
+                                  >
+                                    Tạo phiếu xuất hủy
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="card-table">
                 <div className="table-scroll">
@@ -1238,27 +1452,36 @@ export function WebAdminApp() {
                       </tr>
                     </thead>
                     <tbody>
-                      {outboundList.map((doc) => (
-                        <tr key={doc.id}>
-                          <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
-                          <td><span className="badge">{doc.outbound_reason ?? "SALE"}</span></td>
-                          <td>{doc.ref_order_code ?? "—"}</td>
-                          <td>{doc.receiver_name ?? "—"}</td>
-                          <td>{doc.doc_date}</td>
-                          <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
-                          <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
-                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            {doc.doc_status !== "CONFIRMED" && perms.has("outbound.confirm") && (
-                              <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmOutbound(doc.id)}>Xác nhận xuất</button>
-                            )}
-                            {perms.has("outbound.slip_export") && (
-                              <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
-                                In / Zalo
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {outboundList.map((doc) => {
+                        const isDisp = Boolean(doc.is_disposal) || doc.outbound_reason === "DISPOSAL";
+                        return (
+                          <tr key={doc.id}>
+                            <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
+                            <td>
+                              <span className={`badge ${isDisp ? "badge-rose" : ""}`}>
+                                {isDisp ? "XUẤT HỦY (IS_DISPOSAL)" : (doc.outbound_reason ?? "SALE")}
+                              </span>
+                            </td>
+                            <td>{doc.ref_order_code ?? "—"}</td>
+                            <td>{doc.receiver_name ?? "—"}</td>
+                            <td className="tabular">{doc.doc_date}</td>
+                            <td className="tabular">{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
+                            <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
+                            <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                              {doc.doc_status !== "CONFIRMED" && perms.has("outbound.confirm") && (
+                                <button className="btn btn-primary btn-sm" onClick={() => handleConfirmOutbound(doc.id)}>
+                                  {isDisp ? "Xác nhận hủy (B2)" : "Xác nhận xuất"}
+                                </button>
+                              )}
+                              {perms.has("outbound.slip_export") && (
+                                <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
+                                  In / Zalo
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1703,7 +1926,7 @@ export function WebAdminApp() {
           <div className="modal-box" style={{ maxWidth: 860, background: "#f1f5f9", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, background: "#fff", padding: 12, borderRadius: 12 }}>
               <div>
-                <div style={{ fontWeight: 700 }}>{slipPreview.kind === "PROVISIONAL" ? "Phiếu Tạm Tính — Xưởng Kho Bình An" : `Xem trước ${slipPreview.kind === "INBOUND" ? "Phiếu Nhập" : "Phiếu Xuất"}`}</div>
+                <div style={{ fontWeight: 700 }}>{slipPreview.kind === "PROVISIONAL" ? "Phiếu Tạm Tính — Kho Xưởng Bình An" : `Xem trước ${slipPreview.kind === "INBOUND" ? "Phiếu Nhập" : "Phiếu Xuất"} — Kho Xưởng Bình An`}</div>
                 <div style={{ fontSize: 12, fontFamily: "monospace", color: "#1d4ed8" }}>{slipPreview.fileBase}.png | {slipPreview.fileBase}.pdf</div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
@@ -1716,10 +1939,11 @@ export function WebAdminApp() {
             <div id="printableSlip" className="slip-paper">
               {slipPreview.kind === "PROVISIONAL" ? (
                 <>
-                  <div style={{ textAlign: "center", borderBottom: "2px solid #0f172a", paddingBottom: 10, marginBottom: 12 }}>
-                    <div style={{ fontWeight: 800, fontSize: 15 }}>CÔNG TY TNHH SẢN XUẤT KINH DOANH XUẤT NHẬP KHẨU BÌNH AN</div>
-                    <div style={{ fontSize: 12, color: "#475569" }}>199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM • Hotline: 0913.118.135 - 0912.581.838 - 0916.249.696</div>
-                    <div style={{ fontSize: 22, fontWeight: 800, marginTop: 6 }}>PHIẾU TẠM TÍNH</div>
+                  <div style={{ textAlign: "center", borderBottom: "2px solid #7A1C24", paddingBottom: 10, marginBottom: 12 }}>
+                    <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" style={{ width: 48, height: 48, objectFit: "contain", margin: "0 auto 6px", display: "block" }} />
+                    <div style={{ fontWeight: 800, fontSize: 15, color: "#7A1C24" }}>KHO XƯỞNG BÌNH AN — CÔNG TY TNHH SX KD XNK BÌNH AN</div>
+                    <div style={{ fontSize: 12, color: "#4B5563" }}>199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM • Hotline: 0913.118.135 - 0912.581.838 - 0916.249.696</div>
+                    <div style={{ fontSize: 22, fontWeight: 800, marginTop: 6, color: "#111827" }}>PHIẾU TẠM TÍNH</div>
                     <div style={{ fontSize: 13 }}>Ngày {slipPreview.order.order_date} • Số: {slipPreview.order.order_no}</div>
                   </div>
                   <div style={{ fontSize: 13.5, lineHeight: 1.6 }}>
@@ -1761,10 +1985,13 @@ export function WebAdminApp() {
                 </>
               ) : (
                 <>
-                  <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "2px solid #0f172a", paddingBottom: 10 }}>
-                    <div>
-                      <div style={{ fontSize: 20, fontWeight: 800 }}>{slipPreview.kind === "INBOUND" ? "PHIẾU NHẬP KHO" : "PHIẾU XUẤT KHO"} — XƯỞNG KHO BÌNH AN</div>
-                      <div>Số phiếu: {slipPreview.doc.document_no} • Ngày: {slipPreview.doc.doc_date}</div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "2px solid #7A1C24", paddingBottom: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" style={{ width: 44, height: 44, objectFit: "contain" }} />
+                      <div>
+                        <div style={{ fontSize: 19, fontWeight: 800, color: "#7A1C24" }}>{slipPreview.kind === "INBOUND" ? "PHIẾU NHẬP KHO" : slipPreview.doc.is_disposal ? "PHIẾU XUẤT HỦY VẢI LẺ" : "PHIẾU XUẤT KHO"} — KHO XƯỞNG BÌNH AN</div>
+                        <div>Số phiếu: {slipPreview.doc.document_no} • Ngày: {slipPreview.doc.doc_date}</div>
+                      </div>
                     </div>
                     <div style={{ fontWeight: 800 }}>{slipPreview.doc.doc_status}</div>
                   </div>

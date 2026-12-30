@@ -7,6 +7,7 @@ import {
   BinhAnInventoryService,
   ConfirmOutboundSchema,
   CreateInboundSchema,
+  CreateOddLotDisposalSchema,
   CreateOrderSchema,
   CreateOutboundSchema,
   CreateProductSchema,
@@ -419,6 +420,53 @@ export function registerInventoryRoutes(
     try {
       const { id } = request.params as { id: string };
       return reply.code(200).send({ data: await getService(request).deleteOutboundSlip(parseActor(request), id) });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  // 4B. FLOOR_METER Odd-Lot (< 1m) Disposal Suggestions & 2-Step Disposal Creation
+  fastify.get("/v1/inventory/disposals/odd-lots", async (request, reply) => {
+    try {
+      const data = await getService(request).getOddLotDisposalOverview(parseActor(request));
+      return reply.code(200).send({ data });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/disposals/odd-lots", async (request, reply) => {
+    const parsed = CreateOddLotDisposalSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope(
+          "VALIDATION_ERROR",
+          "Dữ liệu đề xuất xuất hủy vải lẻ (< 1m) không hợp lệ.",
+          generateCorrelationId("inv"),
+          parsed.error.issues.map((i) => ({ field: i.path.join("."), issue: i.message })),
+        ),
+      );
+    }
+    try {
+      const created = await getService(request).createOddLotDisposalSlip(parseActor(request), parsed.data);
+      return reply.code(201).send({ data: created });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/products/export.csv", async (request, reply) => {
+    try {
+      const q = (request.query as Record<string, string | undefined>) ?? {};
+      const csv = await getService(request).exportProductsCsv(parseActor(request), {
+        q: q.q,
+        item_type: q.item_type,
+      });
+      return reply
+        .code(200)
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition", 'attachment; filename="ton_kho_kho_xuong_binh_an.csv"')
+        .send(csv);
     } catch (error) {
       return handleInventoryError(error, reply);
     }

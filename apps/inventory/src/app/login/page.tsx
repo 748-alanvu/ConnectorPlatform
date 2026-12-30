@@ -103,12 +103,16 @@ function LoginFormContent() {
   };
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "#f1f5f9" }}>
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "#F4F6F9" }}>
       <div className="card" style={{ maxWidth: 440, width: "100%", padding: 28, display: "flex", flexDirection: "column", gap: 18 }}>
         <div style={{ textAlign: "center" }}>
-          <div className="brand-logo" style={{ width: 52, height: 52, fontSize: 18, margin: "0 auto 12px" }}>BA</div>
-          <h1 style={{ margin: 0, fontSize: 20 }}>Xưởng Kho Bình An</h1>
-          <p style={{ margin: "6px 0 0", fontSize: 13, color: "#64748b" }}>
+          <img
+            src="/logo-binhan.png"
+            alt="Kho Xưởng Bình An"
+            style={{ width: 68, height: 68, objectFit: "contain", margin: "0 auto 10px", display: "block" }}
+          />
+          <h1 style={{ margin: 0, fontSize: 21, color: "#7A1C24", fontWeight: 800 }}>Kho Xưởng Bình An</h1>
+          <p style={{ margin: "6px 0 0", fontSize: 13, color: "#4B5563" }}>
             Đăng nhập bằng Gmail cá nhân (Google OAuth). Tài khoản mới sẽ ở trạng thái chờ Admin phê duyệt và cấp quyền.
           </p>
         </div>
@@ -161,9 +165,9 @@ function LoginFormContent() {
           </form>
         )}
 
-        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#64748b", paddingTop: 4 }}>
-          <Link href="/" style={{ color: "#1d4ed8" }}>← Web Admin</Link>
-          <Link href="/pwa" style={{ color: "#1d4ed8" }}>Mở PWA Mobile →</Link>
+        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#4B5563", paddingTop: 4 }}>
+          <Link href="/" style={{ color: "#1B498E", fontWeight: 600 }}>← Web Admin</Link>
+          <Link href="/pwa" style={{ color: "#1B498E", fontWeight: 600 }}>Mở PWA Mobile →</Link>
         </div>
       </div>
     </div>
