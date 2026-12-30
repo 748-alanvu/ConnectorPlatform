@@ -82,6 +82,58 @@ export type PaymentStatus =
 
 export type LocationType = "SKU_LOCATION" | "AISLE_RACK_BIN" | "DEFAULT";
 export type UserStatus = "PENDING_APPROVAL" | "ACTIVE" | "REJECTED" | "SUSPENDED";
+export type DisposalHoldReason = "SHORT_END_LT_1M" | "ODD_CUT_1_3M" | "DEFECT" | "OTHER";
+export type DisposalHoldStatus = "PENDING_DISPOSAL" | "IN_DISPOSAL_SLIP" | "DISPOSED" | "CANCELLED";
+
+export interface DisposalHoldInput {
+  product_id: string;
+  qty: number;
+  label_code?: string | null;
+  reason: DisposalHoldReason;
+  photo_url?: string | null;
+  note?: string | null;
+}
+
+export interface DisposalHoldLot {
+  id: string;
+  label_code: string;
+  source_outbound_id: string;
+  source_outbound_no: string;
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  product_name: string;
+  color_hex: string;
+  unit: string;
+  location_code: string;
+  qty: number;
+  reason: DisposalHoldReason;
+  photo_url: string | null;
+  note: string | null;
+  status: DisposalHoldStatus;
+  disposal_document_id: string | null;
+  disposal_document_no: string | null;
+  created_at: string;
+  unit_cost?: number;
+  hold_value?: number;
+}
+
+export interface DisposalHoldReportSummary {
+  pending_hold_count: number;
+  pending_hold_qty: number;
+  pending_hold_value?: number;
+  in_slip_count: number;
+  in_slip_qty: number;
+  in_slip_value?: number;
+  disposed_count: number;
+  disposed_qty: number;
+  disposed_value?: number;
+}
+
+export interface DisposalHoldReport {
+  items: DisposalHoldLot[];
+  summary: DisposalHoldReportSummary;
+}
 
 export interface WarehouseSummary {
   id: string;
@@ -142,6 +194,7 @@ export interface Product {
   damaged_qty: number;
   unit_conversions: UnitConversion[];
   attributes: Record<string, unknown>;
+  supports_odd_lot_disposal: boolean;
   status: ProductStatus;
   version: number;
   updated_at: string;
@@ -255,6 +308,7 @@ export interface DocumentItemRecord {
   qty: number;
   unit_cost?: number | null;
   condition: "GOOD" | "DAMAGED";
+  supports_odd_lot_disposal?: boolean;
   rolls?: InboundRollInput[];
   note: string | null;
 }

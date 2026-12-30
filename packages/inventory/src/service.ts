@@ -26,6 +26,9 @@ import {
   InventoryError,
   type ActorContext,
   type AuditLogEntry,
+  type DisposalHoldInput,
+  type DisposalHoldLot,
+  type DisposalHoldReport,
   type DocumentItemRecord,
   type InventoryDocumentRecord,
   type ItemType,
@@ -113,6 +116,7 @@ export interface CreateProductInput {
   on_hand_qty?: number;
   unit_conversions?: UnitConversion[];
   attributes?: Record<string, unknown>;
+  supports_odd_lot_disposal?: boolean;
 }
 
 export interface CreateOrderInput {
@@ -198,6 +202,7 @@ export class BinhAnInventoryService {
   private refunds: RefundRecord[] = [];
   private auditLogs: AuditLogEntry[] = [];
   private recalcJobs: RecalcJob[] = [];
+  private disposalHoldLots: DisposalHoldLot[] = [];
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
@@ -220,6 +225,7 @@ export class BinhAnInventoryService {
     this.refunds = [];
     this.auditLogs = [];
     this.recalcJobs = [];
+    this.disposalHoldLots = [];
     this.rolePermMap = createDefaultRolePermMap();
     this.cache.clearAll();
   }
@@ -482,6 +488,10 @@ export class BinhAnInventoryService {
       damaged_qty: 0,
       unit_conversions: input.unit_conversions ?? [],
       attributes: input.attributes ?? {},
+      supports_odd_lot_disposal:
+        input.supports_odd_lot_disposal !== undefined
+          ? Boolean(input.supports_odd_lot_disposal)
+          : (input.item_type ?? "FABRIC") === "FABRIC",
       status: "ACTIVE",
       version: 1,
       updated_at: now,
@@ -1353,7 +1363,16 @@ export class BinhAnInventoryService {
           (!filter.to || d.doc_date <= filter.to)
         );
       })
-      .map((d) => structuredClone(d));
+      .map((d) => ({
+        ...structuredClone(d),
+        items: d.items.map((it) => {
+          const prod = this.products.find((p) => p.id === it.product_id);
+          return {
+            ...structuredClone(it),
+            supports_odd_lot_disposal: prod ? prod.supports_odd_lot_disposal : it.supports_odd_lot_disposal ?? false,
+          };
+        }),
+      }));
   }
 
   public createOutboundSlip(
@@ -1385,6 +1404,7 @@ export class BinhAnInventoryService {
         qty: roundQty(item.qty),
         unit_cost: null,
         condition: "GOOD",
+        supports_odd_lot_disposal: prod.supports_odd_lot_disposal,
         note: item.note ?? null,
       };
     });
@@ -1444,8 +1464,16 @@ export class BinhAnInventoryService {
   public async confirmOutboundSlip(
     slipId: string,
     actor: ActorContext,
-    options: { allow_overdraft?: boolean; override_reason?: string | null } = {},
-  ): Promise<{ document: InventoryDocumentRecord; idempotent_replay: boolean }> {
+    options: {
+      allow_overdraft?: boolean;
+      override_reason?: string | null;
+      disposal_holds?: DisposalHoldInput[];
+    } = {},
+  ): Promise<{
+    document: InventoryDocumentRecord;
+    idempotent_replay: boolean;
+    disposal_holds_created?: DisposalHoldLot[];
+  }> {
     const perms = this.getActorPermissions(actor);
     stateTransitionGuard({ kind: "outbound", status: "NEW" }, perms, "CONFIRM");
 
@@ -1458,13 +1486,14 @@ export class BinhAnInventoryService {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
     }
 
-    const sortedProductIds = Array.from(new Set(doc.items.map((i) => i.product_id))).sort((a, b) =>
-      a < b ? -1 : a > b ? 1 : 0,
-    );
+    const holdsInput = options.disposal_holds ?? [];
+    const sortedProductIds = Array.from(
+      new Set([...doc.items.map((i) => i.product_id), ...holdsInput.map((h) => h.product_id)]),
+    ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
     return this.lockManager.withOrderedLocks(sortedProductIds, async () => {
       if (doc.doc_status === "CONFIRMED") {
-        return { document: structuredClone(doc), idempotent_replay: true };
+        return { document: structuredClone(doc), idempotent_replay: true, disposal_holds_created: [] };
       }
 
       const allowOverdraft = Boolean(options.allow_overdraft);
@@ -1485,16 +1514,61 @@ export class BinhAnInventoryService {
         }
       }
 
-      // Pre-validate stock for all items before mutating
-      for (const item of doc.items) {
-        const prod = this.products.find((p) => p.id === item.product_id);
+      // Pre-validate holds: STRICTLY block products with supports_odd_lot_disposal = false
+      for (const hold of holdsInput) {
+        const prod = this.products.find((p) => p.id === hold.product_id || p.sku_code === hold.product_id);
         if (!prod) {
-          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy SKU ${item.product_id}.`, 404);
+          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy SKU ${hold.product_id}.`, 404);
         }
-        if (prod.on_hand_qty < item.qty && !allowOverdraft) {
+        if (!prod.supports_odd_lot_disposal) {
+          throw new InventoryError(
+            "DISPOSAL_HOLD_NOT_SUPPORTED",
+            `Sản phẩm ${prod.sku_code} (${prod.item_type}) không hỗ trợ đưa khúc dư vào khu chờ hủy (supports_odd_lot_disposal = false).`,
+            400,
+          );
+        }
+        if (!Number.isFinite(hold.qty) || hold.qty <= 0) {
+          throw new InventoryError("VALIDATION_ERROR", "Số mét khúc dư đưa vào khu chờ hủy phải > 0.", 400);
+        }
+      }
+
+      // Pre-validate stock for all items + holds before mutating
+      const requiredOnHand = new Map<string, number>();
+      const requiredDamaged = new Map<string, number>();
+      for (const item of doc.items) {
+        if (doc.is_disposal && item.condition === "DAMAGED") {
+          requiredDamaged.set(item.product_id, roundQty((requiredDamaged.get(item.product_id) ?? 0) + item.qty));
+        } else {
+          requiredOnHand.set(item.product_id, roundQty((requiredOnHand.get(item.product_id) ?? 0) + item.qty));
+        }
+      }
+      for (const hold of holdsInput) {
+        const prod = this.products.find((p) => p.id === hold.product_id || p.sku_code === hold.product_id)!;
+        requiredOnHand.set(prod.id, roundQty((requiredOnHand.get(prod.id) ?? 0) + roundQty(hold.qty)));
+      }
+
+      for (const [pid, reqQty] of requiredOnHand.entries()) {
+        const prod = this.products.find((p) => p.id === pid);
+        if (!prod) {
+          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy SKU ${pid}.`, 404);
+        }
+        if (prod.on_hand_qty < reqQty && !allowOverdraft) {
           throw new InventoryError(
             "INSUFFICIENT_STOCK",
-            `SKU ${prod.sku_code} không đủ tồn kho (Hiện có: ${prod.on_hand_qty}, Yêu cầu xuất: ${item.qty}).`,
+            `SKU ${prod.sku_code} không đủ tồn kho (Hiện có: ${prod.on_hand_qty}, Yêu cầu: ${reqQty}).`,
+            409,
+          );
+        }
+      }
+      for (const [pid, reqDamaged] of requiredDamaged.entries()) {
+        const prod = this.products.find((p) => p.id === pid);
+        if (!prod) {
+          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy SKU ${pid}.`, 404);
+        }
+        if (prod.damaged_qty < reqDamaged && !allowOverdraft) {
+          throw new InventoryError(
+            "INSUFFICIENT_STOCK",
+            `SKU ${prod.sku_code} không đủ tồn khu chờ hủy (Hiện có: ${prod.damaged_qty}, Yêu cầu hủy: ${reqDamaged}).`,
             409,
           );
         }
@@ -1503,26 +1577,142 @@ export class BinhAnInventoryService {
       const now = new Date().toISOString();
       for (const item of doc.items) {
         const prod = this.products.find((p) => p.id === item.product_id)!;
-        prod.on_hand_qty = Math.max(0, roundQty(prod.on_hand_qty - item.qty));
-        if (doc.outbound_reason === "SALE") {
-          prod.reserved_qty = Math.max(0, roundQty(prod.reserved_qty - item.qty));
+        if (doc.is_disposal && item.condition === "DAMAGED") {
+          prod.damaged_qty = Math.max(0, roundQty(prod.damaged_qty - item.qty));
+          prod.version += 1;
+          prod.updated_at = now;
+          this.movements.push({
+            id: randomUUID(),
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            document_id: doc.id,
+            order_id: null,
+            movement_type: "DISPOSAL_HOLD_CONFIRMED",
+            bucket: "DAMAGED",
+            qty_delta: -item.qty,
+            unit_cost: item.unit_cost ?? prod.avg_cost_price,
+            balance_after: prod.damaged_qty,
+            created_by: actor.userId,
+            created_at: now,
+          });
+        } else {
+          prod.on_hand_qty = Math.max(0, roundQty(prod.on_hand_qty - item.qty));
+          if (doc.outbound_reason === "SALE") {
+            prod.reserved_qty = Math.max(0, roundQty(prod.reserved_qty - item.qty));
+          }
+          prod.version += 1;
+          prod.updated_at = now;
+
+          this.movements.push({
+            id: randomUUID(),
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            document_id: doc.id,
+            order_id: null,
+            movement_type: `OUTBOUND_${doc.outbound_reason ?? "SALE"}`,
+            bucket: "ON_HAND",
+            qty_delta: -item.qty,
+            unit_cost: prod.avg_cost_price,
+            balance_after: prod.on_hand_qty,
+            created_by: actor.userId,
+            created_at: now,
+          });
         }
+      }
+
+      // Mark linked disposal hold lots DISPOSED when confirming batch disposal slip
+      if (doc.is_disposal) {
+        for (const lot of this.disposalHoldLots) {
+          if (lot.disposal_document_id === doc.id && lot.status === "IN_DISPOSAL_SLIP") {
+            lot.status = "DISPOSED";
+          }
+        }
+      }
+
+      // Process opt-in DISPOSAL_HOLD remnants (ONLY when opted in; zero impact when holdsInput is empty)
+      const createdHolds: DisposalHoldLot[] = [];
+      const yymmdd = now.slice(2, 10).replace(/-/g, "");
+      for (const hold of holdsInput) {
+        const prod = this.products.find((p) => p.id === hold.product_id || p.sku_code === hold.product_id)!;
+        const holdQty = roundQty(hold.qty);
+        prod.on_hand_qty = Math.max(0, roundQty(prod.on_hand_qty - holdQty));
+        prod.damaged_qty = roundQty(prod.damaged_qty + holdQty);
         prod.version += 1;
         prod.updated_at = now;
 
-        this.movements.push({
+        const effCost = roundMoney(prod.avg_cost_price > 0 ? prod.avg_cost_price : prod.default_cost);
+        this.movements.push(
+          {
+            id: randomUUID(),
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            document_id: doc.id,
+            order_id: null,
+            movement_type: "OUTBOUND_DISPOSAL_HOLD",
+            bucket: "ON_HAND",
+            qty_delta: -holdQty,
+            unit_cost: effCost,
+            balance_after: prod.on_hand_qty,
+            created_by: actor.userId,
+            created_at: now,
+          },
+          {
+            id: randomUUID(),
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            document_id: doc.id,
+            order_id: null,
+            movement_type: "DISPOSAL_HOLD_IN",
+            bucket: "DAMAGED",
+            qty_delta: holdQty,
+            unit_cost: effCost,
+            balance_after: prod.damaged_qty,
+            created_by: actor.userId,
+            created_at: now,
+          },
+        );
+
+        const seq = this.disposalHoldLots.length + 1;
+        const labelCode = hold.label_code?.trim() || `HUY-${yymmdd}-${String(seq).padStart(3, "0")}`;
+        const lot: DisposalHoldLot = {
           id: randomUUID(),
+          label_code: labelCode,
+          source_outbound_id: doc.id,
+          source_outbound_no: doc.document_no,
           product_id: prod.id,
           sku_code: prod.sku_code,
-          document_id: doc.id,
-          order_id: null,
-          movement_type: `OUTBOUND_${doc.outbound_reason ?? "SALE"}`,
-          bucket: "ON_HAND",
-          qty_delta: -item.qty,
-          unit_cost: prod.avg_cost_price,
-          balance_after: prod.on_hand_qty,
-          created_by: actor.userId,
+          width_cm: prod.width_cm,
+          product_name: prod.name,
+          color_hex: prod.color_hex,
+          unit: prod.unit,
+          location_code: prod.location_code ?? "DEFAULT",
+          qty: holdQty,
+          reason: hold.reason ?? "SHORT_END_LT_1M",
+          photo_url: hold.photo_url?.trim() || null,
+          note: hold.note?.trim() || null,
+          status: "PENDING_DISPOSAL",
+          disposal_document_id: null,
+          disposal_document_no: null,
           created_at: now,
+          unit_cost: effCost,
+          hold_value: roundMoney(holdQty * effCost),
+        };
+        this.disposalHoldLots.unshift(lot);
+        createdHolds.push(structuredClone(lot));
+
+        this.recordAudit({
+          actor,
+          action_type: "DISPOSAL_HOLD_CREATED",
+          entity_table: "disposal_hold_lots",
+          entity_id: lot.id,
+          new_values: {
+            label_code: lot.label_code,
+            source_outbound_no: doc.document_no,
+            product_id: prod.id,
+            qty: holdQty,
+            reason: lot.reason,
+          },
+          reason: lot.note ?? `Đưa khúc dư vào khu chờ hủy từ phiếu xuất ${doc.document_no}`,
         });
       }
 
@@ -1549,12 +1739,21 @@ export class BinhAnInventoryService {
         type: "outbound.confirmed",
         entityId: doc.id,
         entityKey: `doc:${doc.id}`,
-        prefixes: ["outbound", "products", "nxt", "availability"],
+        prefixes: ["outbound", "products", "nxt", "availability", "disposals"],
         version: doc.version,
         updated_at: doc.updated_at,
       });
 
-      return { document: structuredClone(doc), idempotent_replay: false };
+      const canCost = hasPermission(perms, "nxt.view_cost");
+      return {
+        document: structuredClone(doc),
+        idempotent_replay: false,
+        disposal_holds_created: createdHolds.map((h) => {
+          if (canCost) return h;
+          const { unit_cost: _uc, hold_value: _hv, ...masked } = h;
+          return masked;
+        }),
+      };
     });
   }
 
@@ -1688,6 +1887,190 @@ export class BinhAnInventoryService {
         `Đề xuất xuất hủy vải lẻ (< 1m) theo quy tắc FLOOR_METER (${prod.sku_code}: ${qty}${prod.unit})`,
       items: [{ product_id: prod.id, qty, note: `Vải lẻ < 1m (Bước 1/2 chờ xác nhận hủy)` }],
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5C. Khu chờ hủy (DISPOSAL_HOLD) Report & Batch 2-Step Approval
+  // ---------------------------------------------------------------------------
+  public getDisposalHoldReport(
+    actor: ActorContext,
+    filter: { from?: string; to?: string; status?: string } = {},
+  ): DisposalHoldReport {
+    const perms = this.getActorPermissions(actor);
+    if (!hasPermission(perms, "outbound.view") && !hasPermission(perms, "products.view")) {
+      throw new InventoryError("FORBIDDEN", "Không có quyền xem danh sách khu chờ hủy.", 403);
+    }
+    const canCost = hasPermission(perms, "nxt.view_cost");
+    const inDateRange = this.disposalHoldLots.filter((h) => {
+      const dateStr = h.created_at.slice(0, 10);
+      if (filter.from && dateStr < filter.from) return false;
+      if (filter.to && dateStr > filter.to) return false;
+      return true;
+    });
+    const filtered = inDateRange.filter((h) => !filter.status || h.status === filter.status);
+
+    let pendingCount = 0;
+    let pendingQty = 0;
+    let pendingVal = 0;
+    let inSlipCount = 0;
+    let inSlipQty = 0;
+    let inSlipVal = 0;
+    let disposedCount = 0;
+    let disposedQty = 0;
+    let disposedVal = 0;
+
+    for (const h of inDateRange) {
+      const val = h.hold_value ?? roundMoney(h.qty * (h.unit_cost ?? 0));
+      if (h.status === "PENDING_DISPOSAL") {
+        pendingCount += 1;
+        pendingQty = roundQty(pendingQty + h.qty);
+        pendingVal += val;
+      } else if (h.status === "IN_DISPOSAL_SLIP") {
+        inSlipCount += 1;
+        inSlipQty = roundQty(inSlipQty + h.qty);
+        inSlipVal += val;
+      } else if (h.status === "DISPOSED") {
+        disposedCount += 1;
+        disposedQty = roundQty(disposedQty + h.qty);
+        disposedVal += val;
+      }
+    }
+
+    return {
+      items: filtered.map((h) => {
+        const clone = structuredClone(h);
+        if (!canCost) {
+          delete clone.unit_cost;
+          delete clone.hold_value;
+        }
+        return clone;
+      }),
+      summary: {
+        pending_hold_count: pendingCount,
+        pending_hold_qty: pendingQty,
+        ...(canCost ? { pending_hold_value: roundMoney(pendingVal) } : {}),
+        in_slip_count: inSlipCount,
+        in_slip_qty: inSlipQty,
+        ...(canCost ? { in_slip_value: roundMoney(inSlipVal) } : {}),
+        disposed_count: disposedCount,
+        disposed_qty: disposedQty,
+        ...(canCost ? { disposed_value: roundMoney(disposedVal) } : {}),
+      },
+    };
+  }
+
+  public createBatchDisposalSlipFromHolds(
+    actor: ActorContext,
+    input: { hold_ids: string[]; receiver_name?: string; note?: string | null },
+  ): { document: InventoryDocumentRecord; lot_count: number } {
+    const perms = this.getActorPermissions(actor);
+    const canCreateBatch =
+      hasPermission(perms, "outbound.create") ||
+      (hasPermission(perms, "outbound.view") && hasPermission(perms, "nxt.view_cost"));
+    if (!canCreateBatch) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Chỉ Quản lý kho hoặc Kế toán kho mới được gộp duyệt phiếu xuất hủy từ khu chờ hủy.",
+        403,
+      );
+    }
+
+    const eligible = this.disposalHoldLots.filter(
+      (h) => input.hold_ids.includes(h.id) && h.status === "PENDING_DISPOSAL",
+    );
+    if (eligible.length === 0) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "Không có khúc chờ hủy hợp lệ (PENDING_DISPOSAL) để gộp phiếu xuất hủy.",
+        400,
+      );
+    }
+
+    // Aggregate by product_id
+    const byProd = new Map<string, { qty: number; totalCost: number; labels: string[] }>();
+    for (const h of eligible) {
+      const cur = byProd.get(h.product_id) ?? { qty: 0, totalCost: 0, labels: [] };
+      cur.qty = roundQty(cur.qty + h.qty);
+      cur.totalCost += h.hold_value ?? roundMoney(h.qty * (h.unit_cost ?? 0));
+      cur.labels.push(h.label_code);
+      byProd.set(h.product_id, cur);
+    }
+
+    const now = new Date().toISOString();
+    const outCount = this.documents.filter((d) => d.is_disposal || d.outbound_reason === "DISPOSAL").length;
+    const docId = randomUUID();
+    const docNo = `PXH-${now.slice(0, 10).replace(/-/g, "")}-${String(outCount + 1).padStart(3, "0")}`;
+    const allLabels = eligible.map((h) => h.label_code).join(", ");
+
+    const items: DocumentItemRecord[] = Array.from(byProd.entries()).map(([pid, agg]) => {
+      const prod = this.products.find((p) => p.id === pid)!;
+      return {
+        id: randomUUID(),
+        product_id: prod.id,
+        sku_code: prod.sku_code,
+        product_name: prod.name,
+        color_name: prod.color_name,
+        pack_spec: prod.pack_spec,
+        unit: prod.unit,
+        qty: agg.qty,
+        unit_cost: agg.qty > 0 ? roundMoney(agg.totalCost / agg.qty) : prod.avg_cost_price,
+        condition: "DAMAGED",
+        supports_odd_lot_disposal: prod.supports_odd_lot_disposal,
+        note: `Khu chờ hủy: ${agg.labels.join(", ")}`,
+      };
+    });
+
+    const doc: InventoryDocumentRecord = {
+      id: docId,
+      document_no: docNo,
+      doc_type: "OUTBOUND",
+      doc_status: "NEW",
+      outbound_reason: "DISPOSAL",
+      doc_date: now.slice(0, 10),
+      ref_order_code: null,
+      supplier_code: null,
+      supplier_name: null,
+      external_doc_no: null,
+      receiver_name: input.receiver_name?.trim() || "Hội đồng xuất hủy — Kho Xưởng Bình An",
+      pickup_address: "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+      is_disposal: true,
+      is_leftover_return: false,
+      allow_overdraft: false,
+      override_reason: null,
+      note: input.note?.trim() || `Gộp duyệt xuất hủy từ khu chờ hủy: ${allLabels}`,
+      items,
+      created_by: actor.userId,
+      approved_by: null,
+      approved_at: null,
+      version: 1,
+      updated_at: now,
+    };
+
+    for (const h of eligible) {
+      h.status = "IN_DISPOSAL_SLIP";
+      h.disposal_document_id = doc.id;
+      h.disposal_document_no = doc.document_no;
+    }
+
+    this.documents.unshift(doc);
+    this.recordAudit({
+      actor,
+      action_type: "DISPOSAL_BATCH_SLIP_CREATED",
+      entity_table: "inventory_documents",
+      entity_id: doc.id,
+      new_values: { document_no: doc.document_no, lot_count: eligible.length, labels: allLabels },
+      reason: doc.note,
+    });
+    this.cache.invalidateOnMutation({
+      type: "outbound.created",
+      entityId: doc.id,
+      entityKey: `doc:${doc.id}`,
+      prefixes: ["outbound", "disposals", "nxt"],
+      version: 1,
+      updated_at: now,
+    });
+
+    return { document: structuredClone(doc), lot_count: eligible.length };
   }
 
   // ---------------------------------------------------------------------------

@@ -569,4 +569,94 @@ describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks
     expect(csv.split("\n")[0]).toContain("Kha_Dung_Ban_FLOOR");
     expect(csv).not.toContain("Cho_Giao");
   });
+
+  it("enforces opt-in DISPOSAL_HOLD on outbound confirmation, blocks supports_odd_lot_disposal=false products, masks cost, and supports 2-step batch disposal approval", async () => {
+    const svc = new BinhAnInventoryService();
+
+    // 1. Verify default supports_odd_lot_disposal flags (FABRIC=true, ACCESSORY/SERVICE=false)
+    expect(svc.getProductById(OWNER, "prod-ba01-1-280").supports_odd_lot_disposal).toBe(true);
+    expect(svc.getProductById(OWNER, "prod-pk-ray-24").supports_odd_lot_disposal).toBe(false);
+    expect(svc.getProductById(OWNER, "prod-dv-may-01").supports_odd_lot_disposal).toBe(false);
+
+    // 2. Normal outbound confirmation WITHOUT opt-in has ZERO impact on damaged_qty or disposal_hold_lots
+    const beforeNormal = svc.getProductById(OWNER, "prod-ba01-1-280");
+    const normalSlip = svc.createOutboundSlip(MANAGER, {
+      receiver_name: "Khách bình thường",
+      items: [{ product_id: "prod-ba01-1-280", qty: 10 }],
+    });
+    expect(normalSlip.items[0]?.supports_odd_lot_disposal).toBe(true);
+    await svc.confirmOutboundSlip(normalSlip.id, MANAGER);
+    const afterNormal = svc.getProductById(OWNER, "prod-ba01-1-280");
+    expect(afterNormal.on_hand_qty).toBe(beforeNormal.on_hand_qty - 10);
+    expect(afterNormal.damaged_qty).toBe(beforeNormal.damaged_qty);
+    expect(svc.getDisposalHoldReport(OWNER).items).toHaveLength(0);
+
+    // 3. Attempting DISPOSAL_HOLD for ACCESSORY (supports_odd_lot_disposal = false) is STRICTLY blocked
+    const accSlip = svc.createOutboundSlip(MANAGER, {
+      receiver_name: "Khách mua phụ kiện",
+      items: [{ product_id: "prod-pk-ray-24", qty: 2 }],
+    });
+    expect(accSlip.items[0]?.supports_odd_lot_disposal).toBe(false);
+    await expect(
+      svc.confirmOutboundSlip(accSlip.id, MANAGER, {
+        disposal_holds: [{ product_id: "prod-pk-ray-24", qty: 1, reason: "DEFECT" }],
+      }),
+    ).rejects.toMatchObject({ code: "DISPOSAL_HOLD_NOT_SUPPORTED" });
+
+    // 4. Opt-in DISPOSAL_HOLD on FABRIC moves measured remnant (0.75m) into damaged_qty with HUY-YYMMDD-STT label
+    const beforeHold = svc.getProductById(OWNER, "prod-ba01-1-280");
+    const fabricSlip = svc.createOutboundSlip(MANAGER, {
+      receiver_name: "Khách cắt vải rèm",
+      items: [{ product_id: "prod-ba01-1-280", qty: 20 }],
+    });
+    const confirmRes = await svc.confirmOutboundSlip(fabricSlip.id, MANAGER, {
+      disposal_holds: [
+        {
+          product_id: "prod-ba01-1-280",
+          qty: 0.75,
+          reason: "SHORT_END_LT_1M",
+          photo_url: "https://example.com/remnant.jpg",
+          note: "Khúc cuối cây sau khi cắt",
+        },
+      ],
+    });
+    expect(confirmRes.disposal_holds_created).toHaveLength(1);
+    const createdLot = confirmRes.disposal_holds_created![0]!;
+    expect(createdLot.label_code).toMatch(/^HUY-\d{6}-\d{3}$/);
+    expect(createdLot.source_outbound_id).toBe(fabricSlip.id);
+    expect(createdLot.status).toBe("PENDING_DISPOSAL");
+
+    const afterHold = svc.getProductById(OWNER, "prod-ba01-1-280");
+    expect(afterHold.on_hand_qty).toBe(beforeHold.on_hand_qty - 20.75);
+    expect(afterHold.damaged_qty).toBe(beforeHold.damaged_qty + 0.75);
+
+    // 5. Khu chờ hủy report exposes valuation to OWNER/ACCOUNTANT and strictly masks it for WAREHOUSE_STAFF/SALES
+    const ownerReport = svc.getDisposalHoldReport(OWNER);
+    expect(ownerReport.summary.pending_hold_count).toBe(1);
+    expect(ownerReport.summary.pending_hold_qty).toBe(0.75);
+    expect(ownerReport.summary.pending_hold_value).toBe(63750); // 0.75 * 85,000
+
+    const staffReport = svc.getDisposalHoldReport(STAFF);
+    expect(staffReport.summary.pending_hold_qty).toBe(0.75);
+    expect("pending_hold_value" in staffReport.summary).toBe(false);
+    expect("unit_cost" in staffReport.items[0]!).toBe(false);
+    expect("hold_value" in staffReport.items[0]!).toBe(false);
+
+    // 6. Batch 2-step disposal approval: Step 1 (ACCOUNTANT creates batch PXH slip) -> Step 2 (MANAGER confirms)
+    const batch = svc.createBatchDisposalSlipFromHolds(ACCOUNTANT, { hold_ids: [createdLot.id] });
+    expect(batch.lot_count).toBe(1);
+    expect(batch.document.is_disposal).toBe(true);
+    expect(batch.document.doc_status).toBe("NEW");
+    expect(batch.document.items[0]?.condition).toBe("DAMAGED");
+
+    await svc.confirmOutboundSlip(batch.document.id, MANAGER);
+    const afterBatchDispose = svc.getProductById(OWNER, "prod-ba01-1-280");
+    expect(afterBatchDispose.damaged_qty).toBe(beforeHold.damaged_qty);
+
+    const finalReport = svc.getDisposalHoldReport(OWNER);
+    expect(finalReport.summary.pending_hold_count).toBe(0);
+    expect(finalReport.summary.disposed_count).toBe(1);
+    expect(finalReport.summary.disposed_qty).toBe(0.75);
+    expect(finalReport.summary.disposed_value).toBe(63750);
+  });
 });

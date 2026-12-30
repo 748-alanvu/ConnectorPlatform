@@ -26,6 +26,9 @@ import type {
 import {
   InventoryError,
   type ActorContext,
+  type DisposalHoldInput,
+  type DisposalHoldLot,
+  type DisposalHoldReport,
   type DisposalSummary,
   type InventoryDocumentRecord,
   type NxtRow,
@@ -78,6 +81,9 @@ export function mapPgError(error: unknown): never {
   }
   if (msg.includes("INSUFFICIENT_STOCK")) {
     throw new InventoryError("INSUFFICIENT_STOCK", msg, 409);
+  }
+  if (msg.includes("DISPOSAL_HOLD_NOT_SUPPORTED")) {
+    throw new InventoryError("DISPOSAL_HOLD_NOT_SUPPORTED", msg, 400);
   }
   if (msg.includes("REFUND_NOT_ELIGIBLE") || msg.includes("VALIDATION_ERROR") || msg.includes("INVALID_")) {
     throw new InventoryError("VALIDATION_ERROR", msg, 400);
@@ -153,17 +159,26 @@ export async function pgConfirmOutboundSlip(
   docId: string,
   allowOverdraft = false,
   overrideReason: string | null = null,
-): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+  disposalHolds: DisposalHoldInput[] = [],
+): Promise<{
+  document_id: string;
+  status: string;
+  idempotent_replay: boolean;
+  disposal_holds_created?: Array<Record<string, unknown>>;
+}> {
   return withInventoryActorTransaction(ctx, async (client) => {
     const actorUuid = UUID_RE.test(ctx.actor.userId) ? ctx.actor.userId : null;
     const res = await client.query<{
-      result: { document_id: string; status: string; idempotent_replay: boolean };
-    }>("SELECT rpc_confirm_outbound_slip($1::uuid, $2::uuid, $3::boolean, $4::text) AS result", [
-      docId,
-      actorUuid,
-      allowOverdraft,
-      overrideReason,
-    ]);
+      result: {
+        document_id: string;
+        status: string;
+        idempotent_replay: boolean;
+        disposal_holds_created?: Array<Record<string, unknown>>;
+      };
+    }>(
+      "SELECT rpc_confirm_outbound_slip($1::uuid, $2::uuid, $3::boolean, $4::text, $5::jsonb) AS result",
+      [docId, actorUuid, allowOverdraft, overrideReason, JSON.stringify(disposalHolds ?? [])],
+    );
     return res.rows[0]!.result;
   });
 }
@@ -403,7 +418,7 @@ export class PgBinhAnInventoryService {
                 COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
                 p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
                 p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
-                p.sale_price, p.attributes, p.status, p.version, p.updated_at,
+                p.sale_price, p.attributes, p.supports_odd_lot_disposal, p.status, p.version, p.updated_at,
                 COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
                 COALESCE(bal.reserved_qty, 0) AS reserved_qty,
                 COALESCE(bal.damaged_qty, 0) AS damaged_qty
@@ -432,7 +447,7 @@ export class PgBinhAnInventoryService {
                 COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
                 p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
                 p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
-                p.sale_price, p.attributes, p.status, p.version, p.updated_at,
+                p.sale_price, p.attributes, p.supports_odd_lot_disposal, p.status, p.version, p.updated_at,
                 COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
                 COALESCE(bal.reserved_qty, 0) AS reserved_qty,
                 COALESCE(bal.damaged_qty, 0) AS damaged_qty
@@ -471,12 +486,17 @@ export class PgBinhAnInventoryService {
       }
 
       const defaultCost = roundMoney(input.default_cost ?? 0);
+      const supportsOddLot =
+        input.supports_odd_lot_disposal !== undefined
+          ? Boolean(input.supports_odd_lot_disposal)
+          : (input.item_type ?? "FABRIC") === "FABRIC";
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO products (
            tenant_id, sku_code, width_cm, raw_spec_label, name, item_type, category,
            color_code, color_name, color_hex, composition, description, pack_spec, unit,
-           default_location_id, min_stock_qty, default_cost, avg_cost_price, sale_price, attributes
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17,$18,$19)
+           default_location_id, min_stock_qty, default_cost, avg_cost_price, sale_price, attributes,
+           supports_odd_lot_disposal
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17,$18,$19,$20)
          RETURNING *`,
         [
           this.tenantId,
@@ -498,6 +518,7 @@ export class PgBinhAnInventoryService {
           defaultCost,
           roundMoney(input.sale_price ?? 0),
           JSON.stringify(input.attributes ?? {}),
+          supportsOddLot,
         ],
       );
       const row = res.rows[0]!;
@@ -1039,7 +1060,8 @@ export class PgBinhAnInventoryService {
       if (docsRes.rows.length === 0) return [];
       const docIds = docsRes.rows.map((r) => String(r.id));
       const itemsRes = await client.query<Record<string, unknown>>(
-        `SELECT di.*, p.sku_code, p.name AS product_name, p.color_name, COALESCE(di.pack_spec, p.pack_spec) AS eff_pack_spec, COALESCE(di.unit, p.unit) AS eff_unit
+        `SELECT di.*, p.sku_code, p.name AS product_name, p.color_name, p.supports_odd_lot_disposal,
+                COALESCE(di.pack_spec, p.pack_spec) AS eff_pack_spec, COALESCE(di.unit, p.unit) AS eff_unit
          FROM inventory_document_items di
          JOIN products p ON p.id = di.product_id
          WHERE di.document_id = ANY($1::uuid[])`,
@@ -1060,6 +1082,7 @@ export class PgBinhAnInventoryService {
           qty: Number(it.qty),
           ...(canCost && it.unit_cost !== null ? { unit_cost: Number(it.unit_cost) } : {}),
           condition: (it.condition as "GOOD" | "DAMAGED") ?? "GOOD",
+          supports_odd_lot_disposal: Boolean(it.supports_odd_lot_disposal),
           note: (it.note as string | null) ?? null,
         });
         itemsByDoc.set(did, arr);
@@ -1337,19 +1360,29 @@ export class PgBinhAnInventoryService {
   public async confirmOutboundSlip(
     slipId: string,
     actor: ActorContext,
-    options: { allow_overdraft?: boolean; override_reason?: string | null } = {},
-  ): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
+    options: {
+      allow_overdraft?: boolean;
+      override_reason?: string | null;
+      disposal_holds?: DisposalHoldInput[];
+    } = {},
+  ): Promise<{
+    document_id: string;
+    status: string;
+    idempotent_replay: boolean;
+    disposal_holds_created?: Array<Record<string, unknown>>;
+  }> {
     const res = await pgConfirmOutboundSlip(
       this.makeCtx(actor),
       slipId,
       Boolean(options.allow_overdraft),
       options.override_reason ?? null,
+      options.disposal_holds ?? [],
     );
     this.cache.invalidateOnMutation({
       type: "outbound.confirmed",
       entityId: slipId,
       entityKey: `doc:${slipId}`,
-      prefixes: ["outbound", "products", "nxt", "availability"],
+      prefixes: ["outbound", "products", "nxt", "availability", "disposals"],
       version: Date.now(),
       updated_at: new Date().toISOString(),
     });
@@ -1426,6 +1459,98 @@ export class PgBinhAnInventoryService {
         `Đề xuất xuất hủy vải lẻ (< 1m) theo quy tắc FLOOR_METER (${prod.sku_code}: ${qty}${prod.unit})`,
       items: [{ product_id: prod.id, qty, note: "Vải lẻ < 1m (Bước 1/2 chờ xác nhận hủy)" }],
     });
+  }
+
+  public async getDisposalHoldReport(
+    actor: ActorContext,
+    filter: { from?: string; to?: string; status?: string } = {},
+  ): Promise<DisposalHoldReport> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const res = await client.query<{ report: Record<string, unknown> }>(
+        "SELECT rpc_get_disposal_hold_report($1::date, $2::date, $3::varchar) AS report",
+        [filter.from || null, filter.to || null, filter.status || null],
+      );
+      const raw = res.rows[0]?.report ?? {};
+      const rawItems = (Array.isArray(raw.items) ? raw.items : []) as Array<Record<string, unknown>>;
+      const rawSum = (raw.summary ?? {}) as Record<string, unknown>;
+
+      const items: DisposalHoldLot[] = rawItems.map((h) => ({
+        id: String(h.id),
+        label_code: String(h.label_code),
+        source_outbound_id: String(h.source_outbound_id),
+        source_outbound_no: String(h.source_outbound_no),
+        product_id: String(h.product_id),
+        sku_code: String(h.sku_code),
+        width_cm: h.width_cm !== null && h.width_cm !== undefined ? Number(h.width_cm) : null,
+        product_name: String(h.product_name),
+        color_hex: String(h.color_hex ?? "#64748b"),
+        unit: String(h.unit ?? "m"),
+        location_code: String(h.location_code ?? "DEFAULT"),
+        qty: Number(h.qty ?? 0),
+        reason: h.reason as DisposalHoldLot["reason"],
+        photo_url: (h.photo_url as string | null) ?? null,
+        note: (h.note as string | null) ?? null,
+        status: h.status as DisposalHoldLot["status"],
+        disposal_document_id: (h.disposal_document_id as string | null) ?? null,
+        disposal_document_no: (h.disposal_document_no as string | null) ?? null,
+        created_at: new Date(String(h.created_at ?? new Date().toISOString())).toISOString(),
+        ...(canCost && h.unit_cost !== null && h.unit_cost !== undefined
+          ? { unit_cost: Number(h.unit_cost), hold_value: Number(h.hold_value ?? 0) }
+          : {}),
+      }));
+
+      return {
+        items,
+        summary: {
+          pending_hold_count: Number(rawSum.pending_hold_count ?? 0),
+          pending_hold_qty: Number(rawSum.pending_hold_qty ?? 0),
+          ...(canCost && rawSum.pending_hold_value !== null && rawSum.pending_hold_value !== undefined
+            ? { pending_hold_value: Number(rawSum.pending_hold_value) }
+            : {}),
+          in_slip_count: Number(rawSum.in_slip_count ?? 0),
+          in_slip_qty: Number(rawSum.in_slip_qty ?? 0),
+          ...(canCost && rawSum.in_slip_value !== null && rawSum.in_slip_value !== undefined
+            ? { in_slip_value: Number(rawSum.in_slip_value) }
+            : {}),
+          disposed_count: Number(rawSum.disposed_count ?? 0),
+          disposed_qty: Number(rawSum.disposed_qty ?? 0),
+          ...(canCost && rawSum.disposed_value !== null && rawSum.disposed_value !== undefined
+            ? { disposed_value: Number(rawSum.disposed_value) }
+            : {}),
+        },
+      };
+    });
+  }
+
+  public async createBatchDisposalSlipFromHolds(
+    actor: ActorContext,
+    input: { hold_ids: string[]; receiver_name?: string; note?: string | null },
+  ): Promise<{ document_id: string; document_no: string; lot_count: number; status: string }> {
+    const out = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const res = await client.query<{
+        result: { document_id: string; document_no: string; lot_count: number; status: string };
+      }>(
+        "SELECT rpc_create_batch_disposal_slip_from_holds($1::uuid[], $2::uuid, $3::varchar, $4::text) AS result",
+        [
+          input.hold_ids,
+          actorUuid,
+          input.receiver_name?.trim() || "Hội đồng xuất hủy — Kho Xưởng Bình An",
+          input.note ?? null,
+        ],
+      );
+      return res.rows[0]!.result;
+    });
+    this.cache.invalidateOnMutation({
+      type: "outbound.created",
+      entityId: out.document_id,
+      entityKey: `doc:${out.document_id}`,
+      prefixes: ["outbound", "disposals", "nxt"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return out;
   }
 
   public async exportProductsCsv(
@@ -1928,6 +2053,10 @@ export class PgBinhAnInventoryService {
       ),
       unit_conversions: [],
       attributes: (r.attributes as Record<string, unknown>) ?? {},
+      supports_odd_lot_disposal:
+        r.supports_odd_lot_disposal !== undefined
+          ? Boolean(r.supports_odd_lot_disposal)
+          : ((r.item_type as Product["item_type"]) ?? "FABRIC") === "FABRIC",
       status: (r.status as Product["status"]) ?? "ACTIVE",
       version: Number(r.version ?? 1),
       updated_at: new Date(String(r.updated_at ?? new Date().toISOString())).toISOString(),

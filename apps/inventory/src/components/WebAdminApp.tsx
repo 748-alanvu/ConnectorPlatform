@@ -3,6 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type {
+  DisposalHoldInput,
+  DisposalHoldReason,
+  DisposalHoldReport,
   InventoryDocumentRecord,
   NxtRow,
   NxtRowFull,
@@ -14,6 +17,30 @@ import type {
   StaffUser,
   WarehouseSummary,
 } from "@connector-platform/inventory";
+
+const DISPOSAL_HOLD_REASONS: Array<{ key: DisposalHoldReason; label: string }> = [
+  { key: "SHORT_END_LT_1M", label: "Khúc đầu/cuối < 1m (SHORT_END_LT_1M)" },
+  { key: "ODD_CUT_1_3M", label: "Khúc lẻ 1–3m (ODD_CUT_1_3M)" },
+  { key: "DEFECT", label: "Lỗi vải / bẩn / rách (DEFECT)" },
+  { key: "OTHER", label: "Lý do khác (OTHER)" },
+];
+
+function suggestDisposalLabel(seq: number): string {
+  const d = new Date();
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `HUY-${yy}${mm}${dd}-${String(seq).padStart(3, "0")}`;
+}
+
+interface ConfirmHoldDraft {
+  enabled: boolean;
+  qty: string;
+  label_code: string;
+  reason: DisposalHoldReason;
+  photo_url: string;
+  note: string;
+}
 
 type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "users";
 type Lang = "vi" | "en";
@@ -71,6 +98,16 @@ export function WebAdminApp() {
   const [inboundList, setInboundList] = useState<InventoryDocumentRecord[]>([]);
   const [outboundList, setOutboundList] = useState<InventoryDocumentRecord[]>([]);
   const [oddLotOverview, setOddLotOverview] = useState<OddLotDisposalOverview | null>(null);
+  const [disposalHoldReport, setDisposalHoldReport] = useState<DisposalHoldReport | null>(null);
+  const [holdFilter, setHoldFilter] = useState<{ preset: "ALL" | "TODAY" | "WEEK" | "CUSTOM"; from: string; to: string; status: string }>({
+    preset: "ALL",
+    from: "",
+    to: "",
+    status: "",
+  });
+  const [selectedHoldIds, setSelectedHoldIds] = useState<string[]>([]);
+  const [confirmOutboundTarget, setConfirmOutboundTarget] = useState<InventoryDocumentRecord | null>(null);
+  const [confirmHoldDrafts, setConfirmHoldDrafts] = useState<Record<string, ConfirmHoldDraft>>({});
   const [rbacMeta, setRbacMeta] = useState<RbacMetadataPayload | null>(null);
 
   // Selected detail views
@@ -292,8 +329,14 @@ export function WebAdminApp() {
 
       if (permSet.has("outbound.view") || permSet.has("products.view")) {
         setOddLotOverview(await apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"));
+        const hqs = new URLSearchParams();
+        if (holdFilter.from) hqs.set("from", holdFilter.from);
+        if (holdFilter.to) hqs.set("to", holdFilter.to);
+        if (holdFilter.status) hqs.set("status", holdFilter.status);
+        setDisposalHoldReport(await apiFetch<DisposalHoldReport>(`/api/inventory/disposals/holds?${hqs.toString()}`));
       } else {
         setOddLotOverview(null);
+        setDisposalHoldReport(null);
       }
 
       if (permSet.has("users.manage")) {
@@ -304,7 +347,7 @@ export function WebAdminApp() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
     }
-  }, [apiFetch, authChecked, authUser, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
+  }, [apiFetch, authChecked, authUser, holdFilter, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
 
   useEffect(() => {
     void refreshData();
@@ -571,16 +614,115 @@ export function WebAdminApp() {
     }
   };
 
-  const handleConfirmOutbound = async (docId: string) => {
+  const isOutboundItemHoldEligible = useCallback(
+    (item: InventoryDocumentRecord["items"][number]): boolean => {
+      if (typeof item.supports_odd_lot_disposal === "boolean") {
+        return item.supports_odd_lot_disposal;
+      }
+      const prod = products.find((p) => p.id === item.product_id);
+      return Boolean(prod?.supports_odd_lot_disposal);
+    },
+    [products],
+  );
+
+  const openConfirmOutboundFlow = (doc: InventoryDocumentRecord) => {
+    const isDisp = Boolean(doc.is_disposal) || doc.outbound_reason === "DISPOSAL";
+    const eligibleItems = isDisp ? [] : doc.items.filter(isOutboundItemHoldEligible);
+    if (eligibleItems.length === 0) {
+      // No supports_odd_lot_disposal=true lines -> confirm directly without showing opt-in hold UI
+      void handleConfirmOutbound(doc.id, []);
+      return;
+    }
+    const baseSeq = (disposalHoldReport?.items.length ?? 0) + 1;
+    const drafts: Record<string, ConfirmHoldDraft> = {};
+    eligibleItems.forEach((it, idx) => {
+      drafts[it.id] = {
+        enabled: false, // Opt-in: ALWAYS OFF by default
+        qty: "",
+        label_code: suggestDisposalLabel(baseSeq + idx),
+        reason: "SHORT_END_LT_1M",
+        photo_url: "",
+        note: "",
+      };
+    });
+    setConfirmHoldDrafts(drafts);
+    setConfirmOutboundTarget(doc);
+  };
+
+  const handleConfirmOutbound = async (docId: string, disposalHolds: DisposalHoldInput[] = []) => {
     try {
       await apiFetch(`/api/inventory/outbound/${docId}/confirm`, {
         method: "POST",
-        body: JSON.stringify({ allow_overdraft: false }),
+        body: JSON.stringify({ allow_overdraft: false, disposal_holds: disposalHolds }),
       });
-      showToast("Đã xác nhận xuất kho & trừ tồn.");
+      setConfirmOutboundTarget(null);
+      setConfirmHoldDrafts({});
+      showToast(
+        disposalHolds.length > 0
+          ? `Đã xác nhận xuất kho & đưa ${disposalHolds.length} khúc dư vào khu chờ hủy (DISPOSAL_HOLD).`
+          : "Đã xác nhận xuất kho & trừ tồn.",
+      );
       await refreshData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Không thể xác nhận xuất kho");
+    }
+  };
+
+  const submitConfirmOutboundModal = async () => {
+    if (!confirmOutboundTarget) return;
+    const holds: DisposalHoldInput[] = [];
+    for (const item of confirmOutboundTarget.items) {
+      if (!isOutboundItemHoldEligible(item)) continue;
+      const d = confirmHoldDrafts[item.id];
+      if (!d?.enabled) continue;
+      const qtyNum = Number(d.qty);
+      if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+        showToast(`Vui lòng nhập số mét đo thực tế (> 0) cho dòng ${item.sku_code}.`);
+        return;
+      }
+      holds.push({
+        product_id: item.product_id,
+        qty: qtyNum,
+        label_code: d.label_code.trim() || undefined,
+        reason: d.reason,
+        photo_url: d.photo_url.trim() || null,
+        note: d.note.trim() || null,
+      });
+    }
+    await handleConfirmOutbound(confirmOutboundTarget.id, holds);
+  };
+
+  const applyHoldDatePreset = (preset: "ALL" | "TODAY" | "WEEK") => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (preset === "ALL") {
+      setHoldFilter((f) => ({ ...f, preset, from: "", to: "" }));
+    } else if (preset === "TODAY") {
+      setHoldFilter((f) => ({ ...f, preset, from: todayIso, to: todayIso }));
+    } else {
+      const weekAgo = new Date(Date.now() - 6 * 86400 * 1000).toISOString().slice(0, 10);
+      setHoldFilter((f) => ({ ...f, preset, from: weekAgo, to: todayIso }));
+    }
+  };
+
+  const handleCreateBatchDisposalFromHolds = async () => {
+    if (selectedHoldIds.length === 0) {
+      showToast("Vui lòng tích chọn ít nhất 1 khúc chờ hủy (PENDING_DISPOSAL) để gộp phiếu.");
+      return;
+    }
+    try {
+      const res = await apiFetch<{ document_no?: string; document?: { document_no: string }; lot_count: number }>(
+        "/api/inventory/disposals/holds/batch-slip",
+        {
+          method: "POST",
+          body: JSON.stringify({ hold_ids: selectedHoldIds }),
+        },
+      );
+      const docNo = res.document_no ?? res.document?.document_no ?? "PXH";
+      setSelectedHoldIds([]);
+      showToast(`Bước 1/2: Đã gộp ${res.lot_count} khúc chờ hủy vào phiếu ${docNo} (IS_DISPOSAL = TRUE). Vui lòng xác nhận hủy ở danh sách phiếu xuất.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể gộp phiếu xuất hủy.");
     }
   };
 
@@ -1436,6 +1578,194 @@ export function WebAdminApp() {
                 </div>
               )}
 
+              {/* KHU CHỜ HỦY (DISPOSAL_HOLD) — LỌC NGÀY / TUẦN & GỘP DUYỆT XUẤT HỦY 2 BƯỚC */}
+              {disposalHoldReport && (
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14, borderLeft: "4px solid #7A1C24" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <div>
+                      <h3 style={{ margin: 0, fontSize: 16, color: "#7A1C24" }}>
+                        Khu chờ hủy (DISPOSAL_HOLD) — Gộp duyệt xuất hủy 2 bước
+                      </h3>
+                      <p style={{ margin: "3px 0 0", fontSize: 12, color: "#4B5563" }}>
+                        Khúc dư đo thực tế khi xác nhận xuất hàng (opt-in cho SP có <code>supports_odd_lot_disposal = TRUE</code>) được đẩy vào <code>damaged_qty</code>, lọc theo ngày/tuần để Quản lý kho hoặc Kế toán kho gộp phiếu hủy.
+                      </p>
+                    </div>
+                    {(perms.has("outbound.create") || (perms.has("outbound.view") && perms.has("nxt.view_cost"))) && (
+                      <button
+                        className="btn btn-primary"
+                        disabled={selectedHoldIds.length === 0}
+                        onClick={() => void handleCreateBatchDisposalFromHolds()}
+                      >
+                        Gộp tạo phiếu xuất hủy ({selectedHoldIds.length} khúc)
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Date / Week Filters */}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                    <button className={`chip ${holdFilter.preset === "ALL" ? "active" : ""}`} onClick={() => applyHoldDatePreset("ALL")}>Tất cả</button>
+                    <button className={`chip ${holdFilter.preset === "TODAY" ? "active" : ""}`} onClick={() => applyHoldDatePreset("TODAY")}>Hôm nay</button>
+                    <button className={`chip ${holdFilter.preset === "WEEK" ? "active" : ""}`} onClick={() => applyHoldDatePreset("WEEK")}>Tuần này (7 ngày)</button>
+                    <input
+                      type="date"
+                      className="input"
+                      style={{ width: 150 }}
+                      value={holdFilter.from}
+                      onChange={(e) => setHoldFilter((f) => ({ ...f, preset: "CUSTOM", from: e.target.value }))}
+                    />
+                    <span style={{ color: "#4B5563", fontSize: 12 }}>đến</span>
+                    <input
+                      type="date"
+                      className="input"
+                      style={{ width: 150 }}
+                      value={holdFilter.to}
+                      onChange={(e) => setHoldFilter((f) => ({ ...f, preset: "CUSTOM", to: e.target.value }))}
+                    />
+                    <select
+                      className="select"
+                      style={{ width: 190 }}
+                      value={holdFilter.status}
+                      onChange={(e) => setHoldFilter((f) => ({ ...f, status: e.target.value }))}
+                    >
+                      <option value="">Trạng thái: Tất cả</option>
+                      <option value="PENDING_DISPOSAL">Chờ gộp hủy</option>
+                      <option value="IN_DISPOSAL_SLIP">Đã gộp phiếu (B1)</option>
+                      <option value="DISPOSED">Đã xuất hủy (B2)</option>
+                    </select>
+                  </div>
+
+                  {/* Hold & Disposed Summary KPIs */}
+                  <div className="kpi-grid">
+                    <div className="kpi-card">
+                      <div className="kpi-label">Đang chờ hủy (DISPOSAL_HOLD)</div>
+                      <div className="kpi-value" style={{ color: "#b45309" }}>
+                        {disposalHoldReport.summary.pending_hold_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.pending_hold_count} khúc)</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "#4B5563", marginTop: 2 }}>
+                        Giá trị chờ hủy:{" "}
+                        <strong>
+                          {canSeeCost && typeof disposalHoldReport.summary.pending_hold_value === "number"
+                            ? fmtMoney(disposalHoldReport.summary.pending_hold_value, lang)
+                            : "Ẩn theo vai trò"}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Đã gộp phiếu chờ xác nhận (B1→B2)</div>
+                      <div className="kpi-value" style={{ color: "#1B498E" }}>
+                        {disposalHoldReport.summary.in_slip_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.in_slip_count} khúc)</span>
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Đã xuất hủy từ khu chờ hủy</div>
+                      <div className="kpi-value" style={{ color: "#7A1C24" }}>
+                        {disposalHoldReport.summary.disposed_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.disposed_count} khúc)</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "#4B5563", marginTop: 2 }}>
+                        Giá trị đã hủy:{" "}
+                        <strong>
+                          {canSeeCost && typeof disposalHoldReport.summary.disposed_value === "number"
+                            ? fmtMoney(disposalHoldReport.summary.disposed_value, lang)
+                            : "Ẩn theo vai trò"}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Hold Lots Table */}
+                  {disposalHoldReport.items.length === 0 ? (
+                    <div style={{ fontSize: 13, color: "#4B5563", padding: "6px 0" }}>
+                      Chưa có khúc dư nào trong khu chờ hủy theo bộ lọc hiện tại.
+                    </div>
+                  ) : (
+                    <div className="table-scroll" style={{ border: "1px solid #e5e7eb", borderRadius: 10 }}>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th style={{ width: 38 }}>
+                              <input
+                                type="checkbox"
+                                aria-label="Chọn tất cả khúc chờ hủy"
+                                checked={
+                                  disposalHoldReport.items.filter((h) => h.status === "PENDING_DISPOSAL").length > 0 &&
+                                  disposalHoldReport.items
+                                    .filter((h) => h.status === "PENDING_DISPOSAL")
+                                    .every((h) => selectedHoldIds.includes(h.id))
+                                }
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedHoldIds(
+                                      disposalHoldReport.items
+                                        .filter((h) => h.status === "PENDING_DISPOSAL")
+                                        .map((h) => h.id),
+                                    );
+                                  } else {
+                                    setSelectedHoldIds([]);
+                                  }
+                                }}
+                              />
+                            </th>
+                            <th>Mã tem chờ hủy</th>
+                            <th>Phiếu xuất gốc</th>
+                            <th>Mã SP</th>
+                            <th className="num">SL đo thực tế</th>
+                            <th>Lý do</th>
+                            <th className="num">Đơn giá vốn</th>
+                            <th className="num">Giá trị chờ hủy</th>
+                            <th>Trạng thái / Phiếu hủy</th>
+                            <th>Ngày ghi nhận</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {disposalHoldReport.items.map((h) => {
+                            const selectable = h.status === "PENDING_DISPOSAL";
+                            return (
+                              <tr key={h.id}>
+                                <td>
+                                  <input
+                                    type="checkbox"
+                                    disabled={!selectable}
+                                    checked={selectedHoldIds.includes(h.id)}
+                                    onChange={(e) => {
+                                      setSelectedHoldIds((prev) =>
+                                        e.target.checked ? [...prev, h.id] : prev.filter((id) => id !== h.id),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                                <td style={{ fontFamily: "monospace", fontWeight: 700, color: "#7A1C24" }}>{h.label_code}</td>
+                                <td style={{ fontFamily: "monospace", color: "#1B498E" }}>{h.source_outbound_no}</td>
+                                <td style={{ fontWeight: 600 }}>
+                                  {h.sku_code} — {h.product_name}
+                                </td>
+                                <td className="num" style={{ fontWeight: 800 }}>{h.qty} {h.unit}</td>
+                                <td><span className="badge badge-gold">{h.reason}</span></td>
+                                <td className="num">
+                                  {canSeeCost && typeof h.unit_cost === "number"
+                                    ? fmtMoney(h.unit_cost, lang)
+                                    : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                                </td>
+                                <td className="num" style={{ fontWeight: 700, color: "#7A1C24" }}>
+                                  {canSeeCost && typeof h.hold_value === "number"
+                                    ? fmtMoney(h.hold_value, lang)
+                                    : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
+                                </td>
+                                <td>
+                                  <span className={`badge ${h.status === "DISPOSED" ? "badge-emerald" : h.status === "IN_DISPOSAL_SLIP" ? "badge-sky" : "badge-amber"}`}>
+                                    {h.status === "PENDING_DISPOSAL" ? "Chờ gộp hủy" : h.status === "IN_DISPOSAL_SLIP" ? `Gộp ${h.disposal_document_no ?? "PXH"}` : "Đã hủy"}
+                                  </span>
+                                </td>
+                                <td className="tabular">{h.created_at.slice(0, 10)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -1469,7 +1799,7 @@ export function WebAdminApp() {
                             <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
                             <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                               {doc.doc_status !== "CONFIRMED" && perms.has("outbound.confirm") && (
-                                <button className="btn btn-primary btn-sm" onClick={() => handleConfirmOutbound(doc.id)}>
+                                <button className="btn btn-primary btn-sm" onClick={() => openConfirmOutboundFlow(doc)}>
                                   {isDisp ? "Xác nhận hủy (B2)" : "Xác nhận xuất"}
                                 </button>
                               )}
@@ -1873,6 +2203,156 @@ export function WebAdminApp() {
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button className="btn btn-outline" onClick={() => setShowOutboundModal(false)}>Hủy</button>
               <button className="btn btn-primary" onClick={handleCreateOutbound}>Lưu phiếu xuất</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM OUTBOUND MODAL WITH PER-LINE OPT-IN "KHU CHỜ HỦY" (ONLY FOR supports_odd_lot_disposal = TRUE) */}
+      {confirmOutboundTarget && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ maxWidth: 680, display: "flex", flexDirection: "column", gap: 14 }}>
+            <div>
+              <h3 style={{ margin: 0, color: "#111827" }}>
+                Xác nhận xuất kho — {confirmOutboundTarget.document_no}
+              </h3>
+              <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "#4B5563" }}>
+                Mặc định phiếu xuất trừ tồn bình thường. Chỉ tick chọn nếu dòng vải cắt mét phát sinh khúc dư cần đưa vào <strong>Khu chờ hủy</strong> (<code>damaged_qty</code>).
+              </p>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {confirmOutboundTarget.items.map((item) => {
+                const eligible = isOutboundItemHoldEligible(item);
+                const draft = confirmHoldDrafts[item.id];
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      border: "1px solid #e5e7eb",
+                      borderRadius: 10,
+                      padding: 12,
+                      background: draft?.enabled ? "#FEFCE8" : "#F9FAFB",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div>
+                        <strong style={{ fontFamily: "monospace", color: "#1B498E" }}>{item.sku_code}</strong>{" "}
+                        <span style={{ fontWeight: 600 }}>{item.product_name}</span>
+                      </div>
+                      <span className="badge badge-sky tabular">Xuất: {item.qty} {item.unit}</span>
+                    </div>
+
+                    {eligible && draft && (
+                      <>
+                        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer", color: "#7A1C24" }}>
+                          <input
+                            type="checkbox"
+                            checked={draft.enabled}
+                            onChange={(e) =>
+                              setConfirmHoldDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: { ...draft, enabled: e.target.checked },
+                              }))
+                            }
+                          />
+                          Có khúc dư đưa vào khu chờ hủy
+                        </label>
+
+                        {draft.enabled && (
+                          <div className="filter-grid" style={{ background: "#fff", padding: 10, borderRadius: 8, border: "1px solid #fde047" }}>
+                            <div>
+                              <label style={{ fontSize: 11.5, color: "#4B5563" }}>Số mét đo thực tế (&gt; 0)</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0.01"
+                                className="input"
+                                value={draft.qty}
+                                onChange={(e) =>
+                                  setConfirmHoldDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, qty: e.target.value },
+                                  }))
+                                }
+                                placeholder="VD: 0.75"
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: 11.5, color: "#4B5563" }}>Mã tem / nhãn (gợi ý HUY-YYMMDD-STT)</label>
+                              <input
+                                className="input"
+                                value={draft.label_code}
+                                onChange={(e) =>
+                                  setConfirmHoldDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, label_code: e.target.value },
+                                  }))
+                                }
+                              />
+                            </div>
+                            <div>
+                              <label style={{ fontSize: 11.5, color: "#4B5563" }}>Lý do đưa vào chờ hủy</label>
+                              <select
+                                className="select"
+                                value={draft.reason}
+                                onChange={(e) =>
+                                  setConfirmHoldDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, reason: e.target.value as DisposalHoldReason },
+                                  }))
+                                }
+                              >
+                                {DISPOSAL_HOLD_REASONS.map((r) => (
+                                  <option key={r.key} value={r.key}>{r.label}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label style={{ fontSize: 11.5, color: "#4B5563" }}>Link ảnh minh chứng (tùy chọn)</label>
+                              <input
+                                className="input"
+                                value={draft.photo_url}
+                                onChange={(e) =>
+                                  setConfirmHoldDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, photo_url: e.target.value },
+                                  }))
+                                }
+                                placeholder="https://... (tùy chọn)"
+                              />
+                            </div>
+                            <div style={{ gridColumn: "1 / -1" }}>
+                              <label style={{ fontSize: 11.5, color: "#4B5563" }}>Ghi chú khúc dư (tùy chọn)</label>
+                              <input
+                                className="input"
+                                value={draft.note}
+                                onChange={(e) =>
+                                  setConfirmHoldDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, note: e.target.value },
+                                  }))
+                                }
+                                placeholder="VD: Khúc đầu cây sau khi cắt đơn khách"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-outline" onClick={() => setConfirmOutboundTarget(null)}>Hủy</button>
+              <button className="btn btn-primary" onClick={() => void submitConfirmOutboundModal()}>
+                Xác nhận xuất kho
+              </button>
             </div>
           </div>
         </div>

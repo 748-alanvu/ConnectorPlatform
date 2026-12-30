@@ -3,6 +3,7 @@ import { createErrorEnvelope } from "@connector-platform/contracts";
 import type { Pool } from "@connector-platform/database";
 import {
   ApproveUserSchema,
+  BatchDisposalHoldSchema,
   BINH_AN_TENANT_ID,
   BinhAnInventoryService,
   ConfirmOutboundSchema,
@@ -449,6 +450,41 @@ export function registerInventoryRoutes(
     }
     try {
       const created = await getService(request).createOddLotDisposalSlip(parseActor(request), parsed.data);
+      return reply.code(201).send({ data: created });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  // 4C. Khu chờ hủy (DISPOSAL_HOLD) Report & Batch 2-Step Disposal Slip
+  fastify.get("/v1/inventory/disposals/holds", async (request, reply) => {
+    try {
+      const q = (request.query as Record<string, string | undefined>) ?? {};
+      const data = await getService(request).getDisposalHoldReport(parseActor(request), {
+        from: q.from,
+        to: q.to,
+        status: q.status,
+      });
+      return reply.code(200).send({ data });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/disposals/holds/batch-slip", async (request, reply) => {
+    const parsed = BatchDisposalHoldSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope(
+          "VALIDATION_ERROR",
+          "Vui lòng chọn ít nhất 1 khúc chờ hủy để gộp duyệt xuất hủy.",
+          generateCorrelationId("inv"),
+          parsed.error.issues.map((i) => ({ field: i.path.join("."), issue: i.message })),
+        ),
+      );
+    }
+    try {
+      const created = await getService(request).createBatchDisposalSlipFromHolds(parseActor(request), parsed.data);
       return reply.code(201).send({ data: created });
     } catch (error) {
       return handleInventoryError(error, reply);

@@ -60,6 +60,7 @@ describe.skipIf(!DATABASE_URL)(
         await withTenantTransaction(pool, BINH_AN_TENANT_ID, async (client) => {
           await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
           if (createdDocIds.length) {
+            await client.query("DELETE FROM disposal_hold_lots WHERE source_outbound_id = ANY($1::uuid[]) OR disposal_document_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
             await client.query("DELETE FROM cost_recalc_jobs WHERE trigger_document_id = ANY($1::uuid[])", [createdDocIds]);
             await client.query("DELETE FROM stock_movements WHERE document_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
             await client.query("DELETE FROM inventory_documents WHERE id = ANY($1::uuid[])", [createdDocIds]);
@@ -226,6 +227,71 @@ describe.skipIf(!DATABASE_URL)(
       const oddProdAfter = await svc.getProductById(OWNER, oddProd.id);
       expect(oddProdAfter.on_hand_qty).toBe(1);
       expect(oddProdAfter.odd_lot_qty).toBe(0);
-    });
+
+      // 9. Opt-in DISPOSAL_HOLD on outbound confirmation + supports_odd_lot_disposal=false guard + batch 2-step approval on real PostgreSQL
+      const accProd = await svc.createProduct(OWNER, {
+        sku_code: `PK-HOLD-${suffix}`,
+        name: `Phụ kiện Test ${suffix}`,
+        item_type: "ACCESSORY",
+        unit: "cái",
+        default_cost: 20000,
+        on_hand_qty: 10,
+      });
+      createdProductIds.push(accProd.id);
+      expect(accProd.supports_odd_lot_disposal).toBe(false);
+
+      const accSlip = await svc.createOutboundSlip(OWNER, {
+        receiver_name: "KH Phụ kiện",
+        items: [{ product_id: accProd.id, qty: 2 }],
+      });
+      createdDocIds.push(accSlip.id);
+      await expect(
+        svc.confirmOutboundSlip(accSlip.id, OWNER, {
+          disposal_holds: [{ product_id: accProd.id, qty: 1, reason: "DEFECT" }],
+        }),
+      ).rejects.toThrow(/DISPOSAL_HOLD_NOT_SUPPORTED/);
+
+      // Opt-in hold on FABRIC prod (has 100m on hand)
+      const holdSlip = await svc.createOutboundSlip(OWNER, {
+        receiver_name: "KH Cắt Vải Hold",
+        items: [{ product_id: prod.id, qty: 5 }],
+      });
+      createdDocIds.push(holdSlip.id);
+      const holdConfirm = await svc.confirmOutboundSlip(holdSlip.id, OWNER, {
+        disposal_holds: [
+          {
+            product_id: prod.id,
+            qty: 0.85,
+            reason: "SHORT_END_LT_1M",
+            note: "Khúc cuối cây integration test",
+          },
+        ],
+      });
+      expect(holdConfirm.disposal_holds_created).toHaveLength(1);
+      const holdId = String(holdConfirm.disposal_holds_created![0]!.id);
+
+      const prodWithHold = await svc.getProductById(OWNER, prod.id);
+      expect(prodWithHold.damaged_qty).toBe(0.85);
+
+      const salesHoldRep = await svc.getDisposalHoldReport(SALES);
+      const salesLot = salesHoldRep.items.find((h) => h.id === holdId);
+      expect(salesLot?.qty).toBe(0.85);
+      expect("unit_cost" in (salesLot ?? {})).toBe(false);
+      expect("pending_hold_value" in salesHoldRep.summary).toBe(false);
+
+      const accHoldRep = await svc.getDisposalHoldReport(ACCOUNTANT);
+      expect(accHoldRep.items.find((h) => h.id === holdId)?.hold_value).toBeGreaterThan(0);
+
+      const batchSlip = await svc.createBatchDisposalSlipFromHolds(ACCOUNTANT, { hold_ids: [holdId] });
+      createdDocIds.push(batchSlip.document_id);
+      expect(batchSlip.lot_count).toBe(1);
+
+      await svc.confirmOutboundSlip(batchSlip.document_id, OWNER);
+      const prodAfterBatch = await svc.getProductById(OWNER, prod.id);
+      expect(prodAfterBatch.damaged_qty).toBe(0);
+
+      const finalHoldRep = await svc.getDisposalHoldReport(OWNER);
+      expect(finalHoldRep.items.find((h) => h.id === holdId)?.status).toBe("DISPOSED");
+    }, 60_000);
   },
 );

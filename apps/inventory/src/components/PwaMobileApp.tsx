@@ -3,12 +3,30 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type {
+  DisposalHoldInput,
+  DisposalHoldReason,
   InventoryDocumentRecord,
   OrderRecord,
   PublicProduct,
   RoleKey,
   StaffUser,
 } from "@connector-platform/inventory";
+
+interface PwaHoldDraft {
+  enabled: boolean;
+  qty: string;
+  label_code: string;
+  reason: DisposalHoldReason;
+  photo_url: string;
+}
+
+function suggestPwaHoldLabel(seq: number): string {
+  const d = new Date();
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `HUY-${yy}${mm}${dd}-${String(seq).padStart(3, "0")}`;
+}
 
 type PwaRole = "OWNER" | "WAREHOUSE_MANAGER" | "SALES";
 type TabId = "home" | "orders" | "slips" | "nxt" | "lookup";
@@ -38,6 +56,7 @@ export function PwaMobileApp() {
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [inbound, setInbound] = useState<InventoryDocumentRecord[]>([]);
   const [outbound, setOutbound] = useState<InventoryDocumentRecord[]>([]);
+  const [holdDrafts, setHoldDrafts] = useState<Record<string, PwaHoldDraft>>({});
   const [toast, setToast] = useState<string | null>(null);
 
   const [authChecked, setAuthChecked] = useState(false);
@@ -147,19 +166,58 @@ export function PwaMobileApp() {
     );
   }, [debouncedSku, products]);
 
+  const isPwaItemHoldEligible = (item: InventoryDocumentRecord["items"][number]): boolean => {
+    if (typeof item.supports_odd_lot_disposal === "boolean") return item.supports_odd_lot_disposal;
+    const prod = products.find((p) => p.id === item.product_id);
+    return Boolean(prod?.supports_odd_lot_disposal);
+  };
+
+  const getPwaHoldDraft = (itemId: string, seqHint: number): PwaHoldDraft =>
+    holdDrafts[itemId] ?? {
+      enabled: false,
+      qty: "",
+      label_code: suggestPwaHoldLabel(seqHint),
+      reason: "SHORT_END_LT_1M",
+      photo_url: "",
+    };
+
   const confirmSlip = async (kind: "IN" | "OUT", doc: InventoryDocumentRecord) => {
     const endpoint = kind === "IN" ? `/api/inventory/inbound/${doc.id}/confirm` : `/api/inventory/outbound/${doc.id}/confirm`;
+    const disposalHolds: DisposalHoldInput[] = [];
+    if (kind === "OUT" && !doc.is_disposal && doc.outbound_reason !== "DISPOSAL") {
+      for (const item of doc.items) {
+        if (!isPwaItemHoldEligible(item)) continue;
+        const draft = holdDrafts[item.id];
+        if (!draft?.enabled) continue;
+        const qtyNum = Number(draft.qty);
+        if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+          showToast(`Nhập số mét đo thực tế (> 0) cho khúc dư ${item.sku_code}.`);
+          return;
+        }
+        disposalHolds.push({
+          product_id: item.product_id,
+          qty: qtyNum,
+          label_code: draft.label_code.trim() || undefined,
+          reason: draft.reason,
+          photo_url: draft.photo_url.trim() || null,
+        });
+      }
+    }
     const res = await fetch(endpoint, {
       method: "POST",
       headers: buildHeaders(),
-      body: JSON.stringify({}),
+      body: JSON.stringify(kind === "OUT" ? { disposal_holds: disposalHolds } : {}),
     });
     const json = await res.json();
     if (!res.ok) {
       showToast(json.error?.message ?? "Không thể xác nhận phiếu.");
       return;
     }
-    showToast(`Đã xác nhận phiếu ${doc.document_no}`);
+    showToast(
+      disposalHolds.length > 0
+        ? `Đã xác nhận ${doc.document_no} & đưa ${disposalHolds.length} khúc dư vào khu chờ hủy.`
+        : `Đã xác nhận phiếu ${doc.document_no}`,
+    );
     await loadData();
   };
 
@@ -293,6 +351,87 @@ export function PwaMobileApp() {
               <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 3 }}>
                 {doc.ref_order_code ?? doc.supplier_code ?? "—"} • {doc.receiver_name ?? doc.supplier_name ?? "—"} • {doc.doc_date}
               </div>
+              {!confirmed && kind === "OUT" && !doc.is_disposal && doc.outbound_reason !== "DISPOSAL" && (
+                <>
+                  {doc.items.filter(isPwaItemHoldEligible).map((item, idx) => {
+                    const draft = getPwaHoldDraft(item.id, idx + 1);
+                    return (
+                      <div key={item.id} style={{ marginTop: 8, padding: 8, borderRadius: 8, background: draft.enabled ? "#FEFCE8" : "#F9FAFB", border: "1px solid #e5e7eb" }}>
+                        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "#7A1C24" }}>
+                          <input
+                            type="checkbox"
+                            checked={draft.enabled}
+                            onChange={(e) =>
+                              setHoldDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: { ...draft, enabled: e.target.checked },
+                              }))
+                            }
+                          />
+                          Có khúc dư đưa vào khu chờ hủy ({item.sku_code})
+                        </label>
+                        {draft.enabled && (
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 8 }}>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.01"
+                              className="input"
+                              placeholder="Số mét (> 0)"
+                              value={draft.qty}
+                              onChange={(e) =>
+                                setHoldDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...draft, qty: e.target.value },
+                                }))
+                              }
+                            />
+                            <input
+                              className="input"
+                              placeholder="Mã tem HUY-..."
+                              value={draft.label_code}
+                              onChange={(e) =>
+                                setHoldDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...draft, label_code: e.target.value },
+                                }))
+                              }
+                            />
+                            <select
+                              className="select"
+                              style={{ gridColumn: "1 / -1" }}
+                              value={draft.reason}
+                              onChange={(e) =>
+                                setHoldDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...draft, reason: e.target.value as DisposalHoldReason },
+                                }))
+                              }
+                            >
+                              <option value="SHORT_END_LT_1M">Khúc đầu/cuối &lt; 1m (SHORT_END_LT_1M)</option>
+                              <option value="ODD_CUT_1_3M">Khúc lẻ 1–3m (ODD_CUT_1_3M)</option>
+                              <option value="DEFECT">Lỗi vải / bẩn / rách (DEFECT)</option>
+                              <option value="OTHER">Lý do khác (OTHER)</option>
+                            </select>
+                            <input
+                              className="input"
+                              style={{ gridColumn: "1 / -1" }}
+                              placeholder="Link ảnh (tùy chọn)"
+                              value={draft.photo_url}
+                              onChange={(e) =>
+                                setHoldDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...draft, photo_url: e.target.value },
+                                }))
+                              }
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
               {!confirmed && (
                 <button className="btn btn-primary" style={{ width: "100%", marginTop: 8, minHeight: 44 }} onClick={() => confirmSlip(kind, doc)}>
                   {kind === "IN" ? "Xác nhận nhập kho" : "Xác nhận xuất kho / Cắt hàng"}

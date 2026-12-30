@@ -19,6 +19,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0009_inventory_seed_rbac_and_catalog",
       "0010_inventory_oauth_approval",
       "0011_inventory_floor_meter_and_disposal",
+      "0012_inventory_disposal_hold",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -66,6 +67,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "refunds",
       "inventory_audit_logs",
       "cost_recalc_jobs",
+      "disposal_hold_lots",
     ];
 
     for (const table of expectedTables) {
@@ -109,5 +111,11 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("FLOOR_METER");
     expect(combinedUp).toContain("rpc_get_odd_lot_disposal_suggestions");
     expect(combinedUp).toContain("rpc_get_disposal_summary");
+
+    // Binh An Opt-in Disposal Hold & supports_odd_lot_disposal checks (0012)
+    expect(combinedUp).toContain("supports_odd_lot_disposal");
+    expect(combinedUp).toContain("DISPOSAL_HOLD_NOT_SUPPORTED");
+    expect(combinedUp).toContain("rpc_create_batch_disposal_slip_from_holds");
+    expect(combinedUp).toContain("rpc_get_disposal_hold_report");
   });
 });

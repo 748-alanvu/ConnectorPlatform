@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   ApproveUserSchema,
+  BatchDisposalHoldSchema,
   BinhAnInventoryService,
   ConfirmOutboundSchema,
   CreateInboundSchema,
@@ -209,6 +210,16 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: await service.getOddLotDisposalOverview(actor) });
     }
 
+    if (resource === "disposals" && id === "holds") {
+      return NextResponse.json({
+        data: await service.getDisposalHoldReport(actor, {
+          from: sp.get("from") ?? undefined,
+          to: sp.get("to") ?? undefined,
+          status: sp.get("status") ?? undefined,
+        }),
+      });
+    }
+
     if (resource === "users") {
       return NextResponse.json({ data: await service.getRbacMetadata(actor) });
     }
@@ -348,6 +359,17 @@ export async function POST(req: NextRequest, context: RouteContext) {
         );
       }
       return NextResponse.json({ data: await service.createOddLotDisposalSlip(actor, parsed.data) }, { status: 201 });
+    }
+
+    if (resource === "disposals" && id === "holds" && sub === "batch-slip") {
+      const parsed = BatchDisposalHoldSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: "Vui lòng chọn ít nhất 1 khúc chờ hủy để gộp phiếu xuất hủy." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.createBatchDisposalSlipFromHolds(actor, parsed.data) }, { status: 201 });
     }
 
     if (resource === "users" && id && sub === "approve") {

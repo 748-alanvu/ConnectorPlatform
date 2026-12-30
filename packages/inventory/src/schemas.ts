@@ -40,6 +40,7 @@ export const CreateProductSchema = z.object({
     .optional()
     .default([]),
   attributes: z.record(z.unknown()).optional().default({}),
+  supports_odd_lot_disposal: z.boolean().optional(),
 });
 
 export const UpdateProductSchema = CreateProductSchema.partial().extend({
@@ -150,9 +151,32 @@ export const CreateOutboundSchema = z.object({
     .min(1),
 });
 
+export const DisposalHoldReasonSchema = z.enum([
+  "SHORT_END_LT_1M",
+  "ODD_CUT_1_3M",
+  "DEFECT",
+  "OTHER",
+]);
+
+export const DisposalHoldInputSchema = z.object({
+  product_id: z.string().trim().min(1),
+  qty: z.number().positive(),
+  label_code: z.string().trim().max(64).nullable().optional(),
+  reason: DisposalHoldReasonSchema.default("SHORT_END_LT_1M"),
+  photo_url: z.string().trim().max(1000).nullable().optional(),
+  note: z.string().trim().max(500).nullable().optional(),
+});
+
 export const ConfirmOutboundSchema = z.object({
   allow_overdraft: z.boolean().optional().default(false),
   override_reason: z.string().trim().max(500).nullable().optional(),
+  disposal_holds: z.array(DisposalHoldInputSchema).optional().default([]),
+});
+
+export const BatchDisposalHoldSchema = z.object({
+  hold_ids: z.array(z.string().trim().min(1)).min(1),
+  receiver_name: z.string().trim().min(1).max(150).optional(),
+  note: z.string().trim().max(500).nullable().optional(),
 });
 
 export const CreateUserSchema = z.object({
