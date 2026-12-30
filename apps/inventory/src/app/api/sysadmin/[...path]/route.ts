@@ -14,6 +14,11 @@ export async function POST(req: NextRequest, context: RouteContext) {
   return handleSysAdminApi(req, path, getInventoryService());
 }
 
+export async function PUT(req: NextRequest, context: RouteContext) {
+  const { path } = await context.params;
+  return handleSysAdminApi(req, path, getInventoryService());
+}
+
 export async function PATCH(req: NextRequest, context: RouteContext) {
   const { path } = await context.params;
   return handleSysAdminApi(req, path, getInventoryService());

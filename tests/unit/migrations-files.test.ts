@@ -22,6 +22,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0012_inventory_disposal_hold",
       "0013_inventory_eod_snapshot_and_retroactive_approval",
       "0014_inventory_sysadmin_auth",
+      "0015_inventory_custom_roles_admin_and_sysadmin_audit",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -137,5 +138,10 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("must_change_password");
     expect(combinedUp).toContain("scrypt$");
     expect(combinedUp).not.toContain("abcd@1234");
+
+    // Binh An Custom Roles, Default ADMIN & SysAdmin Audit Actor Tracking checks (0015)
+    expect(combinedUp).toContain("'ADMIN'");
+    expect(combinedUp).toContain("actor_type");
+    expect(combinedUp).toContain("idx_inv_audit_actor_type");
   });
 });

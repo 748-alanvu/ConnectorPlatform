@@ -1,9 +1,14 @@
-export type RoleKey =
+export type SystemRoleKey =
   | "OWNER"
+  | "ADMIN"
   | "ACCOUNTANT"
   | "WAREHOUSE_MANAGER"
   | "WAREHOUSE_STAFF"
   | "SALES";
+
+export type RoleKey = SystemRoleKey | (string & {});
+
+export type AuditActorType = "SYSADMIN" | "BUSINESS_USER" | "SYSTEM";
 
 export type PermissionCode =
   | "orders.view"
@@ -148,6 +153,8 @@ export interface ActorContext {
   permissions?: ReadonlySet<PermissionCode> | readonly PermissionCode[];
   sessionVersion?: number;
   ipAddress?: string;
+  isSysAdmin?: boolean;
+  sysAdminUsername?: string | null;
 }
 
 export interface StorageLocation {
@@ -424,6 +431,8 @@ export interface StaffUser {
 export interface AuditLogEntry {
   id: string;
   occurred_at: string;
+  occurred_at_vn?: string;
+  actor_type?: AuditActorType;
   user_id: string | null;
   user_role: RoleKey | string;
   ip_address?: string | null;
@@ -433,6 +442,21 @@ export interface AuditLogEntry {
   old_values: Record<string, unknown> | null;
   new_values: Record<string, unknown> | null;
   reason: string | null;
+}
+
+export interface CreateRoleInput {
+  role_code: string;
+  display_name_vi: string;
+  display_name_en?: string;
+  description?: string | null;
+  permissions: PermissionCode[];
+}
+
+export interface UpdateRoleInput {
+  display_name_vi?: string;
+  display_name_en?: string;
+  description?: string | null;
+  permissions?: PermissionCode[];
 }
 
 export interface SysConfigEntry {
@@ -454,6 +478,7 @@ export interface SysConfigUpdateInput {
 }
 
 export interface AuditLogFilter {
+  actor_type?: AuditActorType;
   action_type?: string;
   entity_table?: string;
   q?: string;
@@ -613,6 +638,10 @@ export type InventoryMutationEventType =
   | "user.session_revoked"
   | "sys_config.updated"
   | "sysadmin.password_changed"
+  | "sysadmin.readonly_access"
+  | "role.created"
+  | "role.updated"
+  | "role.deleted"
   | "rbac.updated";
 
 export interface CacheInvalidationEvent {

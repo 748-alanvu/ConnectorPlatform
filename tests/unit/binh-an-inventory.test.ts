@@ -353,9 +353,9 @@ describe("Xưởng Kho Bình An — Sprint 1 Dev Unit Tests (11/11 UT)", () => {
 });
 
 describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks", () => {
-  it("enforces exact 26 atomic permissions x 5 roles, width_cm variant uniqueness, raw_spec_label & storage_locations", () => {
+  it("enforces exact 26 atomic permissions x 6 default system roles (including ADMIN), width_cm variant uniqueness, raw_spec_label & storage_locations", () => {
     expect(RBAC_PERMISSIONS).toHaveLength(26);
-    expect(RBAC_ROLES).toHaveLength(5);
+    expect(RBAC_ROLES).toHaveLength(6);
 
     const svc = new BinhAnInventoryService();
     // Same sku_code BA01-3 with different width_cm (280 & 320) coexist cleanly

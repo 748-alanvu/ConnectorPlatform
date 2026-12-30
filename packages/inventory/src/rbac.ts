@@ -16,6 +16,9 @@ export interface RoleDefinition {
   key: RoleKey;
   labelVi: string;
   labelEn: string;
+  description?: string | null;
+  isSystem: boolean;
+  userCount?: number;
 }
 
 export interface PermissionDefinition {
@@ -27,11 +30,48 @@ export interface PermissionDefinition {
 }
 
 export const RBAC_ROLES: readonly RoleDefinition[] = [
-  { key: "OWNER", labelVi: "Chủ doanh nghiệp", labelEn: "Owner" },
-  { key: "ACCOUNTANT", labelVi: "Kế toán", labelEn: "Accountant" },
-  { key: "WAREHOUSE_MANAGER", labelVi: "Quản lý kho", labelEn: "Warehouse Manager" },
-  { key: "WAREHOUSE_STAFF", labelVi: "Nhân viên kho", labelEn: "Warehouse Staff" },
-  { key: "SALES", labelVi: "Nhân viên bán hàng", labelEn: "Sales" },
+  {
+    key: "OWNER",
+    labelVi: "Chủ doanh nghiệp",
+    labelEn: "Owner",
+    description: "Chủ doanh nghiệp — toàn quyền vận hành, báo cáo giá vốn và quản trị kho",
+    isSystem: true,
+  },
+  {
+    key: "ADMIN",
+    labelVi: "Quản trị viên (Admin)",
+    labelEn: "Admin",
+    description: "Quản trị vận hành kho & nhân sự (đủ 26 quyền nghiệp vụ, tách biệt với sysadmin)",
+    isSystem: true,
+  },
+  {
+    key: "ACCOUNTANT",
+    labelVi: "Kế toán",
+    labelEn: "Accountant",
+    description: "Kế toán — theo dõi giá vốn, báo cáo NXT, đối soát và xác nhận hoàn tiền",
+    isSystem: true,
+  },
+  {
+    key: "WAREHOUSE_MANAGER",
+    labelVi: "Quản lý kho",
+    labelEn: "Warehouse Manager",
+    description: "Quản lý kho — duyệt nhập/xuất, quản lý SKU, khu chờ hủy và giá vốn",
+    isSystem: true,
+  },
+  {
+    key: "WAREHOUSE_STAFF",
+    labelVi: "Nhân viên kho",
+    labelEn: "Warehouse Staff",
+    description: "Nhân viên kho — lập phiếu nhập/xuất và kiểm tra số lượng tồn (ẩn giá vốn)",
+    isSystem: true,
+  },
+  {
+    key: "SALES",
+    labelVi: "Nhân viên bán hàng",
+    labelEn: "Sales",
+    description: "Nhân viên bán hàng — tạo đơn, xuất phiếu tạm tính và tra cứu tồn (ẩn giá vốn)",
+    isSystem: true,
+  },
 ] as const;
 
 /**
@@ -71,8 +111,9 @@ export const RBAC_PERMISSIONS: readonly PermissionDefinition[] = [
   { code: "users.manage", group: "Hệ thống", descVi: "Cấp tài khoản, tạm khóa & gán vai trò", descEn: "Manage staff, lock/unlock & assign roles", sensitive: true },
 ] as const;
 
-export const DEFAULT_ROLE_PERMISSIONS: Record<RoleKey, readonly PermissionCode[]> = {
+export const DEFAULT_ROLE_PERMISSIONS: Record<string, readonly PermissionCode[]> = {
   OWNER: RBAC_PERMISSIONS.map((p) => p.code),
+  ADMIN: RBAC_PERMISSIONS.map((p) => p.code),
   ACCOUNTANT: [
     "orders.view",
     "orders.refund",
@@ -128,24 +169,25 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<RoleKey, readonly PermissionCode[]
   ],
 };
 
-export function createDefaultRolePermMap(): Record<RoleKey, Set<PermissionCode>> {
+export function createDefaultRolePermMap(): Record<string, Set<PermissionCode>> {
   return {
-    OWNER: new Set(DEFAULT_ROLE_PERMISSIONS.OWNER),
-    ACCOUNTANT: new Set(DEFAULT_ROLE_PERMISSIONS.ACCOUNTANT),
-    WAREHOUSE_MANAGER: new Set(DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_MANAGER),
-    WAREHOUSE_STAFF: new Set(DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_STAFF),
-    SALES: new Set(DEFAULT_ROLE_PERMISSIONS.SALES),
+    OWNER: new Set(DEFAULT_ROLE_PERMISSIONS.OWNER ?? []),
+    ADMIN: new Set(DEFAULT_ROLE_PERMISSIONS.ADMIN ?? []),
+    ACCOUNTANT: new Set(DEFAULT_ROLE_PERMISSIONS.ACCOUNTANT ?? []),
+    WAREHOUSE_MANAGER: new Set(DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_MANAGER ?? []),
+    WAREHOUSE_STAFF: new Set(DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_STAFF ?? []),
+    SALES: new Set(DEFAULT_ROLE_PERMISSIONS.SALES ?? []),
   };
 }
 
 export function resolvePermissionsForRole(
   role: RoleKey,
-  rolePermMap?: Record<RoleKey, Set<PermissionCode>>,
+  rolePermMap?: Record<string, Set<PermissionCode>>,
 ): Set<PermissionCode> {
   if (rolePermMap) {
-    return new Set(rolePermMap[role]);
+    return new Set(rolePermMap[role] ?? []);
   }
-  return new Set(DEFAULT_ROLE_PERMISSIONS[role]);
+  return new Set(DEFAULT_ROLE_PERMISSIONS[role] ?? []);
 }
 
 export function hasPermission(

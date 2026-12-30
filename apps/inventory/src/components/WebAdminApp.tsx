@@ -61,6 +61,7 @@ interface RbacMetadataPayload {
 
 const ROLE_OPTIONS: Array<{ key: RoleKey; vi: string; en: string }> = [
   { key: "OWNER", vi: "Chủ doanh nghiệp", en: "Owner" },
+  { key: "ADMIN", vi: "Quản trị viên (Admin)", en: "Admin" },
   { key: "ACCOUNTANT", vi: "Kế toán", en: "Accountant" },
   { key: "WAREHOUSE_MANAGER", vi: "Quản lý kho", en: "Warehouse Manager" },
   { key: "WAREHOUSE_STAFF", vi: "Nhân viên kho", en: "Warehouse Staff" },

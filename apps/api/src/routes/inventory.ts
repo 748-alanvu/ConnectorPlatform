@@ -13,6 +13,7 @@ import {
   CreateOutboundSchema,
   CreateProductSchema,
   CreateRetroactiveRequestSchema,
+  CreateRoleSchema,
   CreateUserSchema,
   ExecuteRefundSchema,
   InventoryError,
@@ -24,6 +25,7 @@ import {
   RoleKeySchema,
   RunEodJobSchema,
   UpdateProductSchema,
+  UpdateRoleSchema,
   UpdateSysConfigSchema,
   UpdateUserWarehouseSchema,
   type ActorContext,
@@ -773,6 +775,58 @@ export function registerInventoryRoutes(
         schedule: svc.getEodScheduleConfig(),
         read_only: true,
       });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/roles", async (request, reply) => {
+    const parsed = CreateRoleSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope(
+          "VALIDATION_ERROR",
+          parsed.error.issues[0]?.message ?? "Dữ liệu vai trò mới không hợp lệ.",
+          generateCorrelationId("inv"),
+        ),
+      );
+    }
+    try {
+      const created = await getService(request).createRole(parseActor(request), parsed.data);
+      return reply.code(201).send({ data: created });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.patch("/v1/inventory/roles/:roleKey", async (request, reply) => {
+    const { roleKey } = request.params as { roleKey: string };
+    const parsedRole = RoleKeySchema.safeParse(roleKey);
+    const parsedBody = UpdateRoleSchema.safeParse(request.body ?? {});
+    if (!parsedRole.success || !parsedBody.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Dữ liệu cập nhật vai trò không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const updated = await getService(request).updateRole(parseActor(request), parsedRole.data, parsedBody.data);
+      return reply.code(200).send({ data: updated });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.delete("/v1/inventory/roles/:roleKey", async (request, reply) => {
+    const { roleKey } = request.params as { roleKey: string };
+    const parsedRole = RoleKeySchema.safeParse(roleKey);
+    if (!parsedRole.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Mã vai trò không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const res = await getService(request).deleteRole(parseActor(request), parsedRole.data);
+      return reply.code(200).send({ data: res });
     } catch (error) {
       return handleInventoryError(error, reply);
     }

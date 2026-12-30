@@ -20,6 +20,7 @@ import {
   resolvePermissionsForRole,
   rlsCostColumnMasking,
   stateTransitionGuard,
+  type RoleDefinition,
 } from "./rbac.js";
 import { BINH_AN_WAREHOUSE_ID, createInitialSeedData } from "./seed-data.js";
 import {
@@ -32,8 +33,10 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
   redactBusinessDataFromAuditPayload,
+  resolveAuditActorType,
 } from "./sysadmin.js";
 import {
   DEFAULT_SYSADMIN_ID,
@@ -48,6 +51,7 @@ import {
   type AuditLogEntry,
   type AuditLogFilter,
   type ChangeSysAdminPasswordInput,
+  type CreateRoleInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -83,6 +87,7 @@ import {
   type SysConfigEntry,
   type SysConfigUpdateInput,
   type UnitConversion,
+  type UpdateRoleInput,
   type WarehouseSummary,
 } from "./types.js";
 
@@ -243,7 +248,8 @@ export class BinhAnInventoryService {
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private sysConfig = new Map<string, SysConfigEntry>();
   private sysAdminAccounts: Array<SysAdminAccountPublic & { password_hash: string }> = [];
-  private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
+  private customRoles: RoleDefinition[] = [];
+  private rolePermMap: Record<string, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
 
   constructor(options: { seed?: boolean } = { seed: true }) {
@@ -291,6 +297,7 @@ export class BinhAnInventoryService {
         updated_at: nowIso,
       },
     ];
+    this.customRoles = [];
     this.rolePermMap = createDefaultRolePermMap();
     this.cache.clearAll();
   }
@@ -376,11 +383,16 @@ export class BinhAnInventoryService {
     new_values?: Record<string, unknown> | null;
     reason?: string | null;
   }): AuditLogEntry {
+    const nowIso = new Date().toISOString();
+    const actorType = resolveAuditActorType(params.actor);
     const entry: AuditLogEntry = {
       id: randomUUID(),
-      occurred_at: new Date().toISOString(),
-      user_id: params.actor.userId,
-      user_role: params.actor.role,
+      occurred_at: nowIso,
+      occurred_at_vn: formatVietnamTimestamp(nowIso),
+      actor_type: actorType,
+      user_id: actorType === "SYSADMIN" ? null : params.actor.userId,
+      user_role: actorType === "SYSADMIN" ? "SYSADMIN" : params.actor.role,
+      ip_address: params.actor.ipAddress ?? null,
       action_type: params.action_type,
       entity_table: params.entity_table,
       entity_id: params.entity_id,
@@ -390,6 +402,45 @@ export class BinhAnInventoryService {
     };
     this.auditLogs.push(entry);
     return entry;
+  }
+
+  public recordSysAdminAccessLog(
+    actor: ActorContext,
+    input: {
+      action_type: string;
+      entity_table: string;
+      entity_id?: string;
+      target?: string | null;
+      filters?: Record<string, unknown> | null;
+      reason?: string | null;
+    },
+  ): AuditLogEntry {
+    const nowIso = new Date().toISOString();
+    const nowVn = formatVietnamTimestamp(nowIso);
+    const entry: AuditLogEntry = {
+      id: randomUUID(),
+      occurred_at: nowIso,
+      occurred_at_vn: nowVn,
+      actor_type: "SYSADMIN",
+      user_id: null,
+      user_role: "SYSADMIN",
+      ip_address: actor.ipAddress ?? null,
+      action_type: input.action_type,
+      entity_table: input.entity_table,
+      entity_id: input.entity_id ?? "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: {
+        actor_type: "SYSADMIN",
+        username: actor.sysAdminUsername ?? "sysadmin",
+        target: input.target ?? input.entity_table,
+        filters: input.filters ?? {},
+        ip_address: actor.ipAddress ?? null,
+        occurred_at_utc7: nowVn,
+      },
+      reason: input.reason ?? `SysAdmin truy cập xem ${input.entity_table} (Read-only)`,
+    };
+    this.auditLogs.push(entry);
+    return structuredClone(entry);
   }
 
   // ---------------------------------------------------------------------------
@@ -2479,29 +2530,223 @@ export class BinhAnInventoryService {
   }
 
   public getRbacMetadata(actor: ActorContext): {
-    roles: typeof RBAC_ROLES;
+    roles: RoleDefinition[];
     permissions: typeof RBAC_PERMISSIONS;
-    role_permissions: Record<RoleKey, PermissionCode[]>;
+    role_permissions: Record<string, PermissionCode[]>;
     users: StaffUser[];
     pending_users: StaffUser[];
     warehouses: WarehouseSummary[];
   } {
     this.assertPerm(actor, "users.manage");
     const allUsers = this.users.map((u) => structuredClone(u));
+    const countByRole = new Map<string, number>();
+    for (const u of allUsers) {
+      if (u.role) {
+        countByRole.set(u.role, (countByRole.get(u.role) ?? 0) + 1);
+      }
+    }
+    const allRoles: RoleDefinition[] = [...RBAC_ROLES, ...this.customRoles].map((r) => ({
+      ...r,
+      userCount: countByRole.get(r.key) ?? 0,
+    }));
+    const rolePermissions: Record<string, PermissionCode[]> = {};
+    for (const r of allRoles) {
+      rolePermissions[r.key] = Array.from(this.rolePermMap[r.key] ?? []);
+    }
     return {
-      roles: RBAC_ROLES,
+      roles: allRoles,
       permissions: RBAC_PERMISSIONS,
-      role_permissions: {
-        OWNER: Array.from(this.rolePermMap.OWNER),
-        ACCOUNTANT: Array.from(this.rolePermMap.ACCOUNTANT),
-        WAREHOUSE_MANAGER: Array.from(this.rolePermMap.WAREHOUSE_MANAGER),
-        WAREHOUSE_STAFF: Array.from(this.rolePermMap.WAREHOUSE_STAFF),
-        SALES: Array.from(this.rolePermMap.SALES),
-      },
+      role_permissions: rolePermissions,
       users: allUsers.filter((u) => u.status !== "PENDING_APPROVAL"),
       pending_users: allUsers.filter((u) => u.status === "PENDING_APPROVAL"),
       warehouses: this.listWarehouses(actor),
     };
+  }
+
+  public createRole(actor: ActorContext, input: CreateRoleInput): RoleDefinition & { permissions: PermissionCode[] } {
+    this.assertPerm(actor, "users.manage");
+    const code = input.role_code.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{1,49}$/.test(code) || code.toLowerCase() === "sysadmin") {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "Mã vai trò không hợp lệ (chỉ gồm A-Z, 0-9, _ và không được đặt là SYSADMIN).",
+        400,
+      );
+    }
+    const allRoles = [...RBAC_ROLES, ...this.customRoles];
+    if (allRoles.some((r) => r.key.toUpperCase() === code)) {
+      throw new InventoryError("ROLE_ALREADY_EXISTS", `Mã vai trò ${code} đã tồn tại.`, 409);
+    }
+
+    const validPermSet = new Set(RBAC_PERMISSIONS.map((p) => p.code));
+    const granted = Array.from(new Set(input.permissions)).filter((p) => validPermSet.has(p));
+
+    const def: RoleDefinition = {
+      key: code,
+      labelVi: input.display_name_vi.trim(),
+      labelEn: (input.display_name_en?.trim() || input.display_name_vi.trim()),
+      description: input.description?.trim() || null,
+      isSystem: false,
+      userCount: 0,
+    };
+    this.customRoles.push(def);
+    this.rolePermMap[code] = new Set(granted);
+
+    const now = new Date().toISOString();
+    this.recordAudit({
+      actor,
+      action_type: "ROLE_CREATED",
+      entity_table: "roles",
+      entity_id: code,
+      old_values: null,
+      new_values: {
+        role_code: code,
+        display_name_vi: def.labelVi,
+        description: def.description,
+        permissions: granted,
+      },
+      reason: `Tạo vai trò tùy chỉnh ${code}`,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.created",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users"],
+      version: Date.now(),
+      updated_at: now,
+    });
+
+    return { ...def, permissions: granted };
+  }
+
+  public updateRole(
+    actor: ActorContext,
+    roleCode: RoleKey,
+    input: UpdateRoleInput,
+  ): RoleDefinition & { permissions: PermissionCode[] } {
+    this.assertPerm(actor, "users.manage");
+    const code = roleCode.trim().toUpperCase();
+    const customIdx = this.customRoles.findIndex((r) => r.key === code);
+    const systemRole = RBAC_ROLES.find((r) => r.key === code);
+    if (customIdx === -1 && !systemRole) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò ${code}.`, 404);
+    }
+
+    const oldPerms = Array.from(this.rolePermMap[code] ?? []);
+    const validPermSet = new Set(RBAC_PERMISSIONS.map((p) => p.code));
+    let nextPerms = oldPerms;
+    if (input.permissions !== undefined) {
+      nextPerms = Array.from(new Set(input.permissions)).filter((p) => validPermSet.has(p));
+      if (code === "OWNER" && !nextPerms.includes("users.manage")) {
+        throw new InventoryError(
+          "OWNER_LOCKOUT_PREVENTED",
+          "Không thể gỡ quyền users.manage của vai trò Chủ doanh nghiệp.",
+          400,
+        );
+      }
+      this.rolePermMap[code] = new Set(nextPerms);
+    }
+
+    let updatedDef: RoleDefinition;
+    if (customIdx >= 0) {
+      const target = this.customRoles[customIdx]!;
+      if (input.display_name_vi?.trim()) target.labelVi = input.display_name_vi.trim();
+      if (input.display_name_en?.trim()) target.labelEn = input.display_name_en.trim();
+      if (input.description !== undefined) target.description = input.description?.trim() || null;
+      updatedDef = { ...target };
+    } else {
+      updatedDef = { ...systemRole! };
+    }
+
+    // Bump session_version for all users currently holding this role so changes take effect real-time
+    const now = new Date().toISOString();
+    let affectedUsers = 0;
+    for (const u of this.users) {
+      if (u.role === code) {
+        u.session_version += 1;
+        u.version += 1;
+        u.updated_at = now;
+        affectedUsers += 1;
+      }
+    }
+
+    this.recordAudit({
+      actor,
+      action_type: "ROLE_UPDATED",
+      entity_table: "roles",
+      entity_id: code,
+      old_values: { permissions: oldPerms },
+      new_values: {
+        role_code: code,
+        display_name_vi: updatedDef.labelVi,
+        description: updatedDef.description ?? null,
+        permissions: nextPerms,
+        affected_users_session_bumped: affectedUsers,
+      },
+      reason: `Cập nhật vai trò ${code}`,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.updated",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users", "nxt", "products", "orders", "inbound", "outbound"],
+      version: Date.now(),
+      updated_at: now,
+    });
+
+    return { ...updatedDef, permissions: nextPerms };
+  }
+
+  public deleteRole(actor: ActorContext, roleCode: RoleKey): { deleted: true; role_code: string } {
+    this.assertPerm(actor, "users.manage");
+    const code = roleCode.trim().toUpperCase();
+    if (RBAC_ROLES.some((r) => r.key === code)) {
+      throw new InventoryError(
+        "CANNOT_DELETE_SYSTEM_ROLE",
+        `Không thể xóa vai trò hệ thống mặc định (${code}).`,
+        400,
+      );
+    }
+    const idx = this.customRoles.findIndex((r) => r.key === code);
+    if (idx === -1) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò tùy chỉnh ${code}.`, 404);
+    }
+    const assignedUsers = this.users.filter((u) => u.role === code);
+    if (assignedUsers.length > 0) {
+      throw new InventoryError(
+        "ROLE_IN_USE",
+        `Không thể xóa vai trò ${code} vì đang có ${assignedUsers.length} tài khoản sử dụng.`,
+        409,
+      );
+    }
+
+    const [removed] = this.customRoles.splice(idx, 1);
+    const oldPerms = Array.from(this.rolePermMap[code] ?? []);
+    delete this.rolePermMap[code];
+
+    const now = new Date().toISOString();
+    this.recordAudit({
+      actor,
+      action_type: "ROLE_DELETED",
+      entity_table: "roles",
+      entity_id: code,
+      old_values: { role_code: code, display_name_vi: removed?.labelVi, permissions: oldPerms },
+      new_values: null,
+      reason: `Xóa vai trò tùy chỉnh ${code}`,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.deleted",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users"],
+      version: Date.now(),
+      updated_at: now,
+    });
+
+    return { deleted: true, role_code: code };
   }
 
   public createUser(
@@ -2760,15 +3005,17 @@ export class BinhAnInventoryService {
     this.assertPerm(actor, "users.manage");
     const limit = Math.min(Math.max(Number(filter.limit ?? 100) || 100, 1), 500);
     const q = (filter.q ?? "").trim().toLowerCase();
-    const redact = filter.redact_business_data !== false;
+    const redact = filter.redact_business_data === true;
 
     return [...this.auditLogs]
       .sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
       .filter((log) => {
+        const effActorType = log.actor_type ?? (log.user_role === "SYSADMIN" ? "SYSADMIN" : "BUSINESS_USER");
+        if (filter.actor_type && effActorType !== filter.actor_type) return false;
         if (filter.action_type && log.action_type !== filter.action_type) return false;
         if (filter.entity_table && log.entity_table !== filter.entity_table) return false;
         if (q) {
-          const hay = `${log.action_type} ${log.entity_table} ${log.entity_id} ${log.user_role} ${log.reason ?? ""}`.toLowerCase();
+          const hay = `${effActorType} ${log.action_type} ${log.entity_table} ${log.entity_id} ${log.user_role} ${log.ip_address ?? ""} ${log.reason ?? ""}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -2776,6 +3023,8 @@ export class BinhAnInventoryService {
       .slice(0, limit)
       .map((log) => {
         const cloned = structuredClone(log);
+        cloned.actor_type = cloned.actor_type ?? (cloned.user_role === "SYSADMIN" ? "SYSADMIN" : "BUSINESS_USER");
+        cloned.occurred_at_vn = cloned.occurred_at_vn ?? formatVietnamTimestamp(cloned.occurred_at);
         if (redact) {
           cloned.old_values = redactBusinessDataFromAuditPayload(cloned.old_values);
           cloned.new_values = redactBusinessDataFromAuditPayload(cloned.new_values);
@@ -2784,7 +3033,11 @@ export class BinhAnInventoryService {
       });
   }
 
-  public authenticateSysAdmin(username: string, password: string): SysAdminAccountPublic {
+  public authenticateSysAdmin(
+    username: string,
+    password: string,
+    ipAddress?: string | null,
+  ): SysAdminAccountPublic {
     const cleanUser = username.trim().toLowerCase();
     const account = this.sysAdminAccounts.find((a) => a.username.toLowerCase() === cleanUser);
     if (!account || !verifySysAdminPassword(password, account.password_hash)) {
@@ -2798,19 +3051,29 @@ export class BinhAnInventoryService {
       throw new InventoryError("ACCOUNT_SUSPENDED", "Tài khoản SysAdmin đang bị tạm khóa.", 403);
     }
     const nowIso = new Date().toISOString();
+    const nowVn = formatVietnamTimestamp(nowIso);
     account.last_login_at = nowIso;
     account.updated_at = nowIso;
 
     this.auditLogs.push({
       id: randomUUID(),
       occurred_at: nowIso,
+      occurred_at_vn: nowVn,
+      actor_type: "SYSADMIN",
       user_id: null,
       user_role: "SYSADMIN",
+      ip_address: ipAddress ?? null,
       action_type: "SYSADMIN_LOGIN",
       entity_table: "inventory_sysadmin_accounts",
       entity_id: account.id,
       old_values: null,
-      new_values: { username: account.username, session_version: account.session_version },
+      new_values: {
+        actor_type: "SYSADMIN",
+        username: account.username,
+        session_version: account.session_version,
+        ip_address: ipAddress ?? null,
+        occurred_at_utc7: nowVn,
+      },
       reason: "Đăng nhập cổng quản trị /sysadmin",
     });
 
@@ -2828,6 +3091,7 @@ export class BinhAnInventoryService {
   public changeSysAdminPassword(
     sysadminId: string,
     input: ChangeSysAdminPasswordInput,
+    ipAddress?: string | null,
   ): SysAdminAccountPublic {
     const account = this.sysAdminAccounts.find((a) => a.id === sysadminId);
     if (!account || account.status !== "ACTIVE") {
@@ -2860,16 +3124,26 @@ export class BinhAnInventoryService {
     account.password_changed_at = nowIso;
     account.updated_at = nowIso;
 
+    const nowVn = formatVietnamTimestamp(nowIso);
     this.auditLogs.push({
       id: randomUUID(),
       occurred_at: nowIso,
+      occurred_at_vn: nowVn,
+      actor_type: "SYSADMIN",
       user_id: null,
       user_role: "SYSADMIN",
+      ip_address: ipAddress ?? null,
       action_type: "SYSADMIN_PASSWORD_CHANGED",
       entity_table: "inventory_sysadmin_accounts",
       entity_id: account.id,
       old_values: { must_change_password: prevMustChange, session_version: prevSessionVer },
-      new_values: { must_change_password: false, session_version: account.session_version },
+      new_values: {
+        actor_type: "SYSADMIN",
+        must_change_password: false,
+        session_version: account.session_version,
+        ip_address: ipAddress ?? null,
+        occurred_at_utc7: nowVn,
+      },
       reason: "Đổi mật khẩu tài khoản quản trị /sysadmin",
     });
 
@@ -2901,18 +3175,34 @@ export class BinhAnInventoryService {
       );
     }
     const set = this.rolePermMap[role];
+    if (!set) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò ${role}.`, 404);
+    }
+    const hadPerm = set.has(permCode);
     if (granted) set.add(permCode);
     else set.delete(permCode);
 
     // Bump session_version for every user currently holding that role so changes take effect real-time
     const now = new Date().toISOString();
+    let affectedUsers = 0;
     for (const u of this.users) {
       if (u.role === role) {
         u.session_version += 1;
         u.version += 1;
         u.updated_at = now;
+        affectedUsers += 1;
       }
     }
+
+    this.recordAudit({
+      actor,
+      action_type: "ROLE_PERMISSION_TOGGLED",
+      entity_table: "role_permissions",
+      entity_id: role,
+      old_values: { role, permission_code: permCode, granted: hadPerm },
+      new_values: { role, permission_code: permCode, granted, affected_users_session_bumped: affectedUsers },
+      reason: `${granted ? "Cấp" : "Gỡ"} quyền ${permCode} cho vai trò ${role}`,
+    });
 
     this.cache.invalidateOnMutation({
       type: "rbac.updated",

@@ -14,7 +14,7 @@ import {
   roundMoney,
   roundQty,
 } from "./costing.js";
-import { RBAC_PERMISSIONS, RBAC_ROLES } from "./rbac.js";
+import { RBAC_PERMISSIONS, type RoleDefinition } from "./rbac.js";
 import {
   dispatchRetroactiveApprovalEmail,
   EOD_JOB_SCHEDULE,
@@ -23,8 +23,10 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
   redactBusinessDataFromAuditPayload,
+  resolveAuditActorType,
 } from "./sysadmin.js";
 import {
   hashSysAdminPassword,
@@ -44,6 +46,7 @@ import {
   type AuditLogEntry,
   type AuditLogFilter,
   type ChangeSysAdminPasswordInput,
+  type CreateRoleInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -75,6 +78,7 @@ import {
   type SysAdminAccountPublic,
   type SysConfigEntry,
   type SysConfigUpdateInput,
+  type UpdateRoleInput,
   type UserStatus,
   type WarehouseSummary,
 } from "./types.js";
@@ -1860,31 +1864,45 @@ export class PgBinhAnInventoryService {
   }
 
   public async getRbacMetadata(actor: ActorContext): Promise<{
-    roles: typeof RBAC_ROLES;
+    roles: RoleDefinition[];
     permissions: typeof RBAC_PERMISSIONS;
-    role_permissions: Record<RoleKey, PermissionCode[]>;
+    role_permissions: Record<string, PermissionCode[]>;
     users: StaffUser[];
     pending_users: StaffUser[];
     warehouses: WarehouseSummary[];
   }> {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "users.manage");
-      const rpRes = await client.query<{ role_code: RoleKey; permission_code: PermissionCode }>(
+      const rolesRes = await client.query<{
+        id: string;
+        code: string;
+        display_name_vi: string;
+        display_name_en: string;
+        description: string | null;
+        is_system: boolean;
+        user_count: string;
+      }>(
+        `SELECT r.id, r.code, r.display_name_vi, r.display_name_en, r.description, r.is_system,
+                COUNT(u.id)::text AS user_count
+         FROM roles r
+         LEFT JOIN inventory_users u ON u.role_id = r.id
+         GROUP BY r.id
+         ORDER BY r.is_system DESC, r.created_at ASC, r.code ASC`,
+      );
+      const rpRes = await client.query<{ role_code: string; permission_code: PermissionCode }>(
         `SELECT r.code AS role_code, rp.permission_code
          FROM roles r
          LEFT JOIN role_permissions rp ON rp.role_id = r.id
          ORDER BY r.code, rp.permission_code`,
       );
-      const rolePerm: Record<RoleKey, PermissionCode[]> = {
-        OWNER: [],
-        ACCOUNTANT: [],
-        WAREHOUSE_MANAGER: [],
-        WAREHOUSE_STAFF: [],
-        SALES: [],
-      };
+      const rolePerm: Record<string, PermissionCode[]> = {};
+      for (const r of rolesRes.rows) {
+        rolePerm[r.code] = [];
+      }
       for (const row of rpRes.rows) {
-        if (row.permission_code && row.role_code in rolePerm) {
-          rolePerm[row.role_code].push(row.permission_code);
+        if (row.permission_code) {
+          if (!rolePerm[row.role_code]) rolePerm[row.role_code] = [];
+          rolePerm[row.role_code]!.push(row.permission_code);
         }
       }
       const userRes = await client.query<Record<string, unknown>>(
@@ -1899,8 +1917,16 @@ export class PgBinhAnInventoryService {
         `SELECT id, code, name, is_default FROM warehouses WHERE is_active = TRUE ORDER BY is_default DESC, code ASC`,
       );
       const allUsers = userRes.rows.map((u) => this.mapUserRow(u));
+      const roles: RoleDefinition[] = rolesRes.rows.map((r) => ({
+        key: r.code,
+        labelVi: r.display_name_vi,
+        labelEn: r.display_name_en,
+        description: r.description ?? null,
+        isSystem: Boolean(r.is_system),
+        userCount: Number(r.user_count ?? 0),
+      }));
       return {
-        roles: RBAC_ROLES,
+        roles,
         permissions: RBAC_PERMISSIONS,
         role_permissions: rolePerm,
         users: allUsers.filter((u) => u.status !== "PENDING_APPROVAL"),
@@ -1908,6 +1934,331 @@ export class PgBinhAnInventoryService {
         warehouses: whRes.rows,
       };
     });
+  }
+
+  public async createRole(
+    actor: ActorContext,
+    input: CreateRoleInput,
+  ): Promise<RoleDefinition & { permissions: PermissionCode[] }> {
+    const code = input.role_code.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{1,49}$/.test(code) || code.toLowerCase() === "sysadmin") {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "Mã vai trò không hợp lệ (chỉ gồm A-Z, 0-9, _ và không được đặt là SYSADMIN).",
+        400,
+      );
+    }
+    const validPermSet = new Set(RBAC_PERMISSIONS.map((p) => p.code));
+    const granted = Array.from(new Set(input.permissions)).filter((p) => validPermSet.has(p));
+
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const dup = await client.query(`SELECT id FROM roles WHERE code = $1`, [code]);
+      if (dup.rows.length > 0) {
+        throw new InventoryError("ROLE_ALREADY_EXISTS", `Mã vai trò ${code} đã tồn tại.`, 409);
+      }
+      const rRes = await client.query<{ id: string }>(
+        `INSERT INTO roles (tenant_id, code, display_name_vi, display_name_en, description, is_system)
+         VALUES ($1::uuid, $2::varchar, $3::varchar, $4::varchar, $5::text, FALSE)
+         RETURNING id`,
+        [
+          this.tenantId,
+          code,
+          input.display_name_vi.trim(),
+          input.display_name_en?.trim() || input.display_name_vi.trim(),
+          input.description?.trim() || null,
+        ],
+      );
+      const roleId = rRes.rows[0]!.id;
+      for (const perm of granted) {
+        await client.query(
+          `INSERT INTO role_permissions (tenant_id, role_id, permission_code) VALUES ($1::uuid, $2::uuid, $3::varchar) ON CONFLICT DO NOTHING`,
+          [this.tenantId, roleId, perm],
+        );
+      }
+
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = actorType === "SYSADMIN" ? null : (UUID_RE.test(actor.userId) ? actor.userId : null);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'ROLE_CREATED', 'roles', $6::uuid, NULL, $7::jsonb, $8::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          roleId,
+          JSON.stringify({
+            role_code: code,
+            display_name_vi: input.display_name_vi.trim(),
+            description: input.description?.trim() || null,
+            permissions: granted,
+          }),
+          `Tạo vai trò tùy chỉnh ${code}`,
+        ],
+      );
+
+      return {
+        key: code,
+        labelVi: input.display_name_vi.trim(),
+        labelEn: input.display_name_en?.trim() || input.display_name_vi.trim(),
+        description: input.description?.trim() || null,
+        isSystem: false,
+        userCount: 0,
+        permissions: granted,
+      };
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.created",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return created;
+  }
+
+  public async updateRole(
+    actor: ActorContext,
+    roleCode: RoleKey,
+    input: UpdateRoleInput,
+  ): Promise<RoleDefinition & { permissions: PermissionCode[] }> {
+    const code = roleCode.trim().toUpperCase();
+    const validPermSet = new Set(RBAC_PERMISSIONS.map((p) => p.code));
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rRes = await client.query<{
+        id: string;
+        code: string;
+        display_name_vi: string;
+        display_name_en: string;
+        description: string | null;
+        is_system: boolean;
+      }>(`SELECT id, code, display_name_vi, display_name_en, description, is_system FROM roles WHERE code = $1 FOR UPDATE`, [code]);
+      const roleRow = rRes.rows[0];
+      if (!roleRow) throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò ${code}.`, 404);
+
+      const oldPermsRes = await client.query<{ permission_code: PermissionCode }>(
+        `SELECT permission_code FROM role_permissions WHERE role_id = $1 ORDER BY permission_code`,
+        [roleRow.id],
+      );
+      const oldPerms = oldPermsRes.rows.map((r) => r.permission_code);
+
+      if (!roleRow.is_system) {
+        await client.query(
+          `UPDATE roles
+           SET display_name_vi = COALESCE($2, display_name_vi),
+               display_name_en = COALESCE($3, display_name_en),
+               description = COALESCE($4, description),
+               updated_at = NOW()
+           WHERE id = $1::uuid`,
+          [
+            roleRow.id,
+            input.display_name_vi?.trim() ?? null,
+            input.display_name_en?.trim() ?? null,
+            input.description !== undefined ? (input.description?.trim() || null) : roleRow.description,
+          ],
+        );
+      }
+
+      let nextPerms = oldPerms;
+      if (input.permissions !== undefined) {
+        nextPerms = Array.from(new Set(input.permissions)).filter((p) => validPermSet.has(p));
+        if (code === "OWNER" && !nextPerms.includes("users.manage")) {
+          throw new InventoryError("OWNER_LOCKOUT_PREVENTED", "Không thể gỡ quyền users.manage của OWNER.", 400);
+        }
+        await client.query(`DELETE FROM role_permissions WHERE role_id = $1`, [roleRow.id]);
+        for (const perm of nextPerms) {
+          await client.query(
+            `INSERT INTO role_permissions (tenant_id, role_id, permission_code) VALUES ($1::uuid, $2::uuid, $3::varchar) ON CONFLICT DO NOTHING`,
+            [this.tenantId, roleRow.id, perm],
+          );
+        }
+      }
+
+      const bumpRes = await client.query(
+        `UPDATE inventory_users SET session_version = session_version + 1, updated_at = NOW() WHERE role_id = $1`,
+        [roleRow.id],
+      );
+
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = actorType === "SYSADMIN" ? null : (UUID_RE.test(actor.userId) ? actor.userId : null);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'ROLE_UPDATED', 'roles', $6::uuid, $7::jsonb, $8::jsonb, $9::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          roleRow.id,
+          JSON.stringify({ permissions: oldPerms }),
+          JSON.stringify({
+            role_code: code,
+            permissions: nextPerms,
+            affected_users_session_bumped: bumpRes.rowCount ?? 0,
+          }),
+          `Cập nhật vai trò ${code}`,
+        ],
+      );
+
+      return {
+        key: code,
+        labelVi: !roleRow.is_system && input.display_name_vi?.trim() ? input.display_name_vi.trim() : roleRow.display_name_vi,
+        labelEn: !roleRow.is_system && input.display_name_en?.trim() ? input.display_name_en.trim() : roleRow.display_name_en,
+        description: !roleRow.is_system && input.description !== undefined ? (input.description?.trim() || null) : roleRow.description,
+        isSystem: Boolean(roleRow.is_system),
+        permissions: nextPerms,
+      };
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.updated",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users", "nxt", "products", "orders", "inbound", "outbound"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return updated;
+  }
+
+  public async deleteRole(actor: ActorContext, roleCode: RoleKey): Promise<{ deleted: true; role_code: string }> {
+    const code = roleCode.trim().toUpperCase();
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const rRes = await client.query<{ id: string; display_name_vi: string; is_system: boolean }>(
+        `SELECT id, display_name_vi, is_system FROM roles WHERE code = $1 FOR UPDATE`,
+        [code],
+      );
+      const roleRow = rRes.rows[0];
+      if (!roleRow) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy vai trò ${code}.`, 404);
+      }
+      if (roleRow.is_system) {
+        throw new InventoryError(
+          "CANNOT_DELETE_SYSTEM_ROLE",
+          `Không thể xóa vai trò hệ thống mặc định (${code}).`,
+          400,
+        );
+      }
+      const inUseRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM inventory_users WHERE role_id = $1`,
+        [roleRow.id],
+      );
+      const inUse = Number(inUseRes.rows[0]?.cnt ?? 0);
+      if (inUse > 0) {
+        throw new InventoryError(
+          "ROLE_IN_USE",
+          `Không thể xóa vai trò ${code} vì đang có ${inUse} tài khoản sử dụng.`,
+          409,
+        );
+      }
+
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = actorType === "SYSADMIN" ? null : (UUID_RE.test(actor.userId) ? actor.userId : null);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'ROLE_DELETED', 'roles', $6::uuid, $7::jsonb, NULL, $8::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          roleRow.id,
+          JSON.stringify({ role_code: code, display_name_vi: roleRow.display_name_vi }),
+          `Xóa vai trò tùy chỉnh ${code}`,
+        ],
+      );
+
+      await client.query(`DELETE FROM role_permissions WHERE role_id = $1`, [roleRow.id]);
+      await client.query(`DELETE FROM roles WHERE id = $1`, [roleRow.id]);
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "role.deleted",
+      entityId: code,
+      entityKey: `rbac:${code}`,
+      prefixes: ["rbac", "users"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return { deleted: true, role_code: code };
+  }
+
+  public async recordSysAdminAccessLog(
+    actor: ActorContext,
+    input: {
+      action_type: string;
+      entity_table: string;
+      entity_id?: string;
+      target?: string | null;
+      filters?: Record<string, unknown> | null;
+      reason?: string | null;
+    },
+  ): Promise<AuditLogEntry> {
+    const nowIso = new Date().toISOString();
+    const nowVn = formatVietnamTimestamp(nowIso);
+    const entityUuid = input.entity_id && UUID_RE.test(input.entity_id) ? input.entity_id : this.tenantId;
+    const payload = {
+      actor_type: "SYSADMIN",
+      username: actor.sysAdminUsername ?? "sysadmin",
+      target: input.target ?? input.entity_table,
+      filters: input.filters ?? {},
+      ip_address: actor.ipAddress ?? null,
+      occurred_at_utc7: nowVn,
+    };
+    const reason = input.reason ?? `SysAdmin truy cập xem ${input.entity_table} (Read-only)`;
+
+    const insertedId = await withInventoryActorTransaction(
+      this.makeCtx({ userId: "sysadmin", role: "OWNER" }),
+      async (client) => {
+        const res = await client.query<{ id: string }>(
+          `INSERT INTO inventory_audit_logs (
+             tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
+             old_values, new_values, reason
+           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN', $2::varchar, $3::varchar, $4::varchar, $5::uuid, NULL, $6::jsonb, $7::text)
+           RETURNING id`,
+          [
+            this.tenantId,
+            actor.ipAddress ?? null,
+            input.action_type,
+            input.entity_table,
+            entityUuid,
+            JSON.stringify(payload),
+            reason,
+          ],
+        );
+        return res.rows[0]!.id;
+      },
+    );
+
+    return {
+      id: insertedId,
+      occurred_at: nowIso,
+      occurred_at_vn: nowVn,
+      actor_type: "SYSADMIN",
+      user_id: null,
+      user_role: "SYSADMIN",
+      ip_address: actor.ipAddress ?? null,
+      action_type: input.action_type,
+      entity_table: input.entity_table,
+      entity_id: entityUuid,
+      old_values: null,
+      new_values: payload,
+      reason,
+    };
   }
 
   public async createUser(
@@ -2079,15 +2430,19 @@ export class PgBinhAnInventoryService {
         [userId],
       );
       const mapped = this.mapUserRow(uRes.rows[0]!);
+      const actorType = resolveAuditActorType(actor);
+      const effectiveUuid = actorType === "SYSADMIN" ? null : actorUuid;
       await client.query(
         `INSERT INTO inventory_audit_logs (
-           tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
            old_values, new_values, reason
-         ) VALUES ($1::uuid, $2::uuid, $3::varchar, 'USER_SESSION_REVOKED', 'inventory_users', $4::uuid, $5::jsonb, $6::jsonb, $7::text)`,
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'USER_SESSION_REVOKED', 'inventory_users', $6::uuid, $7::jsonb, $8::jsonb, $9::text)`,
         [
           this.tenantId,
-          actorUuid,
-          actor.role,
+          effectiveUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
           userId,
           JSON.stringify({ session_version: Number(prev.session_version), status: prev.status }),
           JSON.stringify({ session_version: mapped.session_version, status: mapped.status }),
@@ -2175,15 +2530,19 @@ export class PgBinhAnInventoryService {
       }
 
       const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const actorType = resolveAuditActorType(actor);
+      const effectiveUuid = actorType === "SYSADMIN" ? null : actorUuid;
       await client.query(
         `INSERT INTO inventory_audit_logs (
-           tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
            old_values, new_values, reason
-         ) VALUES ($1::uuid, $2::uuid, $3::varchar, 'UPDATE_SYS_CONFIG', 'sys_config', $1::uuid, $4::jsonb, $5::jsonb, $6::text)`,
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'UPDATE_SYS_CONFIG', 'sys_config', $1::uuid, $6::jsonb, $7::jsonb, $8::text)`,
         [
           this.tenantId,
-          actorUuid,
-          actor.role,
+          effectiveUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
           JSON.stringify(oldValues),
           JSON.stringify(newValues),
           input.reason?.trim() || "Cập nhật tham số hệ thống sys_config",
@@ -2226,10 +2585,14 @@ export class PgBinhAnInventoryService {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "users.manage");
       const limit = Math.min(Math.max(Number(filter.limit ?? 100) || 100, 1), 500);
-      const redact = filter.redact_business_data !== false;
+      const redact = filter.redact_business_data === true;
       const params: unknown[] = [];
       const clauses: string[] = [];
 
+      if (filter.actor_type) {
+        params.push(filter.actor_type);
+        clauses.push(`actor_type = $${params.length}`);
+      }
       if (filter.action_type?.trim()) {
         params.push(filter.action_type.trim());
         clauses.push(`action_type = $${params.length}`);
@@ -2242,14 +2605,14 @@ export class PgBinhAnInventoryService {
         params.push(`%${filter.q.trim()}%`);
         const idx = params.length;
         clauses.push(
-          `(action_type ILIKE $${idx} OR entity_table ILIKE $${idx} OR COALESCE(user_role, '') ILIKE $${idx} OR COALESCE(reason, '') ILIKE $${idx} OR entity_id::text ILIKE $${idx})`,
+          `(action_type ILIKE $${idx} OR entity_table ILIKE $${idx} OR COALESCE(user_role, '') ILIKE $${idx} OR COALESCE(actor_type, '') ILIKE $${idx} OR COALESCE(ip_address, '') ILIKE $${idx} OR COALESCE(reason, '') ILIKE $${idx} OR entity_id::text ILIKE $${idx})`,
         );
       }
 
       params.push(limit);
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       const res = await client.query<Record<string, unknown>>(
-        `SELECT id, occurred_at, user_id, user_role, ip_address, action_type, entity_table, entity_id,
+        `SELECT id, occurred_at, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
                 old_values, new_values, reason
          FROM inventory_audit_logs
          ${where}
@@ -2261,11 +2624,16 @@ export class PgBinhAnInventoryService {
       return res.rows.map((r) => {
         const rawOld = (r.old_values as Record<string, unknown> | null) ?? null;
         const rawNew = (r.new_values as Record<string, unknown> | null) ?? null;
+        const occurredIso = new Date(String(r.occurred_at)).toISOString();
+        const roleStr = String(r.user_role ?? "SYSTEM");
+        const actorType = (r.actor_type as AuditLogEntry["actor_type"]) ?? (roleStr === "SYSADMIN" ? "SYSADMIN" : "BUSINESS_USER");
         return {
           id: String(r.id),
-          occurred_at: new Date(String(r.occurred_at)).toISOString(),
+          occurred_at: occurredIso,
+          occurred_at_vn: formatVietnamTimestamp(occurredIso),
+          actor_type: actorType,
           user_id: (r.user_id as string | null) ?? null,
-          user_role: String(r.user_role ?? "SYSTEM"),
+          user_role: roleStr,
           ip_address: (r.ip_address as string | null) ?? null,
           action_type: String(r.action_type),
           entity_table: String(r.entity_table),
@@ -2292,7 +2660,11 @@ export class PgBinhAnInventoryService {
     };
   }
 
-  public async authenticateSysAdmin(username: string, password: string): Promise<SysAdminAccountPublic> {
+  public async authenticateSysAdmin(
+    username: string,
+    password: string,
+    ipAddress?: string | null,
+  ): Promise<SysAdminAccountPublic> {
     const cleanUser = username.trim().toLowerCase();
     try {
       return await withTenantTransaction(
@@ -2327,10 +2699,23 @@ export class PgBinhAnInventoryService {
                        session_version, last_login_at, password_changed_at, updated_at`,
             [row.id],
           );
-          return this.mapSysAdminAccountRow(upd.rows[0]!);
+          const mapped = this.mapSysAdminAccountRow(upd.rows[0]!);
+          return mapped;
         },
         { enforceAppRole: this.enforceAppRole },
-      );
+      ).then(async (mapped) => {
+        await this.recordSysAdminAccessLog(
+          { userId: "sysadmin", role: "OWNER", isSysAdmin: true, sysAdminUsername: mapped.username, ipAddress: ipAddress ?? undefined },
+          {
+            action_type: "SYSADMIN_LOGIN",
+            entity_table: "inventory_sysadmin_accounts",
+            entity_id: mapped.id,
+            target: mapped.username,
+            reason: "Đăng nhập cổng quản trị /sysadmin",
+          },
+        );
+        return mapped;
+      });
     } catch (error) {
       mapPgError(error);
     }
@@ -2364,6 +2749,7 @@ export class PgBinhAnInventoryService {
   public async changeSysAdminPassword(
     sysadminId: string,
     input: ChangeSysAdminPasswordInput,
+    ipAddress?: string | null,
   ): Promise<SysAdminAccountPublic> {
     if (!UUID_RE.test(sysadminId)) {
       throw new InventoryError("UNAUTHORIZED", "Phiên SysAdmin không hợp lệ.", 401);
@@ -2417,11 +2803,12 @@ export class PgBinhAnInventoryService {
 
         await client.query(
           `INSERT INTO inventory_audit_logs (
-             tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+             tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
              old_values, new_values, reason
-           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN_PASSWORD_CHANGED', 'inventory_sysadmin_accounts', $2::uuid, $3::jsonb, $4::jsonb, $5::text)`,
+           ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN', $2::varchar, 'SYSADMIN_PASSWORD_CHANGED', 'inventory_sysadmin_accounts', $3::uuid, $4::jsonb, $5::jsonb, $6::text)`,
           [
             this.tenantId,
+            ipAddress ?? null,
             mapped.id,
             JSON.stringify({
               must_change_password: Boolean(cur.must_change_password),
@@ -2430,6 +2817,7 @@ export class PgBinhAnInventoryService {
             JSON.stringify({
               must_change_password: false,
               session_version: mapped.session_version,
+              occurred_at_utc7: formatVietnamTimestamp(),
             }),
             "Đổi mật khẩu tài khoản quản trị /sysadmin",
           ],
@@ -2492,9 +2880,28 @@ export class PgBinhAnInventoryService {
         await client.query(`DELETE FROM role_permissions WHERE role_id = $1 AND permission_code = $2`, [roleId, permCode]);
       }
       // Real-time session refresh for all users holding this role
-      await client.query(
+      const bumpRes = await client.query(
         `UPDATE inventory_users SET session_version = session_version + 1 WHERE role_id = $1`,
         [roleId],
+      );
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = actorType === "SYSADMIN" ? null : (UUID_RE.test(actor.userId) ? actor.userId : null);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'ROLE_PERMISSION_TOGGLED', 'role_permissions', $6::uuid, $7::jsonb, $8::jsonb, $9::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          roleId,
+          JSON.stringify({ role, permission_code: permCode, granted: !granted }),
+          JSON.stringify({ role, permission_code: permCode, granted, affected_users_session_bumped: bumpRes.rowCount ?? 0 }),
+          `${granted ? "Cấp" : "Gỡ"} quyền ${permCode} cho vai trò ${role}`,
+        ],
       );
       const out = await client.query<{ permission_code: PermissionCode }>(
         `SELECT permission_code FROM role_permissions WHERE role_id = $1 ORDER BY permission_code`,

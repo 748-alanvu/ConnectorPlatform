@@ -293,13 +293,12 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     expect(() => svc.listSysConfig(SALES)).toThrow(/FORBIDDEN|quyền/i);
   });
 
-  it("enforces strict data isolation: blocks business routes, enforces read-only audit/job logs, and redacts cost/order/stock fields", async () => {
+  it("enforces BRD Section 10 Technical Support Read-Only mode (GET=200 + audit, WRITE=403 SYSADMIN_READ_ONLY) and read-only audit/job logs", async () => {
     const svc = new BinhAnInventoryService({ seed: true });
-    // Trigger an EOD job run and a retroactive/user audit event
     svc.runEodWacAndSnapshotJob(OWNER, { target_date: "2026-12-29" });
     svc.updateSysConfig(OWNER, { loss_threshold_pct: 3.0, reason: "Xác nhận ngưỡng hao hụt 3%" });
 
-    // 1. Unauthorized roles calling /api/sysadmin/* get 403 + redirect_to
+    // 1. Unauthorized business roles calling /api/sysadmin/* get 403 + redirect_to
     const salesRes = await handleSysAdminApi(
       new Request("http://localhost/api/sysadmin/overview", {
         method: "GET",
@@ -326,29 +325,58 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     const accErr = (await accRes.json()) as { error: { redirect_to: string } };
     expect(accErr.error.redirect_to).toBe("/");
 
-    // 2. Business endpoints (products, orders, nxt, inbound, outbound, snapshots, disposals) are strictly blocked (404)
-    for (const blocked of ["products", "orders", "nxt", "inbound", "outbound", "snapshots", "disposals"]) {
-      const res = await handleSysAdminApi(
-        new Request(`http://localhost/api/sysadmin/${blocked}`, {
-          method: "GET",
-          headers: { "x-inventory-role": "SYSADMIN" },
-        }),
-        [blocked],
-        svc,
-        { oauthConfigured: false },
-      );
-      expect(res.status).toBe(404);
-      const body = (await res.json()) as { error: { code: string } };
-      expect(body.error.code).toBe("DATA_ISOLATION_VIOLATION");
+    // 2. SysAdmin Technical Support Mode: GET on ALL business endpoints succeeds (200, read_only=true) including cost/NXT/orders/snapshots
+    const sysHeaders = {
+      "x-inventory-role": "SYSADMIN",
+      "x-forwarded-for": "203.0.113.42",
+    };
+    const [nxtRes, prodRes, ordRes, inbRes, outRes, dispRes, snapRes] = await Promise.all([
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/nxt", { headers: sysHeaders }), ["support", "nxt"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/products", { headers: sysHeaders }), ["support", "products"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/orders", { headers: sysHeaders }), ["support", "orders"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/inbound", { headers: sysHeaders }), ["support", "inbound"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/outbound", { headers: sysHeaders }), ["support", "outbound"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/disposal-holds", { headers: sysHeaders }), ["support", "disposal-holds"], svc, { oauthConfigured: false }),
+      handleSysAdminApi(new Request("http://localhost/api/sysadmin/support/snapshots", { headers: sysHeaders }), ["support", "snapshots"], svc, { oauthConfigured: false }),
+    ]);
+    expect(nxtRes.status).toBe(200);
+    expect(prodRes.status).toBe(200);
+    expect(ordRes.status).toBe(200);
+    expect(inbRes.status).toBe(200);
+    expect(outRes.status).toBe(200);
+    expect(dispRes.status).toBe(200);
+    expect(snapRes.status).toBe(200);
+
+    const nxtJson = (await nxtRes.json()) as { data: Array<{ unit_cost?: number; closing_val?: number }>; read_only: boolean };
+    expect(nxtJson.read_only).toBe(true);
+    expect(typeof nxtJson.data[0]?.unit_cost).toBe("number");
+
+    // 3. SysAdmin business mutations (POST/PUT/PATCH/DELETE) MUST be strictly blocked with 403 SYSADMIN_READ_ONLY
+    for (const targetPath of [["products"], ["orders"], ["inbound"], ["outbound"], ["support", "orders"], ["support", "products"]]) {
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
+        const res = await handleSysAdminApi(
+          new Request(`http://localhost/api/sysadmin/${targetPath.join("/")}`, {
+            method,
+            headers: { ...sysHeaders, "content-type": "application/json" },
+            body: method === "DELETE" ? undefined : JSON.stringify({}),
+          }),
+          targetPath,
+          svc,
+          { oauthConfigured: false },
+        );
+        expect(res.status).toBe(403);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("SYSADMIN_READ_ONLY");
+      }
     }
 
-    // 3. audit-logs and job-runs are strictly read-only (POST/PATCH/DELETE -> 405)
+    // 4. audit-logs and job-runs remain strictly read-only (POST/PATCH/DELETE -> 405)
     for (const ro of ["audit-logs", "job-runs"]) {
       for (const method of ["POST", "PATCH", "DELETE"] as const) {
         const res = await handleSysAdminApi(
           new Request(`http://localhost/api/sysadmin/${ro}`, {
             method,
-            headers: { "x-inventory-role": "SYSADMIN", "content-type": "application/json" },
+            headers: { ...sysHeaders, "content-type": "application/json" },
             body: method === "DELETE" ? undefined : JSON.stringify({}),
           }),
           [ro],
@@ -359,47 +387,37 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
       }
     }
 
-    // 4. GET /api/sysadmin/overview, /audit-logs, /job-runs succeed & leak ZERO cost/order/stock fields
-    const [ovRes, logsRes, jobsRes] = await Promise.all([
-      handleSysAdminApi(
-        new Request("http://localhost/api/sysadmin/overview", { headers: { "x-inventory-role": "SYSADMIN" } }),
-        ["overview"],
-        svc,
-        { oauthConfigured: false },
-      ),
-      handleSysAdminApi(
-        new Request("http://localhost/api/sysadmin/audit-logs", { headers: { "x-inventory-role": "SYSADMIN" } }),
-        ["audit-logs"],
-        svc,
-        { oauthConfigured: false },
-      ),
-      handleSysAdminApi(
-        new Request("http://localhost/api/sysadmin/job-runs", { headers: { "x-inventory-role": "SYSADMIN" } }),
-        ["job-runs"],
-        svc,
-        { oauthConfigured: false },
-      ),
-    ]);
-    expect(ovRes.status).toBe(200);
+    // 5. All sensitive reads & blocked writes by sysadmin MUST be recorded in inventory_audit_logs with actor_type='SYSADMIN', IP & UTC+7 time
+    const logsRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/audit-logs?actor_type=SYSADMIN&limit=200", {
+        headers: sysHeaders,
+      }),
+      ["audit-logs"],
+      svc,
+      { oauthConfigured: false },
+    );
     expect(logsRes.status).toBe(200);
-    expect(jobsRes.status).toBe(200);
-
-    const ovText = await ovRes.text();
-    expect(ovText).not.toContain("avg_cost_price");
-    expect(ovText).not.toContain("unit_cost");
-    expect(ovText).not.toContain("on_hand_qty");
-    expect(ovText).not.toContain("total_amount");
-
-    const logsJson = (await logsRes.json()) as { data: Array<{ action_type: string }>; read_only: boolean };
+    const logsJson = (await logsRes.json()) as {
+      data: Array<{ actor_type: string; action_type: string; ip_address: string | null; occurred_at_vn: string }>;
+      read_only: boolean;
+    };
     expect(logsJson.read_only).toBe(true);
-    expect(logsJson.data.some((l) => l.action_type === "UPDATE_SYS_CONFIG")).toBe(true);
+    const actions = new Set(logsJson.data.map((l) => l.action_type));
+    expect(actions.has("SYSADMIN_VIEW_NXT_COST")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_PRODUCTS_COST")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_ORDERS")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_INBOUND_COST")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_OUTBOUND")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_DISPOSALS")).toBe(true);
+    expect(actions.has("SYSADMIN_VIEW_SNAPSHOTS")).toBe(true);
+    expect(actions.has("SYSADMIN_WRITE_BLOCKED")).toBe(true);
 
-    const jobsJson = (await jobsRes.json()) as { data: Array<{ job_name: string; status: string }>; read_only: boolean };
-    expect(jobsJson.read_only).toBe(true);
-    expect(jobsJson.data.length).toBeGreaterThanOrEqual(1);
-    expect(jobsJson.data[0]?.status).toBe("COMPLETED");
+    const nxtAudit = logsJson.data.find((l) => l.action_type === "SYSADMIN_VIEW_NXT_COST")!;
+    expect(nxtAudit.actor_type).toBe("SYSADMIN");
+    expect(nxtAudit.ip_address).toBe("203.0.113.42");
+    expect(nxtAudit.occurred_at_vn).toMatch(/\+07:00$/);
 
-    // 5. Audit payload redactor masks financial/cost/stock fields recursively
+    // 6. Redaction helper continues to work for optional redaction callers
     const redacted = redactBusinessDataFromAuditPayload({
       status: "APPROVED",
       unit_cost: 95000,
@@ -417,6 +435,166 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     });
   });
 
+  it("supports default ADMIN system role and full Custom Role lifecycle (create -> assign perms -> assign user -> edit bumps session_version -> delete guard)", async () => {
+    const svc = new BinhAnInventoryService({ seed: true });
+    const sysHeaders = {
+      "content-type": "application/json",
+      "x-inventory-role": "SYSADMIN",
+      "x-forwarded-for": "198.51.100.77",
+    };
+
+    // 1. Default ADMIN role is seeded alongside the 5 core roles (6 system roles total, all 26 perms)
+    const metaRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles", { headers: sysHeaders }),
+      ["roles"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(metaRes.status).toBe(200);
+    const metaJson = (await metaRes.json()) as {
+      data: {
+        roles: Array<{ key: string; isSystem: boolean }>;
+        role_permissions: Record<string, string[]>;
+      };
+    };
+    const adminRole = metaJson.data.roles.find((r) => r.key === "ADMIN");
+    expect(adminRole).toBeDefined();
+    expect(adminRole?.isSystem).toBe(true);
+    expect(metaJson.data.role_permissions.ADMIN?.length).toBe(26);
+
+    // 2. SysAdmin creates a custom role KHO_CAT_VAI with specific atomic permissions
+    const createRoleRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles", {
+        method: "POST",
+        headers: sysHeaders,
+        body: JSON.stringify({
+          role_code: "KHO_CAT_VAI",
+          display_name_vi: "Tổ trưởng cắt vải",
+          description: "Xem tồn kho số lượng & tạo phiếu xuất cắt vải",
+          permissions: ["products.view", "nxt.view_qty", "outbound.view", "outbound.create"],
+        }),
+      }),
+      ["roles"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(createRoleRes.status).toBe(201);
+    const createdRole = (await createRoleRes.json()) as { data: { key: string; isSystem: boolean; permissions: string[] } };
+    expect(createdRole.data.key).toBe("KHO_CAT_VAI");
+    expect(createdRole.data.isSystem).toBe(false);
+    expect(createdRole.data.permissions).toEqual(["products.view", "nxt.view_qty", "outbound.view", "outbound.create"]);
+
+    // 3. Assign custom role to staff user u-05 -> permissions immediately take effect!
+    const assignRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/users/u-05/role", {
+        method: "PATCH",
+        headers: sysHeaders,
+        body: JSON.stringify({ role: "KHO_CAT_VAI" }),
+      }),
+      ["users", "u-05", "role"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(assignRes.status).toBe(200);
+    const assignedUser = (await assignRes.json()) as { data: { role: string; session_version: number } };
+    expect(assignedUser.data.role).toBe("KHO_CAT_VAI");
+    const verBeforeToggle = assignedUser.data.session_version;
+
+    const customActor: ActorContext = {
+      userId: "u-05",
+      role: "KHO_CAT_VAI",
+      sessionVersion: verBeforeToggle,
+    };
+    // User with KHO_CAT_VAI can view NXT quantities (cost masked) and cannot confirm outbound yet
+    const nxtRows = svc.getNxtReport(customActor);
+    expect(nxtRows.length).toBeGreaterThan(0);
+    expect("unit_cost" in nxtRows[0]!).toBe(false);
+    const slip = svc.createOutboundSlip(customActor, {
+      receiver_name: "Khách cắt vải",
+      items: [{ product_id: "prod-ba01-1-280", qty: 5 }],
+    });
+    await expect(svc.confirmOutboundSlip(slip.id, customActor)).rejects.toMatchObject({ code: "FORBIDDEN_CONFIRM" });
+
+    // 4. SysAdmin grants outbound.confirm to KHO_CAT_VAI -> bumps user's session_version & logs audit!
+    const toggleRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles/KHO_CAT_VAI/permissions", {
+        method: "PATCH",
+        headers: sysHeaders,
+        body: JSON.stringify({ permission_code: "outbound.confirm", granted: true }),
+      }),
+      ["roles", "KHO_CAT_VAI", "permissions"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(toggleRes.status).toBe(200);
+
+    const refreshedProfile = svc.getUserSessionProfile("u-05")!;
+    expect(refreshedProfile.session_version).toBe(verBeforeToggle + 1);
+    const refreshedActor: ActorContext = {
+      userId: "u-05",
+      role: "KHO_CAT_VAI",
+      sessionVersion: refreshedProfile.session_version,
+    };
+    // With refreshed session, user now CAN confirm outbound!
+    const confirmed = await svc.confirmOutboundSlip(slip.id, refreshedActor);
+    expect(confirmed.document.doc_status).toBe("CONFIRMED");
+
+    // 5. System roles (ADMIN, OWNER, ...) CANNOT be deleted (400 CANNOT_DELETE_SYSTEM_ROLE)
+    const delSysRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles/ADMIN", {
+        method: "DELETE",
+        headers: sysHeaders,
+      }),
+      ["roles", "ADMIN"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(delSysRes.status).toBe(400);
+    expect(((await delSysRes.json()) as { error: { code: string } }).error.code).toBe("CANNOT_DELETE_SYSTEM_ROLE");
+
+    // 6. Custom role in use by u-05 CANNOT be deleted (409 ROLE_IN_USE)
+    const delInUseRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles/KHO_CAT_VAI", {
+        method: "DELETE",
+        headers: sysHeaders,
+      }),
+      ["roles", "KHO_CAT_VAI"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(delInUseRes.status).toBe(409);
+    expect(((await delInUseRes.json()) as { error: { code: string } }).error.code).toBe("ROLE_IN_USE");
+
+    // 7. After reassigning u-05 back to SALES, unused custom role KHO_CAT_VAI CAN be deleted
+    await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/users/u-05/role", {
+        method: "PATCH",
+        headers: sysHeaders,
+        body: JSON.stringify({ role: "SALES" }),
+      }),
+      ["users", "u-05", "role"],
+      svc,
+      { oauthConfigured: false },
+    );
+    const delOkRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/roles/KHO_CAT_VAI", {
+        method: "DELETE",
+        headers: sysHeaders,
+      }),
+      ["roles", "KHO_CAT_VAI"],
+      svc,
+      { oauthConfigured: false },
+    );
+    expect(delOkRes.status).toBe(200);
+
+    // 8. Verify ROLE_CREATED, ROLE_PERMISSION_TOGGLED, ROLE_DELETED all logged with actor_type='SYSADMIN'
+    const logs = svc.listAuditLogs(OWNER, { actor_type: "SYSADMIN" });
+    const roleActions = new Set(logs.map((l) => l.action_type));
+    expect(roleActions.has("ROLE_CREATED")).toBe(true);
+    expect(roleActions.has("ROLE_PERMISSION_TOGGLED")).toBe(true);
+    expect(roleActions.has("ROLE_DELETED")).toBe(true);
+  });
+
   it("keeps /sysadmin UI strictly decoupled from business endpoints and keeps / and /pwa free of /sysadmin links", () => {
     const sysAdminUi = readFileSync(
       path.resolve(__dirname, "../../apps/inventory/src/components/SysAdminPortal.tsx"),
@@ -431,12 +609,11 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
       "utf8",
     );
 
-    // SysAdminPortal must ONLY call /api/sysadmin/* (and /api/auth/logout), never business /api/inventory/*
+    // SysAdminPortal must ONLY call /api/sysadmin/* (never direct mutating /api/inventory/*)
     expect(sysAdminUi).toContain("/api/sysadmin/");
     expect(sysAdminUi).not.toContain("/api/inventory/");
-    expect(sysAdminUi).not.toContain("avg_cost_price");
-    expect(sysAdminUi).not.toContain("on_hand_qty");
-    expect(sysAdminUi).not.toContain("total_amount");
+    expect(sysAdminUi).toContain("support/nxt");
+    expect(sysAdminUi).toContain("SYSADMIN_READ_ONLY");
 
     // Business Web Admin (/) and PWA (/pwa) stay cleanly isolated without links to /sysadmin
     expect(webAdminUi.toLowerCase()).not.toContain("/sysadmin");

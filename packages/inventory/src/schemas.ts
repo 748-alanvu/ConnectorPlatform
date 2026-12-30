@@ -1,12 +1,61 @@
 import { z } from "zod";
 
-export const RoleKeySchema = z.enum([
-  "OWNER",
-  "ACCOUNTANT",
-  "WAREHOUSE_MANAGER",
-  "WAREHOUSE_STAFF",
-  "SALES",
+export const RoleKeySchema = z
+  .string()
+  .trim()
+  .min(2, "Mã vai trò tối thiểu 2 ký tự.")
+  .max(50, "Mã vai trò tối đa 50 ký tự.")
+  .transform((v) => v.toUpperCase())
+  .refine((v) => /^[A-Z][A-Z0-9_]{1,49}$/.test(v), {
+    message: "Mã vai trò chỉ gồm chữ in hoa, số và dấu gạch dưới (bắt đầu bằng chữ cái).",
+  })
+  .refine((v) => v.toLowerCase() !== "sysadmin", {
+    message: "Không được đặt mã vai trò nghiệp vụ là SYSADMIN.",
+  });
+
+export const PermissionCodeSchema = z.enum([
+  "orders.view",
+  "orders.create",
+  "orders.cancel_approve",
+  "orders.refund",
+  "orders.slip_export",
+  "orders.data_export",
+  "products.view",
+  "products.create",
+  "products.delete_unused",
+  "products.manage_approve",
+  "inbound.view",
+  "inbound.create",
+  "inbound.confirm",
+  "inbound.cancel_approve",
+  "inbound.slip_export",
+  "inbound.data_export",
+  "outbound.view",
+  "outbound.create",
+  "outbound.confirm",
+  "outbound.cancel_approve",
+  "outbound.slip_export",
+  "outbound.data_export",
+  "nxt.view_qty",
+  "nxt.view_cost",
+  "nxt.data_export",
+  "users.manage",
 ]);
+
+export const CreateRoleSchema = z.object({
+  role_code: RoleKeySchema,
+  display_name_vi: z.string().trim().min(2, "Vui lòng nhập tên hiển thị vai trò.").max(100),
+  display_name_en: z.string().trim().max(100).optional(),
+  description: z.string().trim().max(500).nullable().optional(),
+  permissions: z.array(PermissionCodeSchema).default([]),
+});
+
+export const UpdateRoleSchema = z.object({
+  display_name_vi: z.string().trim().min(2).max(100).optional(),
+  display_name_en: z.string().trim().max(100).optional(),
+  description: z.string().trim().max(500).nullable().optional(),
+  permissions: z.array(PermissionCodeSchema).optional(),
+});
 
 export const ItemTypeSchema = z.enum(["FABRIC", "ACCESSORY", "SERVICE"]);
 

@@ -24,10 +24,33 @@ import {
 } from "@connector-platform/inventory";
 import { readInventorySessionCookie } from "@/lib/auth-session";
 import { getInventoryService, type InventoryBackend } from "@/lib/server-store";
+import { SYSADMIN_SESSION_COOKIE, verifySysAdminSession } from "@/lib/sysadmin-session";
+
+const BUSINESS_MUTATION_RESOURCES = new Set([
+  "products",
+  "orders",
+  "nxt",
+  "inbound",
+  "outbound",
+  "disposals",
+  "snapshots",
+  "retroactive-requests",
+  "jobs",
+]);
+
+function extractClientIp(req: NextRequest): string {
+  const xff = req.headers.get("x-forwarded-for");
+  if (xff) {
+    const first = xff.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  return req.headers.get("x-real-ip")?.trim() || "127.0.0.1";
+}
 
 async function resolveActor(req: NextRequest, service: InventoryBackend): Promise<ActorContext> {
   const previewHeader = req.headers.get("x-inventory-preview-mode");
   const session = readInventorySessionCookie(req);
+  const ipAddress = extractClientIp(req);
 
   // When a real OAuth session cookie is present (and not in explicit dev role-preview), enforce live DB user status
   if (session && previewHeader !== "1") {
@@ -62,27 +85,80 @@ async function resolveActor(req: NextRequest, service: InventoryBackend): Promis
       userId: liveUser.id,
       role: liveUser.role,
       sessionVersion: liveUser.session_version,
+      ipAddress,
     };
+  }
+
+  // Standalone SysAdmin technical support session (Read-only on business resources; writes blocked with 403 SYSADMIN_READ_ONLY)
+  if (previewHeader !== "1") {
+    const rawSysToken = req.cookies.get(SYSADMIN_SESSION_COOKIE)?.value;
+    if (rawSysToken) {
+      const verified = verifySysAdminSession(rawSysToken);
+      if (!verified) {
+        throw new InventoryError("SESSION_REVOKED", "Phiên SysAdmin không hợp lệ hoặc đã hết hạn.", 401);
+      }
+      const liveSys = await service.getSysAdminAccountById(verified.sysadminId);
+      if (!liveSys || liveSys.status !== "ACTIVE" || liveSys.session_version !== verified.sessionVersion) {
+        throw new InventoryError("SESSION_REVOKED", "Phiên SysAdmin đã bị thu hồi.", 401);
+      }
+      return {
+        userId: "sysadmin",
+        role: "OWNER",
+        ipAddress,
+        isSysAdmin: true,
+        sysAdminUsername: liveSys.username,
+      };
+    }
   }
 
   const rawRole = (req.headers.get("x-inventory-role") ?? "OWNER").toUpperCase();
   const parsed = RoleKeySchema.safeParse(rawRole);
   const role: RoleKey = parsed.success ? parsed.data : "SALES";
-  const defaultUserByRole: Record<RoleKey, string> = {
+  const defaultUserByRole: Record<string, string> = {
     OWNER: "u-01",
+    ADMIN: "u-01",
     ACCOUNTANT: "u-02",
     WAREHOUSE_MANAGER: "u-03",
     WAREHOUSE_STAFF: "u-04",
     SALES: "u-05",
   };
-  const userId = req.headers.get("x-inventory-user-id") ?? defaultUserByRole[role];
+  const userId = req.headers.get("x-inventory-user-id") ?? defaultUserByRole[role] ?? "u-05";
   const rawSession = req.headers.get("x-inventory-session-version");
   const sessionVersion = rawSession ? Number(rawSession) : undefined;
   return {
     userId,
     role,
     sessionVersion: Number.isFinite(sessionVersion) ? sessionVersion : undefined,
+    ipAddress,
   };
+}
+
+async function guardSysAdminBusinessWrite(
+  actor: ActorContext,
+  service: InventoryBackend,
+  method: string,
+  path: string[],
+): Promise<NextResponse | null> {
+  const [resource] = path;
+  if (!actor.isSysAdmin || !resource || !BUSINESS_MUTATION_RESOURCES.has(resource)) {
+    return null;
+  }
+  await service.recordSysAdminAccessLog(actor, {
+    action_type: "SYSADMIN_WRITE_BLOCKED",
+    entity_table: resource,
+    target: `${method} /api/inventory/${path.join("/")}`,
+    reason: `Chặn thao tác ghi nghiệp vụ (${method}) của sysadmin trên /api/inventory`,
+  });
+  return NextResponse.json(
+    {
+      error: {
+        code: "SYSADMIN_READ_ONLY",
+        message:
+          "Tài khoản sysadmin chỉ có quyền xem (Read-only) dữ liệu nghiệp vụ để hỗ trợ kỹ thuật; không được tạo/sửa/xóa/duyệt nghiệp vụ.",
+      },
+    },
+    { status: 403 },
+  );
 }
 
 function errorResponse(err: unknown): NextResponse {
@@ -105,6 +181,15 @@ export async function GET(req: NextRequest, context: RouteContext) {
     const actor = await resolveActor(req, service);
     const sp = req.nextUrl.searchParams;
     const [resource, id, sub] = path;
+
+    if (actor.isSysAdmin && resource && BUSINESS_MUTATION_RESOURCES.has(resource)) {
+      await service.recordSysAdminAccessLog(actor, {
+        action_type: `SYSADMIN_VIEW_${resource.toUpperCase()}`,
+        entity_table: resource,
+        entity_id: id,
+        target: `GET /api/inventory/${path.join("/")}`,
+      });
+    }
 
     if (resource === "nxt" && id === "export.csv") {
       const csv = await service.exportNxtCsv(actor, {
@@ -279,6 +364,8 @@ export async function POST(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
+    const blocked = await guardSysAdminBusinessWrite(actor, service, "POST", path);
+    if (blocked) return blocked;
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const [resource, id, sub] = path;
 
@@ -483,6 +570,8 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
+    const blocked = await guardSysAdminBusinessWrite(actor, service, "PATCH", path);
+    if (blocked) return blocked;
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const [resource, id, sub] = path;
 
@@ -544,6 +633,8 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     const { path } = await context.params;
     const service = getInventoryService();
     const actor = await resolveActor(req, service);
+    const blocked = await guardSysAdminBusinessWrite(actor, service, "DELETE", path);
+    if (blocked) return blocked;
     const [resource, id] = path;
 
     if (resource === "products" && id) {

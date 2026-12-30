@@ -1,4 +1,31 @@
-import { InventoryError, type SysConfigEntry, type SysConfigUpdateInput } from "./types.js";
+import {
+  InventoryError,
+  type ActorContext,
+  type AuditActorType,
+  type SysConfigEntry,
+  type SysConfigUpdateInput,
+} from "./types.js";
+
+/**
+ * Formats an instant as an ISO-8601 timestamp in Vietnam timezone (UTC+7, Asia/Ho_Chi_Minh).
+ */
+export function formatVietnamTimestamp(dateInput: Date | string = new Date()): string {
+  const date = typeof dateInput === "string" ? new Date(dateInput) : dateInput;
+  const ms = Number.isNaN(date.getTime()) ? Date.now() : date.getTime();
+  const vn = new Date(ms + 7 * 60 * 60 * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${vn.getUTCFullYear()}-${pad(vn.getUTCMonth() + 1)}-${pad(vn.getUTCDate())}` +
+    `T${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}:${pad(vn.getUTCSeconds())}+07:00`
+  );
+}
+
+export function resolveAuditActorType(actor: Pick<ActorContext, "userId" | "role" | "isSysAdmin">): AuditActorType {
+  if (actor.isSysAdmin || actor.userId === "sysadmin" || String(actor.role).toUpperCase() === "SYSADMIN") {
+    return "SYSADMIN";
+  }
+  return "BUSINESS_USER";
+}
 
 /**
  * Canonical sys_config keys seeded across migrations 0009, 0011, and 0013.
