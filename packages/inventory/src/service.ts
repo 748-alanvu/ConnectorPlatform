@@ -31,9 +31,15 @@ import {
   isWithinOneMonthRetroactiveWindow,
 } from "./retroactive.js";
 import {
+  DEFAULT_SYS_CONFIG_ENTRIES,
+  normalizeAndValidateSysConfigUpdates,
+  redactBusinessDataFromAuditPayload,
+} from "./sysadmin.js";
+import {
   InventoryError,
   type ActorContext,
   type AuditLogEntry,
+  type AuditLogFilter,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -65,6 +71,8 @@ import {
   type StockMovementEntry,
   type StorageLocation,
   type Supplier,
+  type SysConfigEntry,
+  type SysConfigUpdateInput,
   type UnitConversion,
   type WarehouseSummary,
 } from "./types.js";
@@ -224,6 +232,7 @@ export class BinhAnInventoryService {
   private retroactiveRequests: Array<RetroactiveApprovalRequest & { approval_token_hash: string }> = [];
   private eodJobLocked = false;
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
+  private sysConfig = new Map<string, SysConfigEntry>();
   private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
 
@@ -250,6 +259,14 @@ export class BinhAnInventoryService {
     this.jobRuns = [];
     this.retroactiveRequests = [];
     this.eodJobLocked = false;
+    this.sellableRoundingMode = "FLOOR_METER";
+    const nowIso = new Date().toISOString();
+    this.sysConfig = new Map(
+      DEFAULT_SYS_CONFIG_ENTRIES.map((e) => [
+        e.config_key,
+        { ...e, updated_at: nowIso },
+      ]),
+    );
     this.rolePermMap = createDefaultRolePermMap();
     this.cache.clearAll();
   }
@@ -2575,6 +2592,174 @@ export class BinhAnInventoryService {
     return structuredClone(user);
   }
 
+  public updateUserWarehouse(
+    actor: ActorContext,
+    userId: string,
+    warehouseId: string,
+  ): StaffUser {
+    this.assertPerm(actor, "users.manage");
+    const user = this.users.find((u) => u.id === userId);
+    if (!user) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+    }
+    const cleanWh = warehouseId.trim();
+    if (!cleanWh) {
+      throw new InventoryError("VALIDATION_ERROR", "Vui lòng chọn kho mặc định hợp lệ.", 400);
+    }
+    const oldWh = user.default_warehouse_id;
+    user.default_warehouse_id = cleanWh;
+    user.session_version += 1;
+    user.version += 1;
+    user.updated_at = new Date().toISOString();
+
+    this.recordAudit({
+      actor,
+      action_type: "USER_WAREHOUSE_CHANGED",
+      entity_table: "inventory_users",
+      entity_id: user.id,
+      old_values: { default_warehouse_id: oldWh, session_version: user.session_version - 1 },
+      new_values: { default_warehouse_id: cleanWh, session_version: user.session_version },
+      reason: "Cập nhật kho mặc định từ cổng /sysadmin",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "user.warehouse_changed",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+
+    return structuredClone(user);
+  }
+
+  public revokeUserSession(
+    actor: ActorContext,
+    userId: string,
+    reason?: string | null,
+  ): StaffUser {
+    this.assertPerm(actor, "users.manage");
+    const user = this.users.find((u) => u.id === userId);
+    if (!user) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+    }
+    const prevVersion = user.session_version;
+    user.session_version += 1;
+    user.version += 1;
+    user.updated_at = new Date().toISOString();
+
+    this.recordAudit({
+      actor,
+      action_type: "USER_SESSION_REVOKED",
+      entity_table: "inventory_users",
+      entity_id: user.id,
+      old_values: { session_version: prevVersion, status: user.status },
+      new_values: { session_version: user.session_version, status: user.status },
+      reason: reason?.trim() || "Thu hồi phiên đăng nhập real-time từ cổng /sysadmin",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "user.session_revoked",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+
+    return structuredClone(user);
+  }
+
+  public listSysConfig(actor: ActorContext): SysConfigEntry[] {
+    this.assertPerm(actor, "users.manage");
+    return Array.from(this.sysConfig.values())
+      .map((entry) => structuredClone(entry))
+      .sort((a, b) => a.config_key.localeCompare(b.config_key));
+  }
+
+  public updateSysConfig(
+    actor: ActorContext,
+    input: SysConfigUpdateInput,
+  ): SysConfigEntry[] {
+    this.assertPerm(actor, "users.manage");
+    const currentMap: Record<string, string> = {};
+    for (const [k, v] of this.sysConfig.entries()) {
+      currentMap[k] = v.config_value;
+    }
+    const updates = normalizeAndValidateSysConfigUpdates(input, currentMap);
+    const nowIso = new Date().toISOString();
+    const oldValues: Record<string, string | null> = {};
+    const newValues: Record<string, string> = {};
+
+    for (const { key, value } of updates) {
+      const existing = this.sysConfig.get(key);
+      oldValues[key] = existing?.config_value ?? null;
+      newValues[key] = value;
+      this.sysConfig.set(key, {
+        config_key: key,
+        config_value: value,
+        description: existing?.description ?? null,
+        updated_at: nowIso,
+      });
+      if (key === "sellable_rounding_mode" && (value === "FLOOR_METER" || value === "EXACT")) {
+        this.sellableRoundingMode = value;
+      }
+    }
+
+    this.recordAudit({
+      actor,
+      action_type: "UPDATE_SYS_CONFIG",
+      entity_table: "sys_config",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: oldValues,
+      new_values: newValues,
+      reason: input.reason?.trim() || "Cập nhật tham số hệ thống sys_config",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "sys_config.updated",
+      entityId: "sys_config",
+      entityKey: "sys_config",
+      prefixes: ["sys_config", "products", "nxt"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return this.listSysConfig(actor);
+  }
+
+  public listAuditLogs(
+    actor: ActorContext,
+    filter: AuditLogFilter = {},
+  ): AuditLogEntry[] {
+    this.assertPerm(actor, "users.manage");
+    const limit = Math.min(Math.max(Number(filter.limit ?? 100) || 100, 1), 500);
+    const q = (filter.q ?? "").trim().toLowerCase();
+    const redact = filter.redact_business_data !== false;
+
+    return [...this.auditLogs]
+      .sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
+      .filter((log) => {
+        if (filter.action_type && log.action_type !== filter.action_type) return false;
+        if (filter.entity_table && log.entity_table !== filter.entity_table) return false;
+        if (q) {
+          const hay = `${log.action_type} ${log.entity_table} ${log.entity_id} ${log.user_role} ${log.reason ?? ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .slice(0, limit)
+      .map((log) => {
+        const cloned = structuredClone(log);
+        if (redact) {
+          cloned.old_values = redactBusinessDataFromAuditPayload(cloned.old_values);
+          cloned.new_values = redactBusinessDataFromAuditPayload(cloned.new_values);
+        }
+        return cloned;
+      });
+  }
+
   public toggleRolePermission(
     actor: ActorContext,
     role: RoleKey,
@@ -2656,7 +2841,17 @@ export class BinhAnInventoryService {
   // 9. EOD WAC & NXT Daily Snapshot Job (22:00-23:59 UTC+7) + <= 1-Month Retroactive Approval
   // ---------------------------------------------------------------------------
   public getEodScheduleConfig(): EodJobScheduleConfig {
-    return { ...EOD_JOB_SCHEDULE };
+    return {
+      ...EOD_JOB_SCHEDULE,
+      window_start: this.sysConfig.get("eod_job_window_start")?.config_value ?? EOD_JOB_SCHEDULE.window_start,
+      window_end: this.sysConfig.get("eod_job_window_end")?.config_value ?? EOD_JOB_SCHEDULE.window_end,
+      timezone: this.sysConfig.get("eod_job_timezone")?.config_value ?? EOD_JOB_SCHEDULE.timezone,
+      cron_local: this.sysConfig.get("eod_job_cron")?.config_value ?? EOD_JOB_SCHEDULE.cron_local,
+      retroactive_max_months: Number(
+        this.sysConfig.get("retroactive_edit_max_months")?.config_value ??
+          EOD_JOB_SCHEDULE.retroactive_max_months,
+      ),
+    };
   }
 
   public listJobRuns(actor: ActorContext): InventoryJobRun[] {

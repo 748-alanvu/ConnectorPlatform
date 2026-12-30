@@ -19,10 +19,13 @@ import {
   OAuthSyncSchema,
   PgBinhAnInventoryService,
   RejectUserSchema,
+  RevokeUserSessionSchema,
   ReviewRetroactiveRequestSchema,
   RoleKeySchema,
   RunEodJobSchema,
   UpdateProductSchema,
+  UpdateSysConfigSchema,
+  UpdateUserWarehouseSchema,
   type ActorContext,
   type PermissionCode,
   type RoleKey,
@@ -665,6 +668,111 @@ export function registerInventoryRoutes(
       }
       const updated = await getService(request).setUserStatus(parseActor(request), id, body.status);
       return reply.code(200).send({ data: updated });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.patch("/v1/inventory/users/:id/warehouse", async (request, reply) => {
+    const parsed = UpdateUserWarehouseSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Vui lòng chọn kho mặc định hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const { id } = request.params as { id: string };
+      const updated = await getService(request).updateUserWarehouse(
+        parseActor(request),
+        id,
+        parsed.data.warehouse_id,
+      );
+      return reply.code(200).send({ data: updated });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/users/:id/revoke-session", async (request, reply) => {
+    const parsed = RevokeUserSessionSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Lý do thu hồi phiên không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const { id } = request.params as { id: string };
+      const updated = await getService(request).revokeUserSession(
+        parseActor(request),
+        id,
+        parsed.data.reason,
+      );
+      return reply.code(200).send({ data: updated });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  // 6B. SysAdmin Isolated Governance Endpoints (sys_config, read-only audit logs & job runs)
+  fastify.get("/v1/inventory/sysadmin/config", async (request, reply) => {
+    try {
+      const svc = getService(request);
+      return reply.code(200).send({
+        data: await svc.listSysConfig(parseActor(request)),
+        schedule: svc.getEodScheduleConfig(),
+      });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.patch("/v1/inventory/sysadmin/config", async (request, reply) => {
+    const parsed = UpdateSysConfigSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope(
+          "VALIDATION_ERROR",
+          parsed.error.issues[0]?.message ?? "Tham số sys_config không hợp lệ.",
+          generateCorrelationId("inv"),
+        ),
+      );
+    }
+    try {
+      const svc = getService(request);
+      return reply.code(200).send({
+        data: await svc.updateSysConfig(parseActor(request), parsed.data),
+        schedule: svc.getEodScheduleConfig(),
+      });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/sysadmin/audit-logs", async (request, reply) => {
+    try {
+      const q = (request.query as Record<string, string | undefined>) ?? {};
+      const limit = q.limit ? Number(q.limit) : 100;
+      const data = await getService(request).listAuditLogs(parseActor(request), {
+        action_type: q.action_type,
+        entity_table: q.entity_table,
+        q: q.q,
+        limit: Number.isFinite(limit) ? limit : 100,
+        redact_business_data: true,
+      });
+      return reply.code(200).send({ data, read_only: true });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/sysadmin/job-runs", async (request, reply) => {
+    try {
+      const svc = getService(request);
+      return reply.code(200).send({
+        data: await svc.listJobRuns(parseActor(request)),
+        schedule: svc.getEodScheduleConfig(),
+        read_only: true,
+      });
     } catch (error) {
       return handleInventoryError(error, reply);
     }

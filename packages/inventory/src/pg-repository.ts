@@ -21,6 +21,11 @@ import {
   generateOneTimeApprovalToken,
   hashApprovalToken,
 } from "./retroactive.js";
+import {
+  DEFAULT_SYS_CONFIG_ENTRIES,
+  normalizeAndValidateSysConfigUpdates,
+  redactBusinessDataFromAuditPayload,
+} from "./sysadmin.js";
 import { BINH_AN_WAREHOUSE_ID } from "./seed-data.js";
 import type {
   CreateInboundInput,
@@ -32,6 +37,8 @@ import type {
 import {
   InventoryError,
   type ActorContext,
+  type AuditLogEntry,
+  type AuditLogFilter,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
@@ -60,6 +67,8 @@ import {
   type StaffUser,
   type StorageLocation,
   type Supplier,
+  type SysConfigEntry,
+  type SysConfigUpdateInput,
   type UserStatus,
   type WarehouseSummary,
 } from "./types.js";
@@ -1995,6 +2004,272 @@ export class PgBinhAnInventoryService {
       updated_at: user.updated_at,
     });
     return user;
+  }
+
+  public async updateUserWarehouse(
+    actor: ActorContext,
+    userId: string,
+    warehouseId: string,
+  ): Promise<StaffUser> {
+    const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `SELECT rpc_update_inventory_user_access($1::uuid, NULL, NULL, $2::uuid, $3::uuid, 'Cập nhật kho mặc định từ cổng /sysadmin')`,
+        [userId, warehouseId, actorUuid],
+      );
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      return this.mapUserRow(uRes.rows[0]!);
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.warehouse_changed",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+    return user;
+  }
+
+  public async revokeUserSession(
+    actor: ActorContext,
+    userId: string,
+    reason?: string | null,
+  ): Promise<StaffUser> {
+    const user = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const prevRes = await client.query<{ session_version: number; status: string }>(
+        `SELECT session_version, status FROM inventory_users WHERE id = $1::uuid FOR UPDATE`,
+        [userId],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy nhân sự ${userId}.`, 404);
+      }
+      await client.query(
+        `UPDATE inventory_users
+         SET session_version = session_version + 1,
+             version = version + 1,
+             updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [userId],
+      );
+      const uRes = await client.query<Record<string, unknown>>(
+        `SELECT u.id, u.auth_user_id, u.email, u.avatar_url, u.full_name, u.account_identifier,
+                r.code AS role, u.status, u.default_warehouse_id, u.session_version,
+                u.approved_at, u.rejection_reason, u.version, u.updated_at
+         FROM inventory_users u
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1::uuid`,
+        [userId],
+      );
+      const mapped = this.mapUserRow(uRes.rows[0]!);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, 'USER_SESSION_REVOKED', 'inventory_users', $4::uuid, $5::jsonb, $6::jsonb, $7::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actor.role,
+          userId,
+          JSON.stringify({ session_version: Number(prev.session_version), status: prev.status }),
+          JSON.stringify({ session_version: mapped.session_version, status: mapped.status }),
+          reason?.trim() || "Thu hồi phiên đăng nhập real-time từ cổng /sysadmin",
+        ],
+      );
+      return mapped;
+    });
+    this.cache.invalidateOnMutation({
+      type: "user.session_revoked",
+      entityId: user.id,
+      entityKey: `user:${user.id}`,
+      prefixes: ["users", "rbac", `session:${user.id}`],
+      version: user.session_version,
+      updated_at: user.updated_at,
+    });
+    return user;
+  }
+
+  public async listSysConfig(actor: ActorContext): Promise<SysConfigEntry[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const res = await client.query<{
+        config_key: string;
+        config_value: string;
+        description: string | null;
+        updated_at: Date | string;
+      }>(
+        `SELECT config_key, config_value, description, updated_at
+         FROM sys_config
+         ORDER BY config_key ASC`,
+      );
+      const byKey = new Map<string, SysConfigEntry>();
+      const fallbackNow = new Date().toISOString();
+      for (const def of DEFAULT_SYS_CONFIG_ENTRIES) {
+        byKey.set(def.config_key, { ...def, updated_at: fallbackNow });
+      }
+      for (const r of res.rows) {
+        byKey.set(r.config_key, {
+          config_key: r.config_key,
+          config_value: r.config_value,
+          description: r.description ?? byKey.get(r.config_key)?.description ?? null,
+          updated_at: new Date(String(r.updated_at)).toISOString(),
+        });
+      }
+      return Array.from(byKey.values()).sort((a, b) => a.config_key.localeCompare(b.config_key));
+    });
+  }
+
+  public async updateSysConfig(
+    actor: ActorContext,
+    input: SysConfigUpdateInput,
+  ): Promise<SysConfigEntry[]> {
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const curRes = await client.query<{ config_key: string; config_value: string; description: string | null }>(
+        `SELECT config_key, config_value, description FROM sys_config`,
+      );
+      const currentMap: Record<string, string> = {};
+      const descMap = new Map<string, string | null>();
+      for (const d of DEFAULT_SYS_CONFIG_ENTRIES) {
+        currentMap[d.config_key] = d.config_value;
+        descMap.set(d.config_key, d.description);
+      }
+      for (const r of curRes.rows) {
+        currentMap[r.config_key] = r.config_value;
+        if (r.description) descMap.set(r.config_key, r.description);
+      }
+
+      const changes = normalizeAndValidateSysConfigUpdates(input, currentMap);
+      const oldValues: Record<string, string | null> = {};
+      const newValues: Record<string, string> = {};
+
+      for (const { key, value } of changes) {
+        oldValues[key] = currentMap[key] ?? null;
+        newValues[key] = value;
+        await client.query(
+          `INSERT INTO sys_config (tenant_id, config_key, config_value, description, updated_at)
+           VALUES ($1::uuid, $2::varchar, $3::varchar, $4::text, NOW())
+           ON CONFLICT (tenant_id, config_key) DO UPDATE
+             SET config_value = EXCLUDED.config_value,
+                 updated_at = NOW()`,
+          [this.tenantId, key, value, descMap.get(key) ?? null],
+        );
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, action_type, entity_table, entity_id,
+           old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, 'UPDATE_SYS_CONFIG', 'sys_config', $1::uuid, $4::jsonb, $5::jsonb, $6::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actor.role,
+          JSON.stringify(oldValues),
+          JSON.stringify(newValues),
+          input.reason?.trim() || "Cập nhật tham số hệ thống sys_config",
+        ],
+      );
+
+      const finalRes = await client.query<{
+        config_key: string;
+        config_value: string;
+        description: string | null;
+        updated_at: Date | string;
+      }>(
+        `SELECT config_key, config_value, description, updated_at
+         FROM sys_config
+         ORDER BY config_key ASC`,
+      );
+      return finalRes.rows.map((r) => ({
+        config_key: r.config_key,
+        config_value: r.config_value,
+        description: r.description ?? null,
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      }));
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "sys_config.updated",
+      entityId: "sys_config",
+      entityKey: "sys_config",
+      prefixes: ["sys_config", "products", "nxt"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return updated;
+  }
+
+  public async listAuditLogs(
+    actor: ActorContext,
+    filter: AuditLogFilter = {},
+  ): Promise<AuditLogEntry[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const limit = Math.min(Math.max(Number(filter.limit ?? 100) || 100, 1), 500);
+      const redact = filter.redact_business_data !== false;
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+
+      if (filter.action_type?.trim()) {
+        params.push(filter.action_type.trim());
+        clauses.push(`action_type = $${params.length}`);
+      }
+      if (filter.entity_table?.trim()) {
+        params.push(filter.entity_table.trim());
+        clauses.push(`entity_table = $${params.length}`);
+      }
+      if (filter.q?.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(
+          `(action_type ILIKE $${idx} OR entity_table ILIKE $${idx} OR COALESCE(user_role, '') ILIKE $${idx} OR COALESCE(reason, '') ILIKE $${idx} OR entity_id::text ILIKE $${idx})`,
+        );
+      }
+
+      params.push(limit);
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT id, occurred_at, user_id, user_role, ip_address, action_type, entity_table, entity_id,
+                old_values, new_values, reason
+         FROM inventory_audit_logs
+         ${where}
+         ORDER BY occurred_at DESC
+         LIMIT $${params.length}`,
+        params,
+      );
+
+      return res.rows.map((r) => {
+        const rawOld = (r.old_values as Record<string, unknown> | null) ?? null;
+        const rawNew = (r.new_values as Record<string, unknown> | null) ?? null;
+        return {
+          id: String(r.id),
+          occurred_at: new Date(String(r.occurred_at)).toISOString(),
+          user_id: (r.user_id as string | null) ?? null,
+          user_role: String(r.user_role ?? "SYSTEM"),
+          ip_address: (r.ip_address as string | null) ?? null,
+          action_type: String(r.action_type),
+          entity_table: String(r.entity_table),
+          entity_id: String(r.entity_id),
+          old_values: redact ? redactBusinessDataFromAuditPayload(rawOld) : rawOld,
+          new_values: redact ? redactBusinessDataFromAuditPayload(rawNew) : rawNew,
+          reason: (r.reason as string | null) ?? null,
+        };
+      });
+    });
   }
 
   private mapUserRow(u: Record<string, unknown>): StaffUser {

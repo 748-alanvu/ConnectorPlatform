@@ -426,12 +426,39 @@ export interface AuditLogEntry {
   occurred_at: string;
   user_id: string | null;
   user_role: RoleKey | string;
+  ip_address?: string | null;
   action_type: string;
   entity_table: string;
   entity_id: string;
   old_values: Record<string, unknown> | null;
   new_values: Record<string, unknown> | null;
   reason: string | null;
+}
+
+export interface SysConfigEntry {
+  config_key: string;
+  config_value: string;
+  description: string | null;
+  updated_at: string;
+}
+
+export interface SysConfigUpdateInput {
+  sellable_rounding_mode?: "FLOOR_METER" | "EXACT";
+  loss_threshold_pct?: number | string;
+  retroactive_edit_max_months?: number | string;
+  eod_job_window_start?: string;
+  eod_job_window_end?: string;
+  eod_job_timezone?: string;
+  eod_job_cron?: string;
+  reason?: string | null;
+}
+
+export interface AuditLogFilter {
+  action_type?: string;
+  entity_table?: string;
+  q?: string;
+  limit?: number;
+  redact_business_data?: boolean;
 }
 
 export interface RecalcJob {
@@ -563,7 +590,10 @@ export type InventoryMutationEventType =
   | "user.approved"
   | "user.rejected"
   | "user.role_changed"
+  | "user.warehouse_changed"
   | "user.status_changed"
+  | "user.session_revoked"
+  | "sys_config.updated"
   | "rbac.updated";
 
 export interface CacheInvalidationEvent {

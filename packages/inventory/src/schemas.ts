@@ -230,3 +230,22 @@ export const ReviewRetroactiveRequestSchema = z.object({
   token: z.string().trim().min(1).max(256).nullable().optional(),
   note: z.string().trim().max(500).nullable().optional(),
 });
+
+export const UpdateSysConfigSchema = z.object({
+  sellable_rounding_mode: z.enum(["FLOOR_METER", "EXACT"]).optional(),
+  loss_threshold_pct: z.union([z.number(), z.string()]).optional(),
+  retroactive_edit_max_months: z.union([z.number(), z.string()]).optional(),
+  eod_job_window_start: z.string().trim().max(10).optional(),
+  eod_job_window_end: z.string().trim().max(10).optional(),
+  eod_job_timezone: z.string().trim().max(64).optional(),
+  eod_job_cron: z.string().trim().max(64).optional(),
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const UpdateUserWarehouseSchema = z.object({
+  warehouse_id: z.string().trim().min(1, "Vui lòng chọn kho mặc định."),
+});
+
+export const RevokeUserSessionSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
