@@ -12,13 +12,16 @@ import {
   CreateOrderSchema,
   CreateOutboundSchema,
   CreateProductSchema,
+  CreateRetroactiveRequestSchema,
   CreateUserSchema,
   ExecuteRefundSchema,
   InventoryError,
   OAuthSyncSchema,
   PgBinhAnInventoryService,
   RejectUserSchema,
+  ReviewRetroactiveRequestSchema,
   RoleKeySchema,
+  RunEodJobSchema,
   UpdateProductSchema,
   type ActorContext,
   type PermissionCode,
@@ -693,5 +696,95 @@ export function registerInventoryRoutes(
   // 7. Cache Invalidation Events
   fastify.get("/v1/inventory/events", async (request, reply) => {
     return reply.code(200).send({ data: getService(request).cache.getRecentEvents(50) });
+  });
+
+  // 7B. EOD WAC & NXT Daily Snapshot Job (22:00-23:59 UTC+7) & <= 1-Month Retroactive Approval
+  fastify.get("/v1/inventory/snapshots", async (request, reply) => {
+    try {
+      const q = (request.query as Record<string, string | undefined>) ?? {};
+      const svc = getService(request);
+      const data = await svc.listDailySnapshots(parseActor(request), {
+        from: q.from,
+        to: q.to,
+        sku_q: q.sku_q,
+      });
+      return reply.code(200).send({ data, schedule: svc.getEodScheduleConfig() });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/jobs/eod-runs", async (request, reply) => {
+    try {
+      const svc = getService(request);
+      return reply.code(200).send({
+        data: await svc.listJobRuns(parseActor(request)),
+        schedule: svc.getEodScheduleConfig(),
+      });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/jobs/eod-recalc", async (request, reply) => {
+    const parsed = RunEodJobSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Tham số chạy job cuối ngày không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const res = await getService(request).runEodWacAndSnapshotJob(parseActor(request), parsed.data);
+      return reply.code(200).send({ data: res });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.get("/v1/inventory/retroactive-requests", async (request, reply) => {
+    try {
+      const q = (request.query as Record<string, string | undefined>) ?? {};
+      const data = await getService(request).listRetroactiveApprovalRequests(parseActor(request), {
+        status: q.status,
+      });
+      return reply.code(200).send({ data });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/retroactive-requests", async (request, reply) => {
+    const parsed = CreateRetroactiveRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope(
+          "VALIDATION_ERROR",
+          parsed.error.issues[0]?.message ?? "Dữ liệu yêu cầu sửa/hủy hồi tố không hợp lệ.",
+          generateCorrelationId("inv"),
+        ),
+      );
+    }
+    try {
+      const created = await getService(request).createRetroactiveApprovalRequest(parseActor(request), parsed.data);
+      return reply.code(201).send({ data: created });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
+  });
+
+  fastify.post("/v1/inventory/retroactive-requests/:id/review", async (request, reply) => {
+    const parsed = ReviewRetroactiveRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(
+        createErrorEnvelope("VALIDATION_ERROR", "Tham số phê duyệt hồi tố không hợp lệ.", generateCorrelationId("inv")),
+      );
+    }
+    try {
+      const { id } = request.params as { id: string };
+      const reviewed = await getService(request).reviewRetroactiveApprovalRequest(parseActor(request), id, parsed.data);
+      return reply.code(200).send({ data: reviewed });
+    } catch (error) {
+      return handleInventoryError(error, reply);
+    }
   });
 }

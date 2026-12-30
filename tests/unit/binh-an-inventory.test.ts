@@ -659,4 +659,135 @@ describe("Xưởng Kho Bình An — Sprint 1 Business Rules & QC Coverage Checks
     expect(finalReport.summary.disposed_qty).toBe(0.75);
     expect(finalReport.summary.disposed_value).toBe(63750);
   });
+
+  it("blocks retroactive edits > 1 month (RETROACTIVE_PERIOD_EXCEEDED), enforces 1-time email token approval marking is_dirty=true, and runs EOD 22:00-23:59 snapshot job guaranteeing closing(D) == opening(D+1)", async () => {
+    const svc = new BinhAnInventoryService();
+    const refDate = "2026-12-30";
+    const oldDate = "2026-11-15"; // > 1 month before 2026-12-30
+    const dayD = "2026-12-28";
+    const dayD1 = "2026-12-29";
+
+    // Create a clean test SKU to verify exact WAC & closing(D) == opening(D+1)
+    const sku = svc.createProduct(OWNER, {
+      sku_code: "BA-EOD-01",
+      width_cm: 280,
+      name: "Vải Test EOD Snapshot",
+      default_cost: 100000,
+      on_hand_qty: 0,
+    });
+
+    // 1. Document older than 1 month MUST be hard-blocked with RETROACTIVE_PERIOD_EXCEEDED
+    const oldInb = svc.createInboundReceipt(MANAGER, {
+      doc_date: oldDate,
+      items: [{ product_id: sku.id, qty: 10, unit_cost: 100000 }],
+    });
+    await svc.confirmInboundReceipt(oldInb.id, MANAGER);
+
+    await expect(
+      svc.createRetroactiveApprovalRequest(MANAGER, {
+        entity_type: "INBOUND",
+        entity_id: oldInb.id,
+        action_type: "EDIT",
+        new_values: { unit_cost: 110000 },
+        reason: "Thử sửa chứng từ quá 1 tháng",
+        reference_date: refDate,
+      }),
+    ).rejects.toMatchObject({ code: "RETROACTIVE_PERIOD_EXCEEDED" });
+
+    // 2. Recent transactions on Day D (+50m @ 100k) and Day D+1 (-15m)
+    const dayDInb = svc.createInboundReceipt(MANAGER, {
+      doc_date: dayD,
+      items: [{ product_id: sku.id, qty: 50, unit_cost: 100000 }],
+    });
+    await svc.confirmInboundReceipt(dayDInb.id, MANAGER);
+
+    const dayD1Out = svc.createOutboundSlip(MANAGER, {
+      doc_date: dayD1,
+      receiver_name: "KH Test EOD",
+      items: [{ product_id: sku.id, qty: 15 }],
+    });
+    await svc.confirmOutboundSlip(dayD1Out.id, MANAGER);
+
+    // Run EOD snapshot job for Day D..Day D+1
+    const firstRun = svc.runEodWacAndSnapshotJob(OWNER, { from_date: dayD, target_date: dayD1 });
+    expect(firstRun.status).toBe("COMPLETED");
+    expect(firstRun.schedule_window_tz).toContain("22:00-23:59");
+
+    const snaps1 = svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: "BA-EOD-01" });
+    const snapD = snaps1.find((s) => s.snapshot_date === dayD)!;
+    const snapD1 = snaps1.find((s) => s.snapshot_date === dayD1)!;
+    expect(snapD.closing_qty).toBe(60); // 10 (oldDate) + 50 (dayD)
+    expect(snapD1.opening_qty).toBe(snapD.closing_qty);
+    expect(snapD1.opening_value).toBe(snapD.closing_value);
+    expect(snapD1.closing_qty).toBe(45); // 60 - 15
+    expect(snapD.is_dirty).toBe(false);
+    expect(snapD1.is_dirty).toBe(false);
+
+    // SALES must NOT see cost/value columns in daily snapshots
+    const salesSnaps = svc.listDailySnapshots(SALES, { from: dayD, to: dayD1, sku_q: "BA-EOD-01" });
+    expect(salesSnaps.length).toBe(2);
+    expect("unit_cost" in salesSnaps[0]!).toBe(false);
+    expect("closing_value" in salesSnaps[0]!).toBe(false);
+
+    // 3. Submit valid <= 1-month retroactive EDIT request on Day D inbound (unit_cost 100k -> 120k, qty 50 -> 40)
+    const retroCreated = await svc.createRetroactiveApprovalRequest(MANAGER, {
+      entity_type: "INBOUND",
+      entity_id: dayDInb.id,
+      action_type: "EDIT",
+      new_values: { qty: 40, unit_cost: 120000 },
+      reason: "NCC điều chỉnh hóa đơn nhập ngày 28/12",
+      approver_email: "owner@binhan.vn",
+      reference_date: refDate,
+    });
+    expect(retroCreated.request.status).toBe("PENDING_APPROVAL");
+    expect(retroCreated.email_dispatch.approval_url).toContain(`/approvals/retroactive?request_id=${retroCreated.request.id}`);
+
+    // Wrong actor or invalid token blocked
+    expect(() =>
+      svc.reviewRetroactiveApprovalRequest(SALES, retroCreated.request.id, {
+        decision: "APPROVE",
+        token: retroCreated.one_time_token,
+        reference_date: refDate,
+      }),
+    ).toThrow(/Thiếu quyền|FORBIDDEN/);
+
+    expect(() =>
+      svc.reviewRetroactiveApprovalRequest(OWNER, retroCreated.request.id, {
+        decision: "APPROVE",
+        token: "forged-token",
+        reference_date: refDate,
+      }),
+    ).toThrow(/Token phê duyệt 1 lần không hợp lệ|APPROVAL_TOKEN_INVALID/);
+
+    // Authenticated OWNER approves with valid 1-time token -> compensating entry + marks is_dirty=true + audit log
+    const approved = svc.reviewRetroactiveApprovalRequest(OWNER, retroCreated.request.id, {
+      decision: "APPROVE",
+      token: retroCreated.one_time_token,
+      reference_date: refDate,
+    });
+    expect(approved.request.status).toBe("APPROVED");
+    expect(approved.dirty_from_date).toBe(dayD);
+    expect(approved.compensating_document_no).toMatch(/^DC-/);
+
+    const dirtySnaps = svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: "BA-EOD-01" });
+    expect(dirtySnaps.every((s) => s.is_dirty)).toBe(true);
+
+    // 4. Re-running EOD job automatically picks up dirty date (dayD), clears is_dirty, recalculates WAC & keeps closing(D) == opening(D+1)
+    const secondRun = svc.runEodWacAndSnapshotJob(OWNER, { target_date: dayD1 });
+    expect(secondRun.start_date).toBe(dayD);
+    expect(secondRun.end_date).toBe(dayD1);
+
+    const snaps2 = svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: "BA-EOD-01" });
+    const snapD2 = snaps2.find((s) => s.snapshot_date === dayD)!;
+    const snapD12 = snaps2.find((s) => s.snapshot_date === dayD1)!;
+    expect(snapD2.is_dirty).toBe(false);
+    expect(snapD12.is_dirty).toBe(false);
+    expect(snapD2.closing_qty).toBe(50); // 10 + 50 + (-10 edit compensation)
+    expect(snapD12.opening_qty).toBe(snapD2.closing_qty);
+    expect(snapD12.opening_value).toBe(snapD2.closing_value);
+    expect(snapD12.closing_qty).toBe(35); // 50 - 15
+    expect(snapD2.unit_cost).toBeGreaterThan(100000);
+    expect(svc.listJobRuns(OWNER).length).toBeGreaterThanOrEqual(2);
+    expect(svc.getAuditLogs().some((a) => a.action_type === "RETROACTIVE_REQUEST_APPROVED")).toBe(true);
+  });
 });

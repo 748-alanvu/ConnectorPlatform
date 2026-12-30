@@ -15,6 +15,12 @@ import {
   roundQty,
 } from "./costing.js";
 import { RBAC_PERMISSIONS, RBAC_ROLES } from "./rbac.js";
+import {
+  dispatchRetroactiveApprovalEmail,
+  EOD_JOB_SCHEDULE,
+  generateOneTimeApprovalToken,
+  hashApprovalToken,
+} from "./retroactive.js";
 import { BINH_AN_WAREHOUSE_ID } from "./seed-data.js";
 import type {
   CreateInboundInput,
@@ -26,11 +32,15 @@ import type {
 import {
   InventoryError,
   type ActorContext,
+  type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
   type DisposalHoldReport,
   type DisposalSummary,
+  type EodJobRunResult,
+  type EodJobScheduleConfig,
   type InventoryDocumentRecord,
+  type InventoryJobRun,
   type NxtRow,
   type NxtRowFull,
   type OddLotDisposalOverview,
@@ -42,6 +52,10 @@ import {
   type PublicProduct,
   type RecalcJob,
   type RefundRecord,
+  type RetroactiveActionType,
+  type RetroactiveApprovalRequest,
+  type RetroactiveEmailDispatch,
+  type RetroactiveEntityType,
   type RoleKey,
   type StaffUser,
   type StorageLocation,
@@ -51,6 +65,27 @@ import {
 } from "./types.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Safely converts a PostgreSQL DATE value (returned by node-pg as a local-midnight Date
+ * or an ISO YYYY-MM-DD string) into an exact YYYY-MM-DD string without UTC timezone drift.
+ */
+function formatPgDate(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "string") {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(v.trim());
+    if (match) return match[1]!;
+    const parsed = new Date(v);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
+    }
+    return v.slice(0, 10);
+  }
+  if (v instanceof Date && !Number.isNaN(v.getTime())) {
+    return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, "0")}-${String(v.getDate()).padStart(2, "0")}`;
+  }
+  return String(v).slice(0, 10);
+}
 
 export interface PgInventoryContext {
   pool: Pool;
@@ -84,6 +119,12 @@ export function mapPgError(error: unknown): never {
   }
   if (msg.includes("DISPOSAL_HOLD_NOT_SUPPORTED")) {
     throw new InventoryError("DISPOSAL_HOLD_NOT_SUPPORTED", msg, 400);
+  }
+  if (msg.includes("RETROACTIVE_PERIOD_EXCEEDED")) {
+    throw new InventoryError("RETROACTIVE_PERIOD_EXCEEDED", msg, 400);
+  }
+  if (msg.includes("APPROVAL_TOKEN_INVALID") || msg.includes("APPROVAL_TOKEN_EXPIRED")) {
+    throw new InventoryError("APPROVAL_TOKEN_INVALID", msg, 400);
   }
   if (msg.includes("REFUND_NOT_ELIGIBLE") || msg.includes("VALIDATION_ERROR") || msg.includes("INVALID_")) {
     throw new InventoryError("VALIDATION_ERROR", msg, 400);
@@ -2019,6 +2060,289 @@ export class PgBinhAnInventoryService {
     return perms;
   }
 
+  // ---------------------------------------------------------------------------
+  // EOD WAC & NXT Daily Snapshot Job (22:00-23:59 UTC+7) + <= 1-Month Retroactive Approval
+  // ---------------------------------------------------------------------------
+  public getEodScheduleConfig(): EodJobScheduleConfig {
+    return { ...EOD_JOB_SCHEDULE };
+  }
+
+  public async runEodWacAndSnapshotJob(
+    actor: ActorContext,
+    options: { target_date?: string; from_date?: string } = {},
+  ): Promise<EodJobRunResult> {
+    const res = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const out = await client.query<{ result: EodJobRunResult }>(
+        "SELECT rpc_run_eod_wac_and_snapshot($1::date, $2::date, $3::uuid) AS result",
+        [options.target_date ?? null, options.from_date ?? null, actorUuid],
+      );
+      return out.rows[0]!.result;
+    });
+    this.cache.invalidateOnMutation({
+      type: "inbound.retroactive_recalc_queued",
+      entityId: res.job_run_id,
+      entityKey: `eod_job:${res.job_run_id}`,
+      prefixes: ["nxt", "products"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return res;
+  }
+
+  public async listDailySnapshots(
+    actor: ActorContext,
+    filter: { from?: string; to?: string; sku_q?: string } = {},
+  ): Promise<DailyInventorySnapshot[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        "SELECT * FROM rpc_get_daily_snapshots($1::date, $2::date, $3::text)",
+        [filter.from || null, filter.to || null, filter.sku_q || null],
+      );
+      return res.rows.map((r) => {
+        const base: DailyInventorySnapshot = {
+          id: String(r.id),
+          snapshot_date: formatPgDate(r.snapshot_date),
+          warehouse_id: String(r.warehouse_id),
+          product_id: String(r.product_id),
+          sku_code: String(r.sku_code),
+          width_cm: r.width_cm !== null && r.width_cm !== undefined ? Number(r.width_cm) : null,
+          product_name: String(r.product_name),
+          unit: String(r.unit ?? "m"),
+          opening_qty: Number(r.opening_qty ?? 0),
+          inbound_qty: Number(r.inbound_qty ?? 0),
+          outbound_qty: Number(r.outbound_qty ?? 0),
+          closing_qty: Number(r.closing_qty ?? 0),
+          is_dirty: Boolean(r.is_dirty),
+          computed_at: new Date(String(r.computed_at ?? new Date().toISOString())).toISOString(),
+        };
+        if (r.unit_cost !== null && r.unit_cost !== undefined) {
+          base.unit_cost = Number(r.unit_cost);
+          base.opening_value = Number(r.opening_value ?? 0);
+          base.inbound_value = Number(r.inbound_value ?? 0);
+          base.outbound_value = Number(r.outbound_value ?? 0);
+          base.closing_value = Number(r.closing_value ?? 0);
+        }
+        return base;
+      });
+    });
+  }
+
+  public async listJobRuns(actor: ActorContext): Promise<InventoryJobRun[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canView =
+        (await this.hasDbPerm(client, "nxt.view_qty")) || (await this.hasDbPerm(client, "users.manage"));
+      if (!canView) {
+        throw new InventoryError("FORBIDDEN", "Không có quyền xem lịch sử job cuối ngày.", 403);
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM inventory_job_runs ORDER BY started_at DESC LIMIT 30`,
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        warehouse_id: (r.warehouse_id as string | null) ?? null,
+        job_name: String(r.job_name),
+        schedule_window_tz: String(r.schedule_window_tz),
+        start_date: formatPgDate(r.start_date),
+        end_date: formatPgDate(r.end_date),
+        status: r.status as InventoryJobRun["status"],
+        products_recalculated: Number(r.products_recalculated ?? 0),
+        snapshots_upserted: Number(r.snapshots_upserted ?? 0),
+        triggered_by: (r.triggered_by as string | null) ?? null,
+        error_message: (r.error_message as string | null) ?? null,
+        details: (r.details as Record<string, unknown>) ?? {},
+        started_at: new Date(String(r.started_at)).toISOString(),
+        finished_at: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
+      }));
+    });
+  }
+
+  public async createRetroactiveApprovalRequest(
+    actor: ActorContext,
+    input: {
+      entity_type: RetroactiveEntityType;
+      entity_id: string;
+      action_type: RetroactiveActionType;
+      new_values?: Record<string, unknown>;
+      reason: string;
+      approver_email?: string;
+    },
+  ): Promise<{ request: RetroactiveApprovalRequest; email_dispatch: RetroactiveEmailDispatch; one_time_token: string }> {
+    const { rawToken, tokenHash, expiresAt } = generateOneTimeApprovalToken(24);
+    const created = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      let approverEmail = input.approver_email?.trim() || null;
+      if (!approverEmail) {
+        const ownerRes = await client.query<{ email: string }>(
+          `SELECT COALESCE(u.email, u.account_identifier) AS email
+           FROM inventory_users u JOIN roles r ON r.id = u.role_id
+           WHERE r.code = 'OWNER' AND u.status = 'ACTIVE'
+           ORDER BY u.created_at ASC LIMIT 1`,
+        );
+        approverEmail = ownerRes.rows[0]?.email ?? "owner@binhan.vn";
+      }
+
+      // Allow lookup by document_no / order_no as well as UUID
+      let targetUuid = input.entity_id;
+      if (!UUID_RE.test(targetUuid)) {
+        if (input.entity_type === "ORDER") {
+          const r = await client.query<{ id: string }>(`SELECT id FROM orders WHERE order_no = $1 LIMIT 1`, [input.entity_id]);
+          if (r.rows[0]?.id) targetUuid = r.rows[0].id;
+        } else {
+          const r = await client.query<{ id: string }>(`SELECT id FROM inventory_documents WHERE document_no = $1 LIMIT 1`, [input.entity_id]);
+          if (r.rows[0]?.id) targetUuid = r.rows[0].id;
+        }
+      }
+      if (!UUID_RE.test(targetUuid)) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy chứng từ ${input.entity_id}.`, 404);
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const res = await client.query<{ result: Record<string, unknown> }>(
+        `SELECT rpc_create_retroactive_approval_request(
+           $1::varchar, $2::uuid, $3::varchar, $4::jsonb, $5::text,
+           $6::varchar, $7::timestamptz, $8::varchar, $9::uuid
+         ) AS result`,
+        [
+          input.entity_type,
+          targetUuid,
+          input.action_type,
+          JSON.stringify(input.new_values ?? {}),
+          input.reason,
+          tokenHash,
+          expiresAt,
+          approverEmail,
+          actorUuid,
+        ],
+      );
+      const r = res.rows[0]!.result;
+      const nowIso = new Date().toISOString();
+      const reqObj: RetroactiveApprovalRequest = {
+        id: String(r.id),
+        entity_type: r.entity_type as RetroactiveEntityType,
+        entity_id: String(r.entity_id),
+        entity_no: String(r.entity_no),
+        document_date: String(r.document_date).slice(0, 10),
+        action_type: r.action_type as RetroactiveActionType,
+        status: "PENDING_APPROVAL",
+        old_values: (r.old_values as Record<string, unknown>) ?? {},
+        new_values: (r.new_values as Record<string, unknown>) ?? {},
+        reason: String(r.reason),
+        approver_email: (r.approver_email as string | null) ?? approverEmail,
+        requested_by: actorUuid,
+        approved_by: null,
+        approved_at: null,
+        rejection_reason: null,
+        token_expires_at: expiresAt,
+        token_used_at: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      return reqObj;
+    });
+
+    const emailDispatch = await dispatchRetroactiveApprovalEmail({
+      requestId: created.id,
+      entityNo: created.entity_no,
+      entityType: created.entity_type,
+      actionType: created.action_type,
+      documentDate: created.document_date,
+      reason: created.reason,
+      toEmail: created.approver_email || "owner@binhan.vn",
+      rawToken,
+    });
+
+    return { request: created, email_dispatch: emailDispatch, one_time_token: rawToken };
+  }
+
+  public async listRetroactiveApprovalRequests(
+    actor: ActorContext,
+    filter: { status?: string } = {},
+  ): Promise<RetroactiveApprovalRequest[]> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const params: unknown[] = [];
+      let where = "";
+      if (filter.status) {
+        params.push(filter.status);
+        where = `WHERE status = $1`;
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT id, entity_type, entity_id, entity_no, document_date, action_type, status,
+                old_values, new_values, reason, approver_email, requested_by, approved_by,
+                approved_at, rejection_reason, token_expires_at, token_used_at, created_at, updated_at
+         FROM retroactive_approval_requests ${where}
+         ORDER BY created_at DESC LIMIT 100`,
+        params,
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        entity_type: r.entity_type as RetroactiveEntityType,
+        entity_id: String(r.entity_id),
+        entity_no: String(r.entity_no),
+        document_date: formatPgDate(r.document_date),
+        action_type: r.action_type as RetroactiveActionType,
+        status: r.status as RetroactiveApprovalRequest["status"],
+        old_values: (r.old_values as Record<string, unknown>) ?? {},
+        new_values: (r.new_values as Record<string, unknown>) ?? {},
+        reason: String(r.reason),
+        approver_email: (r.approver_email as string | null) ?? null,
+        requested_by: (r.requested_by as string | null) ?? null,
+        approved_by: (r.approved_by as string | null) ?? null,
+        approved_at: r.approved_at ? new Date(String(r.approved_at)).toISOString() : null,
+        rejection_reason: (r.rejection_reason as string | null) ?? null,
+        token_expires_at: new Date(String(r.token_expires_at)).toISOString(),
+        token_used_at: r.token_used_at ? new Date(String(r.token_used_at)).toISOString() : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      }));
+    });
+  }
+
+  public async reviewRetroactiveApprovalRequest(
+    actor: ActorContext,
+    requestId: string,
+    input: { decision: "APPROVE" | "REJECT"; token?: string | null; note?: string | null },
+  ): Promise<{
+    id: string;
+    status: string;
+    entity_no: string;
+    compensating_document_no: string | null;
+    dirty_from_date: string | null;
+  }> {
+    const out = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const tokenHash = input.token ? hashApprovalToken(input.token) : null;
+      const res = await client.query<{
+        result: {
+          id: string;
+          status: string;
+          entity_no: string;
+          compensating_document_no?: string | null;
+          dirty_from_date?: string | null;
+        };
+      }>(
+        `SELECT rpc_review_retroactive_approval_request($1::uuid, $2::varchar, $3::uuid, $4::varchar, $5::text) AS result`,
+        [requestId, input.decision, actorUuid, tokenHash, input.note ?? null],
+      );
+      const r = res.rows[0]!.result;
+      return {
+        id: String(r.id),
+        status: String(r.status),
+        entity_no: String(r.entity_no),
+        compensating_document_no: r.compensating_document_no ?? null,
+        dirty_from_date: r.dirty_from_date ?? null,
+      };
+    });
+    this.cache.invalidateOnMutation({
+      type: "inbound.retroactive_recalc_queued",
+      entityId: requestId,
+      entityKey: `retro:${requestId}`,
+      prefixes: ["nxt", "products", "inbound", "outbound", "orders"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return out;
+  }
+
   private mapProductRow(r: Record<string, unknown>, includeCost: boolean): PublicProduct {
     const base: PublicProduct = {
       id: String(r.id),
@@ -2070,11 +2394,11 @@ export class PgBinhAnInventoryService {
 
   private mapOrderRow(o: Record<string, unknown>, items: OrderItemSnapshot[]): OrderRecord {
     const toDateStr = (v: unknown): string | null =>
-      v ? new Date(String(v)).toISOString().slice(0, 10) : null;
+      v ? formatPgDate(v) : null;
     return {
       id: String(o.id),
       order_no: String(o.order_no),
-      order_date: toDateStr(o.order_date) ?? new Date().toISOString().slice(0, 10),
+      order_date: toDateStr(o.order_date) ?? formatPgDate(new Date()),
       delivery_date: toDateStr(o.delivery_date),
       payment_date: toDateStr(o.payment_date),
       order_status: o.order_status as OrderRecord["order_status"],
@@ -2114,7 +2438,7 @@ export class PgBinhAnInventoryService {
       doc_type: d.doc_type as InventoryDocumentRecord["doc_type"],
       doc_status: d.doc_status as InventoryDocumentRecord["doc_status"],
       outbound_reason: (d.outbound_reason as InventoryDocumentRecord["outbound_reason"]) ?? null,
-      doc_date: d.doc_date ? new Date(String(d.doc_date)).toISOString().slice(0, 10) : "",
+      doc_date: d.doc_date ? formatPgDate(d.doc_date) : "",
       ref_order_code: (d.ref_order_code as string | null) ?? null,
       supplier_code: (d.supplier_code as string | null) ?? null,
       supplier_name: (d.supplier_name as string | null) ?? null,

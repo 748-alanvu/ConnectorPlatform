@@ -9,11 +9,14 @@ import {
   CreateOrderSchema,
   CreateOutboundSchema,
   CreateProductSchema,
+  CreateRetroactiveRequestSchema,
   CreateUserSchema,
   ExecuteRefundSchema,
   InventoryError,
   RejectUserSchema,
+  ReviewRetroactiveRequestSchema,
   RoleKeySchema,
+  RunEodJobSchema,
   UpdateProductSchema,
   type ActorContext,
   type PermissionCode,
@@ -239,6 +242,32 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: service.cache.getRecentEvents(50) });
     }
 
+    if (resource === "snapshots") {
+      return NextResponse.json({
+        data: await service.listDailySnapshots(actor, {
+          from: sp.get("from") ?? undefined,
+          to: sp.get("to") ?? undefined,
+          sku_q: sp.get("sku_q") ?? undefined,
+        }),
+        schedule: service.getEodScheduleConfig(),
+      });
+    }
+
+    if (resource === "jobs" && id === "eod-runs") {
+      return NextResponse.json({
+        data: await service.listJobRuns(actor),
+        schedule: service.getEodScheduleConfig(),
+      });
+    }
+
+    if (resource === "retroactive-requests") {
+      return NextResponse.json({
+        data: await service.listRetroactiveApprovalRequests(actor, {
+          status: sp.get("status") ?? undefined,
+        }),
+      });
+    }
+
     return NextResponse.json({ error: { code: "NOT_FOUND", message: "Route not found." } }, { status: 404 });
   } catch (err) {
     return errorResponse(err);
@@ -403,6 +432,44 @@ export async function POST(req: NextRequest, context: RouteContext) {
         );
       }
       return NextResponse.json({ data: await service.createUser(actor, parsed.data) }, { status: 201 });
+    }
+
+    if (resource === "jobs" && id === "eod-recalc") {
+      const parsed = RunEodJobSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: "Tham số chạy job cuối ngày không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.runEodWacAndSnapshotJob(actor, parsed.data) });
+    }
+
+    if (resource === "retroactive-requests" && id && sub === "review") {
+      const parsed = ReviewRetroactiveRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: "Tham số duyệt yêu cầu hồi tố không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({
+        data: await service.reviewRetroactiveApprovalRequest(actor, id, parsed.data),
+      });
+    }
+
+    if (resource === "retroactive-requests") {
+      const parsed = CreateRetroactiveRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu yêu cầu hồi tố không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json(
+        { data: await service.createRetroactiveApprovalRequest(actor, parsed.data) },
+        { status: 201 },
+      );
     }
 
     return NextResponse.json({ error: { code: "NOT_FOUND", message: "Route not found." } }, { status: 404 });

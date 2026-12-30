@@ -3,16 +3,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type {
+  DailyInventorySnapshot,
   DisposalHoldInput,
   DisposalHoldReason,
   DisposalHoldReport,
   InventoryDocumentRecord,
+  InventoryJobRun,
   NxtRow,
   NxtRowFull,
   OddLotDisposalOverview,
   OrderRecord,
   PermissionCode,
   PublicProduct,
+  RetroactiveActionType,
+  RetroactiveApprovalRequest,
+  RetroactiveEntityType,
   RoleKey,
   StaffUser,
   WarehouseSummary,
@@ -42,7 +47,7 @@ interface ConfirmHoldDraft {
   note: string;
 }
 
-type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "users";
+type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "eod" | "users";
 type Lang = "vi" | "en";
 
 interface RbacMetadataPayload {
@@ -108,6 +113,27 @@ export function WebAdminApp() {
   const [selectedHoldIds, setSelectedHoldIds] = useState<string[]>([]);
   const [confirmOutboundTarget, setConfirmOutboundTarget] = useState<InventoryDocumentRecord | null>(null);
   const [confirmHoldDrafts, setConfirmHoldDrafts] = useState<Record<string, ConfirmHoldDraft>>({});
+  const [dailySnapshots, setDailySnapshots] = useState<DailyInventorySnapshot[]>([]);
+  const [jobRuns, setJobRuns] = useState<InventoryJobRun[]>([]);
+  const [retroRequests, setRetroRequests] = useState<RetroactiveApprovalRequest[]>([]);
+  const [retroForm, setRetroForm] = useState<{
+    entity_type: RetroactiveEntityType;
+    entity_id: string;
+    action_type: RetroactiveActionType;
+    new_qty: string;
+    new_unit_cost: string;
+    reason: string;
+    approver_email: string;
+  }>({
+    entity_type: "INBOUND",
+    entity_id: "",
+    action_type: "EDIT",
+    new_qty: "",
+    new_unit_cost: "",
+    reason: "",
+    approver_email: "",
+  });
+  const [lastApprovalLink, setLastApprovalLink] = useState<string | null>(null);
   const [rbacMeta, setRbacMeta] = useState<RbacMetadataPayload | null>(null);
 
   // Selected detail views
@@ -338,6 +364,15 @@ export function WebAdminApp() {
         setOddLotOverview(null);
         setDisposalHoldReport(null);
       }
+
+      if (permSet.has("nxt.view_qty")) {
+        setDailySnapshots(await apiFetch<DailyInventorySnapshot[]>("/api/inventory/snapshots"));
+        setJobRuns(await apiFetch<InventoryJobRun[]>("/api/inventory/jobs/eod-runs"));
+      } else {
+        setDailySnapshots([]);
+        setJobRuns([]);
+      }
+      setRetroRequests(await apiFetch<RetroactiveApprovalRequest[]>("/api/inventory/retroactive-requests"));
 
       if (permSet.has("users.manage")) {
         setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
@@ -787,6 +822,77 @@ export function WebAdminApp() {
     }
   };
 
+  const handleRunEodJob = async () => {
+    try {
+      const res = await apiFetch<{ status: string; start_date: string; end_date: string; snapshots_upserted: number }>(
+        "/api/inventory/jobs/eod-recalc",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      showToast(
+        res.status === "SKIPPED_LOCKED"
+          ? "Job cuối ngày đang chạy ở tiến trình khác (đã khóa advisory lock)."
+          : `Job chốt sổ 22h hoàn tất (${res.start_date} → ${res.end_date}, cập nhật ${res.snapshots_upserted} snapshot NXT).`,
+      );
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể chạy job cuối ngày.");
+    }
+  };
+
+  const handleSubmitRetroRequest = async () => {
+    if (!retroForm.entity_id.trim() || !retroForm.reason.trim()) {
+      showToast("Vui lòng nhập mã/ID chứng từ và lý do sửa/hủy hồi tố.");
+      return;
+    }
+    const newValues: Record<string, unknown> = {};
+    if (retroForm.action_type === "EDIT") {
+      if (retroForm.new_qty.trim()) newValues.qty = Number(retroForm.new_qty);
+      if (retroForm.new_unit_cost.trim()) newValues.unit_cost = Number(retroForm.new_unit_cost);
+    }
+    try {
+      const res = await apiFetch<{
+        request: RetroactiveApprovalRequest;
+        email_dispatch: { to: string; approval_url: string; mode: string };
+      }>("/api/inventory/retroactive-requests", {
+        method: "POST",
+        body: JSON.stringify({
+          entity_type: retroForm.entity_type,
+          entity_id: retroForm.entity_id.trim(),
+          action_type: retroForm.action_type,
+          new_values: newValues,
+          reason: retroForm.reason.trim(),
+          approver_email: retroForm.approver_email.trim() || undefined,
+        }),
+      });
+      setLastApprovalLink(res.email_dispatch.approval_url);
+      setRetroForm((f) => ({ ...f, entity_id: "", new_qty: "", new_unit_cost: "", reason: "" }));
+      showToast(`Đã tạo yêu cầu duyệt hồi tố & gửi email 1 lần tới ${res.email_dispatch.to}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể tạo yêu cầu hồi tố.");
+    }
+  };
+
+  const handleReviewRetroRequest = async (id: string, decision: "APPROVE" | "REJECT") => {
+    try {
+      const res = await apiFetch<{ status: string; dirty_from_date?: string | null }>(
+        `/api/inventory/retroactive-requests/${id}/review`,
+        {
+          method: "POST",
+          body: JSON.stringify({ decision }),
+        },
+      );
+      showToast(
+        decision === "APPROVE"
+          ? `Đã duyệt hồi tố! Đánh dấu is_dirty từ ${res.dirty_from_date ?? "ngày chứng từ"} cho job 22:00–23:59.`
+          : "Đã từ chối yêu cầu hồi tố.",
+      );
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể xử lý yêu cầu hồi tố.");
+    }
+  };
+
   // Blocking gate for Gmail users who are PENDING_APPROVAL, REJECTED, or SUSPENDED
   if (authChecked && authUser && authUser.status !== "ACTIVE") {
     const isRejected = authUser.status === "REJECTED";
@@ -930,6 +1036,7 @@ export function WebAdminApp() {
             { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
             { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
             { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
+            { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
             { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
           ] as const).map((item) => (
             <button
@@ -1812,6 +1919,295 @@ export function WebAdminApp() {
                           </tr>
                         );
                       })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 5B. RETROACTIVE APPROVALS (<= 1 MONTH) & EOD 22:00-23:59 SNAPSHOTS */}
+          {section === "eod" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Duyệt hồi tố (&le; 1 tháng) &amp; Chốt sổ NXT 22:00–23:59 (UTC+7)</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
+                    Chặn cứng sửa/hủy quá 1 tháng (<code>RETROACTIVE_PERIOD_EXCEEDED</code>). Yêu cầu hợp lệ tạo link duyệt 1 lần qua email; sau duyệt đánh dấu <code>is_dirty = TRUE</code> để job cuối ngày tính lại WAC và chốt <code>closing(D) == opening(D+1)</code>.
+                  </p>
+                </div>
+                {(perms.has("inbound.confirm") || perms.has("nxt.view_cost") || perms.has("users.manage")) && (
+                  <button className="btn btn-primary" onClick={() => void handleRunEodJob()}>
+                    ▶ Chạy Job cuối ngày ngay (Idempotent)
+                  </button>
+                )}
+              </div>
+
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <div className="kpi-label">Khung lịch chạy job cuối ngày</div>
+                  <div className="kpi-value" style={{ fontSize: 17, color: "#1B498E" }}>22:00 – 23:59 UTC+7</div>
+                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Cron: <code>0 22 * * *</code> (Asia/Ho_Chi_Minh) + pg_advisory_lock</div>
+                </div>
+                <div className="kpi-card" style={{ borderLeft: "4px solid #EAB308" }}>
+                  <div className="kpi-label">Yêu cầu hồi tố chờ duyệt</div>
+                  <div className="kpi-value" style={{ color: "#854d0e" }}>
+                    {retroRequests.filter((r) => r.status === "PENDING_APPROVAL").length} yêu cầu
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Giới hạn hồi tố: tối đa 1 tháng</div>
+                </div>
+                <div className="kpi-card">
+                  <div className="kpi-label">Snapshot NXT đang đánh dấu dirty</div>
+                  <div className="kpi-value" style={{ color: "#7A1C24" }}>
+                    {dailySnapshots.filter((s) => s.is_dirty).length} dòng
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Sẽ tự tính lại trong khung 22:00–23:59</div>
+                </div>
+                <div className="kpi-card">
+                  <div className="kpi-label">Lần chạy job cuối gần nhất</div>
+                  <div className="kpi-value" style={{ fontSize: 16, color: "#047857" }}>
+                    {jobRuns[0] ? `${jobRuns[0].status} (${jobRuns[0].snapshots_upserted})` : "Chưa chạy"}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>
+                    {jobRuns[0] ? `${jobRuns[0].start_date} → ${jobRuns[0].end_date}` : "Bấm chạy ngay để tạo snapshot đầu tiên"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Submit Retroactive Edit/Cancel Request Form */}
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <h3 style={{ margin: 0, fontSize: 15.5, color: "#111827" }}>Gửi yêu cầu sửa / hủy chứng từ quá khứ (&le; 1 tháng)</h3>
+                <div className="filter-grid">
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Loại chứng từ</label>
+                    <select
+                      className="select"
+                      value={retroForm.entity_type}
+                      onChange={(e) => setRetroForm((f) => ({ ...f, entity_type: e.target.value as RetroactiveEntityType }))}
+                    >
+                      <option value="INBOUND">Phiếu nhập (INBOUND)</option>
+                      <option value="OUTBOUND">Phiếu xuất (OUTBOUND)</option>
+                      <option value="ORDER">Đơn hàng (ORDER)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Mã phiếu / Mã đơn (VD: PN-2026-001)</label>
+                    <input
+                      className="input"
+                      value={retroForm.entity_id}
+                      onChange={(e) => setRetroForm((f) => ({ ...f, entity_id: e.target.value }))}
+                      placeholder="PN-2026-001 hoặc UUID"
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Hành động</label>
+                    <select
+                      className="select"
+                      value={retroForm.action_type}
+                      onChange={(e) => setRetroForm((f) => ({ ...f, action_type: e.target.value as RetroactiveActionType }))}
+                    >
+                      <option value="EDIT">Sửa hồi tố (EDIT)</option>
+                      <option value="CANCEL">Hủy hồi tố (CANCEL)</option>
+                    </select>
+                  </div>
+                  {retroForm.action_type === "EDIT" && (
+                    <>
+                      <div>
+                        <label style={{ fontSize: 11.5, color: "#4B5563" }}>SL mới (tùy chọn)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          className="input"
+                          value={retroForm.new_qty}
+                          onChange={(e) => setRetroForm((f) => ({ ...f, new_qty: e.target.value }))}
+                          placeholder="VD: 95"
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: 11.5, color: "#4B5563" }}>Đơn giá nhập mới (tùy chọn)</label>
+                        <input
+                          type="number"
+                          className="input"
+                          value={retroForm.new_unit_cost}
+                          onChange={(e) => setRetroForm((f) => ({ ...f, new_unit_cost: e.target.value }))}
+                          placeholder="VD: 90000"
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Email người duyệt (mặc định Chủ DN)</label>
+                    <input
+                      type="email"
+                      className="input"
+                      value={retroForm.approver_email}
+                      onChange={(e) => setRetroForm((f) => ({ ...f, approver_email: e.target.value }))}
+                      placeholder="owner@binhan.vn"
+                    />
+                  </div>
+                  <div style={{ gridColumn: "1 / -1" }}>
+                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Lý do sửa/hủy hồi tố (bắt buộc)</label>
+                    <input
+                      className="input"
+                      value={retroForm.reason}
+                      onChange={(e) => setRetroForm((f) => ({ ...f, reason: e.target.value }))}
+                      placeholder="VD: NCC xuất hóa đơn điều chỉnh giá vốn đợt nhập ngày 20/12"
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  {lastApprovalLink ? (
+                    <div style={{ fontSize: 12, color: "#1B498E" }}>
+                      Link duyệt 1 lần (qua email):{" "}
+                      <a href={lastApprovalLink} style={{ fontFamily: "monospace", color: "#7A1C24" }}>{lastApprovalLink}</a>
+                    </div>
+                  ) : <span />}
+                  <button className="btn btn-primary" onClick={() => void handleSubmitRetroRequest()}>
+                    Gửi yêu cầu &amp; Email duyệt 1 lần
+                  </button>
+                </div>
+              </div>
+
+              {/* Retroactive Approval Queue */}
+              <div className="card-table">
+                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
+                  Hàng đợi phê duyệt hồi tố ({retroRequests.length})
+                </div>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Chứng từ</th>
+                        <th>Ngày CT</th>
+                        <th>Hành động</th>
+                        <th>Lý do</th>
+                        <th>Diff đề xuất</th>
+                        <th>Người duyệt</th>
+                        <th>Trạng thái</th>
+                        <th className="num">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {retroRequests.map((r) => (
+                        <tr key={r.id}>
+                          <td style={{ fontFamily: "monospace", fontWeight: 700, color: "#1B498E" }}>
+                            {r.entity_no} <span className="badge">{r.entity_type}</span>
+                          </td>
+                          <td className="tabular">{r.document_date}</td>
+                          <td><span className="badge badge-gold">{r.action_type}</span></td>
+                          <td style={{ maxWidth: 260, whiteSpace: "normal" }}>{r.reason}</td>
+                          <td style={{ fontFamily: "monospace", fontSize: 11.5 }}>{JSON.stringify(r.new_values)}</td>
+                          <td style={{ fontSize: 12 }}>{r.approver_email ?? "Chủ DN"}</td>
+                          <td>
+                            <span className={`badge ${r.status === "APPROVED" ? "badge-emerald" : r.status === "REJECTED" ? "badge-rose" : "badge-amber"}`}>
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            {r.status === "PENDING_APPROVAL" && (
+                              <>
+                                <button className="btn btn-primary btn-sm" onClick={() => void handleReviewRetroRequest(r.id, "APPROVE")}>
+                                  Phê duyệt
+                                </button>
+                                <button className="btn btn-danger-outline btn-sm" onClick={() => void handleReviewRetroRequest(r.id, "REJECT")}>
+                                  Từ chối
+                                </button>
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {retroRequests.length === 0 && (
+                        <tr><td colSpan={8} style={{ textAlign: "center", padding: 20, color: "#4B5563" }}>Chưa có yêu cầu sửa/hủy hồi tố nào.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Daily Inventory Snapshots Table */}
+              <div className="card-table">
+                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
+                  Snapshot tồn đầu/cuối kỳ NXT theo ngày (daily_inventory_snapshots — {dailySnapshots.length} dòng)
+                </div>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Ngày chốt</th>
+                        <th>Mã SP</th>
+                        <th className="num">SL đầu kỳ</th>
+                        <th className="num">GT đầu kỳ</th>
+                        <th className="num">SL nhập</th>
+                        <th className="num">SL xuất</th>
+                        <th className="num">SL cuối kỳ</th>
+                        <th className="num">GT cuối kỳ</th>
+                        <th className="num">Giá vốn</th>
+                        <th>Trạng thái</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dailySnapshots.slice(0, 40).map((s) => (
+                        <tr key={s.id}>
+                          <td className="tabular" style={{ fontWeight: 700 }}>{s.snapshot_date}</td>
+                          <td style={{ fontFamily: "monospace", color: "#1B498E", fontWeight: 700 }}>
+                            {s.sku_code}{s.width_cm ? ` (${s.width_cm}cm)` : ""}
+                          </td>
+                          <td className="num">{s.opening_qty}</td>
+                          <td className="num">{canSeeCost && typeof s.opening_value === "number" ? fmtMoney(s.opening_value, lang) : "Ẩn theo vai trò"}</td>
+                          <td className="num" style={{ color: "#047857" }}>+{s.inbound_qty}</td>
+                          <td className="num" style={{ color: "#be123c" }}>-{s.outbound_qty}</td>
+                          <td className="num" style={{ fontWeight: 800 }}>{s.closing_qty}</td>
+                          <td className="num" style={{ fontWeight: 700 }}>{canSeeCost && typeof s.closing_value === "number" ? fmtMoney(s.closing_value, lang) : "Ẩn theo vai trò"}</td>
+                          <td className="num">{canSeeCost && typeof s.unit_cost === "number" ? fmtMoney(s.unit_cost, lang) : "Ẩn theo vai trò"}</td>
+                          <td>
+                            <span className={`badge ${s.is_dirty ? "badge-rose" : "badge-emerald"}`}>
+                              {s.is_dirty ? "DIRTY (Chờ job 22h)" : "Đã chốt"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                      {dailySnapshots.length === 0 && (
+                        <tr><td colSpan={10} style={{ textAlign: "center", padding: 20, color: "#4B5563" }}>Chưa có snapshot ngày nào. Bấm "Chạy Job cuối ngày ngay" để chốt tồn.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Job Run Audit Log */}
+              <div className="card-table">
+                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
+                  Lịch sử chạy job cuối ngày (inventory_job_runs)
+                </div>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Tên Job</th>
+                        <th>Khung giờ</th>
+                        <th>Khoảng ngày</th>
+                        <th className="num">SKU tính lại</th>
+                        <th className="num">Snapshot chốt</th>
+                        <th>Trạng thái</th>
+                        <th>Thời điểm chạy</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {jobRuns.map((j) => (
+                        <tr key={j.id}>
+                          <td style={{ fontFamily: "monospace", fontWeight: 700 }}>{j.job_name}</td>
+                          <td>{j.schedule_window_tz}</td>
+                          <td className="tabular">{j.start_date} → {j.end_date}</td>
+                          <td className="num">{j.products_recalculated}</td>
+                          <td className="num" style={{ fontWeight: 700 }}>{j.snapshots_upserted}</td>
+                          <td><span className={`badge ${j.status === "COMPLETED" ? "badge-emerald" : "badge-amber"}`}>{j.status}</span></td>
+                          <td className="tabular">{j.started_at.slice(0, 19).replace("T", " ")}</td>
+                        </tr>
+                      ))}
+                      {jobRuns.length === 0 && (
+                        <tr><td colSpan={7} style={{ textAlign: "center", padding: 18, color: "#4B5563" }}>Chưa có lịch sử chạy job.</td></tr>
+                      )}
                     </tbody>
                   </table>
                 </div>

@@ -55,6 +55,9 @@ const INVENTORY_RLS_TABLES = [
   "inventory_audit_logs",
   "cost_recalc_jobs",
   "disposal_hold_lots",
+  "daily_inventory_snapshots",
+  "inventory_job_runs",
+  "retroactive_approval_requests",
 ] as const;
 
 describe.skipIf(!DATABASE_URL)(
@@ -136,7 +139,7 @@ describe.skipIf(!DATABASE_URL)(
       }
     });
 
-    it("enforces ENABLE + FORCE ROW LEVEL SECURITY on all 21 inventory tables under connector_app", async () => {
+    it("enforces ENABLE + FORCE ROW LEVEL SECURITY on all 24 inventory tables under connector_app", async () => {
       const res = await pool.query<{
         relname: string;
         relrowsecurity: boolean;

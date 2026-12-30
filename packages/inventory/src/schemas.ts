@@ -210,3 +210,23 @@ export const CreateOddLotDisposalSchema = z.object({
   receiver_name: z.string().trim().min(1).max(150).optional(),
   note: z.string().trim().max(500).nullable().optional(),
 });
+
+export const RunEodJobSchema = z.object({
+  target_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  from_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+export const CreateRetroactiveRequestSchema = z.object({
+  entity_type: z.enum(["INBOUND", "OUTBOUND", "ORDER"]),
+  entity_id: z.string().trim().min(1),
+  action_type: z.enum(["EDIT", "CANCEL"]),
+  new_values: z.record(z.unknown()).optional().default({}),
+  reason: z.string().trim().min(3, "Vui lòng nhập lý do sửa/hủy hồi tố (>= 3 ký tự).").max(1000),
+  approver_email: z.string().trim().email().max(255).optional(),
+});
+
+export const ReviewRetroactiveRequestSchema = z.object({
+  decision: z.enum(["APPROVE", "REJECT"]),
+  token: z.string().trim().min(1).max(256).nullable().optional(),
+  note: z.string().trim().max(500).nullable().optional(),
+});

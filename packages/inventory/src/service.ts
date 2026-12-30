@@ -23,14 +23,26 @@ import {
 } from "./rbac.js";
 import { BINH_AN_WAREHOUSE_ID, createInitialSeedData } from "./seed-data.js";
 import {
+  dispatchRetroactiveApprovalEmail,
+  EOD_JOB_SCHEDULE,
+  generateOneTimeApprovalToken,
+  getVietnamTodayIso,
+  hashApprovalToken,
+  isWithinOneMonthRetroactiveWindow,
+} from "./retroactive.js";
+import {
   InventoryError,
   type ActorContext,
   type AuditLogEntry,
+  type DailyInventorySnapshot,
   type DisposalHoldInput,
   type DisposalHoldLot,
   type DisposalHoldReport,
   type DocumentItemRecord,
+  type EodJobRunResult,
+  type EodJobScheduleConfig,
   type InventoryDocumentRecord,
+  type InventoryJobRun,
   type ItemType,
   type NxtRow,
   type NxtRowFull,
@@ -44,6 +56,10 @@ import {
   type PublicProduct,
   type RecalcJob,
   type RefundRecord,
+  type RetroactiveActionType,
+  type RetroactiveApprovalRequest,
+  type RetroactiveEmailDispatch,
+  type RetroactiveEntityType,
   type RoleKey,
   type StaffUser,
   type StockMovementEntry,
@@ -203,6 +219,10 @@ export class BinhAnInventoryService {
   private auditLogs: AuditLogEntry[] = [];
   private recalcJobs: RecalcJob[] = [];
   private disposalHoldLots: DisposalHoldLot[] = [];
+  private dailySnapshots: DailyInventorySnapshot[] = [];
+  private jobRuns: InventoryJobRun[] = [];
+  private retroactiveRequests: Array<RetroactiveApprovalRequest & { approval_token_hash: string }> = [];
+  private eodJobLocked = false;
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private rolePermMap: Record<RoleKey, Set<PermissionCode>> = createDefaultRolePermMap();
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
@@ -226,6 +246,10 @@ export class BinhAnInventoryService {
     this.auditLogs = [];
     this.recalcJobs = [];
     this.disposalHoldLots = [];
+    this.dailySnapshots = [];
+    this.jobRuns = [];
+    this.retroactiveRequests = [];
+    this.eodJobLocked = false;
     this.rolePermMap = createDefaultRolePermMap();
     this.cache.clearAll();
   }
@@ -2626,6 +2650,715 @@ export class BinhAnInventoryService {
 
   public getAuditLogs(): AuditLogEntry[] {
     return this.auditLogs.map((a) => structuredClone(a));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. EOD WAC & NXT Daily Snapshot Job (22:00-23:59 UTC+7) + <= 1-Month Retroactive Approval
+  // ---------------------------------------------------------------------------
+  public getEodScheduleConfig(): EodJobScheduleConfig {
+    return { ...EOD_JOB_SCHEDULE };
+  }
+
+  public listJobRuns(actor: ActorContext): InventoryJobRun[] {
+    const perms = this.getActorPermissions(actor);
+    if (!hasPermission(perms, "nxt.view_qty") && !hasPermission(perms, "users.manage")) {
+      throw new InventoryError("FORBIDDEN", "Không có quyền xem lịch sử job cuối ngày.", 403);
+    }
+    return this.jobRuns.map((r) => structuredClone(r));
+  }
+
+  public listDailySnapshots(
+    actor: ActorContext,
+    filter: { from?: string; to?: string; sku_q?: string } = {},
+  ): DailyInventorySnapshot[] {
+    const perms = this.assertPerm(actor, "nxt.view_qty");
+    const canCost = hasPermission(perms, "nxt.view_cost");
+    const q = (filter.sku_q ?? "").trim().toLowerCase();
+
+    return this.dailySnapshots
+      .filter((s) => {
+        if (filter.from && s.snapshot_date < filter.from) return false;
+        if (filter.to && s.snapshot_date > filter.to) return false;
+        if (q && !s.sku_code.toLowerCase().includes(q) && !s.product_name.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) =>
+        a.snapshot_date === b.snapshot_date
+          ? a.sku_code.localeCompare(b.sku_code)
+          : b.snapshot_date.localeCompare(a.snapshot_date),
+      )
+      .map((s) => {
+        const clone = structuredClone(s);
+        if (!canCost) {
+          delete clone.unit_cost;
+          delete clone.opening_value;
+          delete clone.inbound_value;
+          delete clone.outbound_value;
+          delete clone.closing_value;
+        }
+        return clone;
+      });
+  }
+
+  public runEodWacAndSnapshotJob(
+    actor: ActorContext,
+    options: { target_date?: string; from_date?: string } = {},
+  ): EodJobRunResult {
+    const perms = this.getActorPermissions(actor);
+    if (
+      !hasPermission(perms, "inbound.confirm") &&
+      !hasPermission(perms, "nxt.view_cost") &&
+      !hasPermission(perms, "users.manage")
+    ) {
+      throw new InventoryError("FORBIDDEN", "Không có quyền chạy job chốt tồn & giá vốn cuối ngày.", 403);
+    }
+
+    const endDate = options.target_date || getVietnamTodayIso();
+    const nowIso = new Date().toISOString();
+
+    if (this.eodJobLocked) {
+      const skipped: InventoryJobRun = {
+        id: randomUUID(),
+        warehouse_id: BINH_AN_WAREHOUSE_ID,
+        job_name: EOD_JOB_SCHEDULE.job_name,
+        schedule_window_tz: `${EOD_JOB_SCHEDULE.timezone} (${EOD_JOB_SCHEDULE.window_start}-${EOD_JOB_SCHEDULE.window_end})`,
+        start_date: endDate,
+        end_date: endDate,
+        status: "SKIPPED_LOCKED",
+        products_recalculated: 0,
+        snapshots_upserted: 0,
+        triggered_by: actor.userId,
+        error_message: null,
+        details: { reason: "Advisory lock busy" },
+        started_at: nowIso,
+        finished_at: nowIso,
+      };
+      this.jobRuns.unshift(skipped);
+      return {
+        job_run_id: skipped.id,
+        status: "SKIPPED_LOCKED",
+        warehouse_id: BINH_AN_WAREHOUSE_ID,
+        start_date: endDate,
+        end_date: endDate,
+        products_recalculated: 0,
+        snapshots_upserted: 0,
+        schedule_window_tz: skipped.schedule_window_tz,
+      };
+    }
+
+    this.eodJobLocked = true;
+    try {
+      const dirtyDates = this.dailySnapshots
+        .filter((s) => s.is_dirty && s.snapshot_date <= endDate)
+        .map((s) => s.snapshot_date)
+        .sort();
+      const earliestDirty = dirtyDates[0];
+      let startDate = endDate;
+      if (earliestDirty && earliestDirty < startDate) startDate = earliestDirty;
+      if (options.from_date && options.from_date < startDate) startDate = options.from_date;
+
+      const addDays = (iso: string, days: number): string => {
+        const d = new Date(`${iso}T00:00:00.000Z`);
+        d.setUTCDate(d.getUTCDate() + days);
+        return d.toISOString().slice(0, 10);
+      };
+
+      let snapshotsUpserted = 0;
+      const sortedProducts = [...this.products].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+      for (const prod of sortedProducts) {
+        const prevClean = this.dailySnapshots
+          .filter((s) => s.product_id === prod.id && s.snapshot_date < startDate && !s.is_dirty)
+          .sort((a, b) => b.snapshot_date.localeCompare(a.snapshot_date))[0];
+
+        let runningQty: number;
+        let runningCost: number;
+        let carriedOpenVal: number;
+
+        if (prevClean) {
+          runningQty = prevClean.closing_qty;
+          runningCost = prevClean.unit_cost ?? (prod.avg_cost_price || prod.default_cost);
+          carriedOpenVal = prevClean.closing_value ?? roundMoney(runningQty * runningCost);
+        } else {
+          const futureIn = this.documents
+            .filter(
+              (d) =>
+                (d.doc_type === "INBOUND" || d.doc_type === "RETURN_IN") &&
+                d.doc_status === "CONFIRMED" &&
+                d.doc_date >= startDate,
+            )
+            .reduce(
+              (sum, d) =>
+                sum +
+                d.items
+                  .filter((it) => it.product_id === prod.id && it.condition === "GOOD")
+                  .reduce((s, it) => s + it.qty, 0),
+              0,
+            );
+          const futureOut = this.documents
+            .filter(
+              (d) =>
+                (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL") &&
+                d.doc_status === "CONFIRMED" &&
+                d.doc_date >= startDate,
+            )
+            .reduce(
+              (sum, d) =>
+                sum +
+                d.items
+                  .filter((it) => it.product_id === prod.id && it.condition === "GOOD")
+                  .reduce((s, it) => s + it.qty, 0),
+              0,
+            );
+          const futureEditAdj = this.movements
+            .filter(
+              (m) =>
+                m.product_id === prod.id &&
+                m.movement_type === "RETROACTIVE_COMPENSATION_EDIT" &&
+                m.created_at.slice(0, 10) >= startDate,
+            )
+            .reduce((s, m) => s + m.qty_delta, 0);
+
+          runningQty = Math.max(0, roundQty(prod.on_hand_qty - futureIn + futureOut - futureEditAdj));
+          runningCost = roundMoney(prod.avg_cost_price > 0 ? prod.avg_cost_price : prod.default_cost);
+          carriedOpenVal = roundMoney(runningQty * runningCost);
+        }
+
+        let day = startDate;
+        while (day <= endDate) {
+          const openQty = runningQty;
+          const openVal = carriedOpenVal;
+          let inQty = 0;
+          let inVal = 0;
+
+          const dayInDocs = this.documents
+            .filter(
+              (d) =>
+                (d.doc_type === "INBOUND" || d.doc_type === "RETURN_IN") &&
+                d.doc_status === "CONFIRMED" &&
+                d.doc_date === day,
+            )
+            .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+
+          for (const d of dayInDocs) {
+            for (const it of d.items) {
+              if (it.product_id !== prod.id || it.condition !== "GOOD") continue;
+              const lineCost =
+                typeof it.unit_cost === "number" ? it.unit_cost : prod.default_cost;
+              runningCost = calcWeightedAverageCost(runningQty, runningCost, it.qty, lineCost, 0);
+              runningQty = roundQty(runningQty + it.qty);
+              inQty = roundQty(inQty + it.qty);
+              inVal += roundMoney(it.qty * lineCost);
+            }
+          }
+
+          const outQty = this.documents
+            .filter(
+              (d) =>
+                (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL") &&
+                d.doc_status === "CONFIRMED" &&
+                d.doc_date === day,
+            )
+            .reduce(
+              (sum, d) =>
+                sum +
+                d.items
+                  .filter((it) => it.product_id === prod.id && it.condition === "GOOD")
+                  .reduce((s, it) => s + it.qty, 0),
+              0,
+            );
+
+          const adjDocsOnDay = new Set(
+            this.documents
+              .filter((d) => d.doc_type === "ADJUSTMENT" && d.doc_status === "CONFIRMED" && d.doc_date === day)
+              .map((d) => d.id),
+          );
+          const adjQty = this.movements
+            .filter(
+              (m) =>
+                m.product_id === prod.id &&
+                m.movement_type === "RETROACTIVE_COMPENSATION_EDIT" &&
+                m.document_id !== null &&
+                adjDocsOnDay.has(m.document_id),
+            )
+            .reduce((s, m) => roundQty(s + m.qty_delta), 0);
+
+          const outVal = roundMoney(outQty * runningCost);
+          const closeQty = Math.max(0, roundQty(runningQty - outQty + adjQty));
+          const closeVal = roundMoney(closeQty * runningCost);
+
+          const existingIdx = this.dailySnapshots.findIndex(
+            (s) => s.product_id === prod.id && s.snapshot_date === day,
+          );
+          const snapRecord: DailyInventorySnapshot = {
+            id: existingIdx >= 0 ? this.dailySnapshots[existingIdx]!.id : randomUUID(),
+            snapshot_date: day,
+            warehouse_id: BINH_AN_WAREHOUSE_ID,
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            width_cm: prod.width_cm,
+            product_name: prod.name,
+            unit: prod.unit,
+            opening_qty: openQty,
+            opening_value: openVal,
+            inbound_qty: inQty,
+            inbound_value: inVal,
+            outbound_qty: outQty,
+            outbound_value: outVal,
+            closing_qty: closeQty,
+            closing_value: closeVal,
+            unit_cost: runningCost,
+            is_dirty: false,
+            computed_at: new Date().toISOString(),
+          };
+          if (existingIdx >= 0) {
+            this.dailySnapshots[existingIdx] = snapRecord;
+          } else {
+            this.dailySnapshots.push(snapRecord);
+          }
+          snapshotsUpserted += 1;
+
+          // Guarantee closing(D) == opening(D+1)
+          runningQty = closeQty;
+          carriedOpenVal = closeVal;
+          day = addDays(day, 1);
+        }
+
+        prod.avg_cost_price = runningCost;
+      }
+
+      for (const job of this.recalcJobs) {
+        if (job.status === "QUEUED" && job.effective_from_date >= startDate && job.effective_from_date <= endDate) {
+          job.status = "COMPLETED";
+          job.completed_at = new Date().toISOString();
+        }
+      }
+
+      const runRecord: InventoryJobRun = {
+        id: randomUUID(),
+        warehouse_id: BINH_AN_WAREHOUSE_ID,
+        job_name: EOD_JOB_SCHEDULE.job_name,
+        schedule_window_tz: `${EOD_JOB_SCHEDULE.timezone} (${EOD_JOB_SCHEDULE.window_start}-${EOD_JOB_SCHEDULE.window_end})`,
+        start_date: startDate,
+        end_date: endDate,
+        status: "COMPLETED",
+        products_recalculated: sortedProducts.length,
+        snapshots_upserted: snapshotsUpserted,
+        triggered_by: actor.userId,
+        error_message: null,
+        details: { earliest_dirty: earliestDirty ?? null },
+        started_at: nowIso,
+        finished_at: new Date().toISOString(),
+      };
+      this.jobRuns.unshift(runRecord);
+
+      return {
+        job_run_id: runRecord.id,
+        status: "COMPLETED",
+        warehouse_id: BINH_AN_WAREHOUSE_ID,
+        start_date: startDate,
+        end_date: endDate,
+        products_recalculated: runRecord.products_recalculated,
+        snapshots_upserted: runRecord.snapshots_upserted,
+        schedule_window_tz: runRecord.schedule_window_tz,
+      };
+    } finally {
+      this.eodJobLocked = false;
+    }
+  }
+
+  public async createRetroactiveApprovalRequest(
+    actor: ActorContext,
+    input: {
+      entity_type: RetroactiveEntityType;
+      entity_id: string;
+      action_type: RetroactiveActionType;
+      new_values?: Record<string, unknown>;
+      reason: string;
+      approver_email?: string;
+      reference_date?: string;
+    },
+  ): Promise<{ request: RetroactiveApprovalRequest; email_dispatch: RetroactiveEmailDispatch; one_time_token: string }> {
+    this.getActorPermissions(actor);
+    if (!input.reason || !input.reason.trim()) {
+      throw new InventoryError("VALIDATION_ERROR", "Bắt buộc nhập lý do sửa/hủy hồi tố.", 400);
+    }
+
+    let entityId: string;
+    let entityNo: string;
+    let docDate: string;
+    let oldValues: Record<string, unknown>;
+
+    if (input.entity_type === "INBOUND" || input.entity_type === "OUTBOUND") {
+      const doc = this.documents.find(
+        (d) => d.id === input.entity_id || d.document_no === input.entity_id,
+      );
+      if (!doc) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy chứng từ ${input.entity_id}.`, 404);
+      }
+      entityId = doc.id;
+      entityNo = doc.document_no;
+      docDate = doc.doc_date;
+      oldValues = {
+        document_no: doc.document_no,
+        doc_type: doc.doc_type,
+        doc_status: doc.doc_status,
+        doc_date: doc.doc_date,
+        note: doc.note,
+        items: doc.items.map((it) => ({
+          id: it.id,
+          product_id: it.product_id,
+          sku_code: it.sku_code,
+          qty: it.qty,
+          unit_cost: it.unit_cost ?? null,
+        })),
+      };
+    } else {
+      const ord = this.orders.find(
+        (o) => o.id === input.entity_id || o.order_no === input.entity_id,
+      );
+      if (!ord) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${input.entity_id}.`, 404);
+      }
+      entityId = ord.id;
+      entityNo = ord.order_no;
+      docDate = ord.order_date;
+      oldValues = {
+        order_no: ord.order_no,
+        order_status: ord.order_status,
+        order_date: ord.order_date,
+        total_amount: ord.total_amount,
+      };
+    }
+
+    const windowCheck = isWithinOneMonthRetroactiveWindow(docDate, input.reference_date);
+    if (!windowCheck.allowed) {
+      throw new InventoryError(
+        "RETROACTIVE_PERIOD_EXCEEDED",
+        `Không thể sửa/hủy chứng từ ${entityNo} ngày ${docDate} vì đã quá thời hạn 1 tháng (giới hạn từ ${windowCheck.cutoffDate} đến ${windowCheck.referenceDate}).`,
+        400,
+      );
+    }
+
+    const { rawToken, tokenHash, expiresAt } = generateOneTimeApprovalToken(24);
+    const ownerEmail =
+      input.approver_email?.trim() ||
+      this.users.find((u) => u.role === "OWNER" && u.status === "ACTIVE")?.email ||
+      "owner@binhan.vn";
+    const nowIso = new Date().toISOString();
+
+    const record: RetroactiveApprovalRequest & { approval_token_hash: string } = {
+      id: randomUUID(),
+      entity_type: input.entity_type,
+      entity_id: entityId,
+      entity_no: entityNo,
+      document_date: docDate,
+      action_type: input.action_type,
+      status: "PENDING_APPROVAL",
+      old_values: oldValues,
+      new_values: input.new_values ?? {},
+      reason: input.reason.trim(),
+      approver_email: ownerEmail,
+      requested_by: actor.userId,
+      approved_by: null,
+      approved_at: null,
+      rejection_reason: null,
+      approval_token_hash: tokenHash,
+      token_expires_at: expiresAt,
+      token_used_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    this.retroactiveRequests.unshift(record);
+
+    this.recordAudit({
+      actor,
+      action_type: "RETROACTIVE_REQUEST_CREATED",
+      entity_table: "retroactive_approval_requests",
+      entity_id: record.id,
+      old_values: oldValues,
+      new_values: record.new_values,
+      reason: record.reason,
+    });
+
+    const emailDispatch = await dispatchRetroactiveApprovalEmail({
+      requestId: record.id,
+      entityNo: record.entity_no,
+      entityType: record.entity_type,
+      actionType: record.action_type,
+      documentDate: record.document_date,
+      reason: record.reason,
+      toEmail: ownerEmail,
+      rawToken,
+    });
+
+    const { approval_token_hash: _hash, ...publicReq } = record;
+    return {
+      request: structuredClone(publicReq),
+      email_dispatch: emailDispatch,
+      one_time_token: rawToken,
+    };
+  }
+
+  public listRetroactiveApprovalRequests(
+    actor: ActorContext,
+    filter: { status?: string } = {},
+  ): RetroactiveApprovalRequest[] {
+    this.getActorPermissions(actor);
+    return this.retroactiveRequests
+      .filter((r) => !filter.status || r.status === filter.status)
+      .map((r) => {
+        const { approval_token_hash: _h, ...pub } = r;
+        return structuredClone(pub);
+      });
+  }
+
+  public reviewRetroactiveApprovalRequest(
+    actor: ActorContext,
+    requestId: string,
+    input: { decision: "APPROVE" | "REJECT"; token?: string | null; note?: string | null; reference_date?: string },
+  ): {
+    request: RetroactiveApprovalRequest;
+    compensating_document_no: string | null;
+    dirty_from_date: string | null;
+  } {
+    const perms = this.getActorPermissions(actor);
+    const req = this.retroactiveRequests.find((r) => r.id === requestId);
+    if (!req) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy yêu cầu duyệt hồi tố ${requestId}.`, 404);
+    }
+
+    const requiredPerm: PermissionCode =
+      req.entity_type === "INBOUND"
+        ? "inbound.cancel_approve"
+        : req.entity_type === "OUTBOUND"
+          ? "outbound.cancel_approve"
+          : "orders.cancel_approve";
+
+    if (!hasPermission(perms, requiredPerm)) {
+      throw new InventoryError("FORBIDDEN", `Thiếu quyền ${requiredPerm} để duyệt yêu cầu hồi tố.`, 403);
+    }
+
+    if (req.status !== "PENDING_APPROVAL") {
+      throw new InventoryError("VALIDATION_ERROR", `Yêu cầu ${requestId} đã được xử lý (${req.status}).`, 400);
+    }
+
+    if (input.token) {
+      const providedHash = hashApprovalToken(input.token);
+      if (req.token_used_at || req.approval_token_hash !== providedHash) {
+        throw new InventoryError("APPROVAL_TOKEN_INVALID", "Token phê duyệt 1 lần không hợp lệ hoặc đã dùng.", 400);
+      }
+      if (new Date(req.token_expires_at).getTime() < Date.now()) {
+        req.status = "EXPIRED";
+        throw new InventoryError("APPROVAL_TOKEN_EXPIRED", "Liên kết phê duyệt đã hết hạn.", 400);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    if (input.decision === "REJECT") {
+      req.status = "REJECTED";
+      req.rejection_reason = input.note?.trim() || "Người duyệt từ chối yêu cầu hồi tố";
+      req.approved_by = actor.userId;
+      req.approved_at = nowIso;
+      req.token_used_at = nowIso;
+      req.updated_at = nowIso;
+      this.recordAudit({
+        actor,
+        action_type: "RETROACTIVE_REQUEST_REJECTED",
+        entity_table: "retroactive_approval_requests",
+        entity_id: req.id,
+        old_values: { status: "PENDING_APPROVAL" },
+        new_values: { status: "REJECTED" },
+        reason: req.rejection_reason,
+      });
+      const { approval_token_hash: _h, ...pub } = req;
+      return { request: structuredClone(pub), compensating_document_no: null, dirty_from_date: null };
+    }
+
+    const windowCheck = isWithinOneMonthRetroactiveWindow(req.document_date, input.reference_date);
+    if (!windowCheck.allowed) {
+      throw new InventoryError(
+        "RETROACTIVE_PERIOD_EXCEEDED",
+        `Chứng từ ${req.entity_no} ngày ${req.document_date} đã quá giới hạn 1 tháng.`,
+        400,
+      );
+    }
+
+    let compDocNo: string | null = null;
+    const affectedProdIds: string[] = [];
+
+    if (req.entity_type === "INBOUND" || req.entity_type === "OUTBOUND") {
+      const doc = this.documents.find((d) => d.id === req.entity_id);
+      if (doc) {
+        compDocNo = `DC-${nowIso.slice(0, 10).replace(/-/g, "")}-${req.id.slice(0, 6)}`;
+        const compDocId = randomUUID();
+        this.documents.unshift({
+          id: compDocId,
+          document_no: compDocNo,
+          doc_type: "ADJUSTMENT",
+          doc_status: "CONFIRMED",
+          outbound_reason: null,
+          doc_date: req.document_date,
+          ref_order_code: null,
+          supplier_code: null,
+          supplier_name: null,
+          external_doc_no: null,
+          receiver_name: null,
+          pickup_address: null,
+          is_leftover_return: false,
+          allow_overdraft: false,
+          override_reason: null,
+          note: `Bút toán bù trừ bất biến cho ${req.action_type} ${req.entity_no}: ${req.reason}`,
+          items: [],
+          created_by: actor.userId,
+          approved_by: actor.userId,
+          approved_at: nowIso,
+          version: 1,
+          updated_at: nowIso,
+        });
+
+        for (const it of doc.items) {
+          affectedProdIds.push(it.product_id);
+          const prod = this.products.find((p) => p.id === it.product_id);
+          if (!prod) continue;
+          let delta = 0;
+          if (req.action_type === "CANCEL") {
+            delta = req.entity_type === "INBOUND" ? -it.qty : it.qty;
+          } else if (typeof req.new_values.qty === "number") {
+            delta =
+              req.entity_type === "INBOUND"
+                ? roundQty(req.new_values.qty - it.qty)
+                : roundQty(it.qty - req.new_values.qty);
+          }
+
+          if (delta !== 0) {
+            prod.on_hand_qty = Math.max(0, roundQty(prod.on_hand_qty + delta));
+            prod.version += 1;
+            prod.updated_at = nowIso;
+            this.movements.push({
+              id: randomUUID(),
+              product_id: prod.id,
+              sku_code: prod.sku_code,
+              document_id: compDocId,
+              order_id: null,
+              movement_type: `RETROACTIVE_COMPENSATION_${req.action_type}`,
+              bucket: "ON_HAND",
+              qty_delta: delta,
+              unit_cost: it.unit_cost ?? prod.avg_cost_price,
+              balance_after: prod.on_hand_qty,
+              created_by: actor.userId,
+              created_at: nowIso,
+            });
+          }
+
+          if (req.action_type === "EDIT" && typeof req.new_values.unit_cost === "number") {
+            it.unit_cost = roundMoney(req.new_values.unit_cost);
+          }
+        }
+
+        if (req.action_type === "CANCEL") {
+          doc.doc_status = "CANCELLED";
+          doc.note = `${doc.note ?? ""} [Hủy hồi tố đã duyệt: ${compDocNo}]`.trim();
+        }
+      }
+    } else {
+      const ord = this.orders.find((o) => o.id === req.entity_id);
+      if (ord) {
+        affectedProdIds.push(...ord.items.map((i) => i.product_id));
+        if (req.action_type === "CANCEL") {
+          ord.order_status = "CANCELLED";
+          ord.cancel_reason = req.reason;
+        }
+      }
+    }
+
+    // Mark daily snapshots is_dirty = true from req.document_date onward
+    for (const s of this.dailySnapshots) {
+      if (s.snapshot_date >= req.document_date) {
+        s.is_dirty = true;
+      }
+    }
+    for (const pid of new Set(affectedProdIds)) {
+      const exists = this.dailySnapshots.some(
+        (s) => s.product_id === pid && s.snapshot_date === req.document_date,
+      );
+      if (!exists) {
+        const prod = this.products.find((p) => p.id === pid);
+        if (prod) {
+          this.dailySnapshots.push({
+            id: randomUUID(),
+            snapshot_date: req.document_date,
+            warehouse_id: BINH_AN_WAREHOUSE_ID,
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            width_cm: prod.width_cm,
+            product_name: prod.name,
+            unit: prod.unit,
+            opening_qty: 0,
+            opening_value: 0,
+            inbound_qty: 0,
+            inbound_value: 0,
+            outbound_qty: 0,
+            outbound_value: 0,
+            closing_qty: 0,
+            closing_value: 0,
+            unit_cost: prod.avg_cost_price,
+            is_dirty: true,
+            computed_at: nowIso,
+          });
+        }
+      }
+    }
+
+    this.recalcJobs.unshift({
+      id: randomUUID(),
+      trigger_document_id: req.entity_type === "ORDER" ? null : req.entity_id,
+      effective_from_date: req.document_date,
+      status: "QUEUED",
+      requested_by: actor.userId,
+      reason: `Đã duyệt yêu cầu hồi tố ${req.entity_no} — chờ job cuối ngày 22:00-23:59 UTC+7`,
+      created_at: nowIso,
+      completed_at: null,
+    });
+
+    req.status = "APPROVED";
+    req.approved_by = actor.userId;
+    req.approved_at = nowIso;
+    req.token_used_at = nowIso;
+    req.updated_at = nowIso;
+
+    this.recordAudit({
+      actor,
+      action_type: "RETROACTIVE_REQUEST_APPROVED",
+      entity_table: "retroactive_approval_requests",
+      entity_id: req.id,
+      old_values: req.old_values,
+      new_values: {
+        status: "APPROVED",
+        compensating_document_no: compDocNo,
+        dirty_from_date: req.document_date,
+        new_values: req.new_values,
+      },
+      reason: input.note?.trim() || req.reason,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "inbound.retroactive_recalc_queued",
+      entityId: req.id,
+      entityKey: `retro:${req.id}`,
+      prefixes: ["nxt", "products", "inbound", "outbound", "orders"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    const { approval_token_hash: _h, ...pub } = req;
+    return {
+      request: structuredClone(pub),
+      compensating_document_no: compDocNo,
+      dirty_from_date: req.document_date,
+    };
   }
 
   private maskDocumentCost(

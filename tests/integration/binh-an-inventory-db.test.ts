@@ -60,9 +60,11 @@ describe.skipIf(!DATABASE_URL)(
         await withTenantTransaction(pool, BINH_AN_TENANT_ID, async (client) => {
           await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
           if (createdDocIds.length) {
+            await client.query("DELETE FROM retroactive_approval_requests WHERE entity_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
             await client.query("DELETE FROM disposal_hold_lots WHERE source_outbound_id = ANY($1::uuid[]) OR disposal_document_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
             await client.query("DELETE FROM cost_recalc_jobs WHERE trigger_document_id = ANY($1::uuid[])", [createdDocIds]);
             await client.query("DELETE FROM stock_movements WHERE document_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
+            await client.query("DELETE FROM inventory_documents WHERE ref_document_id = ANY($1::uuid[])", [createdDocIds]).catch(() => {});
             await client.query("DELETE FROM inventory_documents WHERE id = ANY($1::uuid[])", [createdDocIds]);
           }
           if (createdOrderIds.length) {
@@ -70,6 +72,7 @@ describe.skipIf(!DATABASE_URL)(
             await client.query("DELETE FROM orders WHERE id = ANY($1::uuid[])", [createdOrderIds]);
           }
           if (createdProductIds.length) {
+            await client.query("DELETE FROM daily_inventory_snapshots WHERE product_id = ANY($1::uuid[])", [createdProductIds]).catch(() => {});
             await client.query("DELETE FROM stock_balances WHERE product_id = ANY($1::uuid[])", [createdProductIds]);
             await client.query("DELETE FROM products WHERE id = ANY($1::uuid[])", [createdProductIds]).catch(() => {});
           }
@@ -292,6 +295,118 @@ describe.skipIf(!DATABASE_URL)(
 
       const finalHoldRep = await svc.getDisposalHoldReport(OWNER);
       expect(finalHoldRep.items.find((h) => h.id === holdId)?.status).toBe("DISPOSED");
+    }, 60_000);
+
+    it("enforces <= 1-month retroactive approval guard, marks is_dirty=true on approval, and runs idempotent EOD 22:00-23:59 snapshot job guaranteeing closing(D) == opening(D+1) on real PostgreSQL", async () => {
+      const suffix = String(Date.now()).slice(-5);
+      const vnNowMs = Date.now() + 7 * 60 * 60 * 1000;
+      const toIso = (deltaDays: number) => new Date(vnNowMs + deltaDays * 86400 * 1000).toISOString().slice(0, 10);
+      const oldDate = toIso(-45); // > 1 month ago -> must be blocked
+      const dayD = toIso(-2);
+      const dayD1 = toIso(-1);
+
+      const eodProd = await svc.createProduct(OWNER, {
+        sku_code: `BA-EODDB-${suffix}`,
+        width_cm: 280,
+        name: `Vải EOD DB ${suffix}`,
+        default_cost: 100000,
+        on_hand_qty: 0,
+      });
+      createdProductIds.push(eodProd.id);
+
+      // 1. Old doc (> 1 month) -> blocked by DB RPC with RETROACTIVE_PERIOD_EXCEEDED
+      const oldInb = await svc.createInboundReceipt(OWNER, {
+        doc_date: oldDate,
+        supplier_code: "NCC-01",
+        items: [{ product_id: eodProd.id, qty: 10, unit_cost: 100000 }],
+      });
+      createdDocIds.push(oldInb.id);
+      await svc.confirmInboundReceipt(oldInb.id, OWNER);
+
+      await expect(
+        svc.createRetroactiveApprovalRequest(OWNER, {
+          entity_type: "INBOUND",
+          entity_id: oldInb.id,
+          action_type: "EDIT",
+          new_values: { unit_cost: 115000 },
+          reason: "Quá 1 tháng phải bị chặn cứng",
+        }),
+      ).rejects.toMatchObject({ code: "RETROACTIVE_PERIOD_EXCEEDED" });
+
+      // 2. Day D inbound (+50m @ 100,000) & Day D+1 outbound (-15m)
+      const dayDInb = await svc.createInboundReceipt(OWNER, {
+        doc_date: dayD,
+        supplier_code: "NCC-01",
+        items: [{ product_id: eodProd.id, qty: 50, unit_cost: 100000 }],
+      });
+      createdDocIds.push(dayDInb.id);
+      await svc.confirmInboundReceipt(dayDInb.id, OWNER);
+
+      const dayD1Out = await svc.createOutboundSlip(OWNER, {
+        doc_date: dayD1,
+        receiver_name: "KH EOD DB",
+        items: [{ product_id: eodProd.id, qty: 15 }],
+      });
+      createdDocIds.push(dayD1Out.id);
+      await svc.confirmOutboundSlip(dayD1Out.id, OWNER);
+
+      // Run EOD job from dayD to dayD1
+      const run1 = await svc.runEodWacAndSnapshotJob(OWNER, { from_date: dayD, target_date: dayD1 });
+      expect(run1.status).toBe("COMPLETED");
+
+      const snaps1 = await svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: eodProd.sku_code });
+      const sD = snaps1.find((s) => s.snapshot_date === dayD)!;
+      const sD1 = snaps1.find((s) => s.snapshot_date === dayD1)!;
+      expect(sD.closing_qty).toBe(60);
+      expect(sD1.opening_qty).toBe(sD.closing_qty);
+      expect(sD1.opening_value).toBe(sD.closing_value);
+      expect(sD1.closing_qty).toBe(45);
+
+      // Cost masked for SALES at DB RPC layer
+      const salesSnaps = await svc.listDailySnapshots(SALES, { from: dayD, to: dayD1, sku_q: eodProd.sku_code });
+      expect(salesSnaps.length).toBe(2);
+      expect("unit_cost" in salesSnaps[0]!).toBe(false);
+      expect("closing_value" in salesSnaps[0]!).toBe(false);
+
+      // 3. Valid <= 1-month retroactive approval -> approves with 1-time token -> marks is_dirty = true
+      const reqRes = await svc.createRetroactiveApprovalRequest(OWNER, {
+        entity_type: "INBOUND",
+        entity_id: dayDInb.id,
+        action_type: "EDIT",
+        new_values: { qty: 40, unit_cost: 120000 },
+        reason: "Điều chỉnh đơn giá & SL hồi tố trong vòng 1 tháng",
+      });
+      expect(reqRes.request.status).toBe("PENDING_APPROVAL");
+
+      const reviewed = await svc.reviewRetroactiveApprovalRequest(OWNER, reqRes.request.id, {
+        decision: "APPROVE",
+        token: reqRes.one_time_token,
+      });
+      expect(reviewed.status).toBe("APPROVED");
+      expect(reviewed.dirty_from_date).toBe(dayD);
+
+      const dirtyCheck = await svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: eodProd.sku_code });
+      expect(dirtyCheck.every((s) => s.is_dirty)).toBe(true);
+
+      // 4. Re-run EOD job -> picks up dirty dayD, clears is_dirty, recalculates WAC & guarantees closing(D) == opening(D+1)
+      const run2 = await svc.runEodWacAndSnapshotJob(OWNER, { target_date: dayD1 });
+      expect(run2.status).toBe("COMPLETED");
+      expect(run2.start_date).toBe(dayD);
+
+      const snaps2 = await svc.listDailySnapshots(OWNER, { from: dayD, to: dayD1, sku_q: eodProd.sku_code });
+      const sD2 = snaps2.find((s) => s.snapshot_date === dayD)!;
+      const sD12 = snaps2.find((s) => s.snapshot_date === dayD1)!;
+      expect(sD2.is_dirty).toBe(false);
+      expect(sD12.is_dirty).toBe(false);
+      expect(sD2.closing_qty).toBe(50);
+      expect(sD12.opening_qty).toBe(sD2.closing_qty);
+      expect(sD12.opening_value).toBe(sD2.closing_value);
+      expect(sD12.closing_qty).toBe(35);
+      expect(sD2.unit_cost).toBeGreaterThan(100000);
+
+      const runs = await svc.listJobRuns(OWNER);
+      expect(runs.length).toBeGreaterThanOrEqual(2);
+      expect(runs[0]?.schedule_window_tz).toContain("22:00-23:59");
     }, 60_000);
   },
 );

@@ -445,6 +445,101 @@ export interface RecalcJob {
   completed_at: string | null;
 }
 
+export interface EodJobScheduleConfig {
+  job_name: string;
+  window_start: string;
+  window_end: string;
+  timezone: string;
+  utc_offset: string;
+  cron_local: string;
+  cron_utc: string;
+  retroactive_max_months: number;
+}
+
+export interface DailyInventorySnapshot {
+  id: string;
+  snapshot_date: string;
+  warehouse_id: string;
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  product_name: string;
+  unit: string;
+  opening_qty: number;
+  opening_value?: number;
+  inbound_qty: number;
+  inbound_value?: number;
+  outbound_qty: number;
+  outbound_value?: number;
+  closing_qty: number;
+  closing_value?: number;
+  unit_cost?: number;
+  is_dirty: boolean;
+  computed_at: string;
+}
+
+export interface InventoryJobRun {
+  id: string;
+  warehouse_id: string | null;
+  job_name: string;
+  schedule_window_tz: string;
+  start_date: string;
+  end_date: string;
+  status: "RUNNING" | "COMPLETED" | "FAILED" | "SKIPPED_LOCKED";
+  products_recalculated: number;
+  snapshots_upserted: number;
+  triggered_by: string | null;
+  error_message: string | null;
+  details: Record<string, unknown>;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface EodJobRunResult {
+  job_run_id: string;
+  status: "COMPLETED" | "SKIPPED_LOCKED";
+  warehouse_id?: string;
+  start_date: string;
+  end_date: string;
+  products_recalculated: number;
+  snapshots_upserted: number;
+  schedule_window_tz: string;
+}
+
+export type RetroactiveEntityType = "INBOUND" | "OUTBOUND" | "ORDER";
+export type RetroactiveActionType = "EDIT" | "CANCEL";
+export type RetroactiveRequestStatus = "PENDING_APPROVAL" | "APPROVED" | "REJECTED" | "EXPIRED";
+
+export interface RetroactiveEmailDispatch {
+  mode: "SENT_RESEND" | "SENT_WEBHOOK" | "LOGGED_DEV";
+  to: string;
+  subject: string;
+  approval_url: string;
+  sent_at: string;
+}
+
+export interface RetroactiveApprovalRequest {
+  id: string;
+  entity_type: RetroactiveEntityType;
+  entity_id: string;
+  entity_no: string;
+  document_date: string;
+  action_type: RetroactiveActionType;
+  status: RetroactiveRequestStatus;
+  old_values: Record<string, unknown>;
+  new_values: Record<string, unknown>;
+  reason: string;
+  approver_email: string | null;
+  requested_by: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  rejection_reason: string | null;
+  token_expires_at: string;
+  token_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export type InventoryMutationEventType =
   | "product.created"
   | "product.updated"

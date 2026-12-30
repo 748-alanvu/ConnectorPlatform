@@ -20,6 +20,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0010_inventory_oauth_approval",
       "0011_inventory_floor_meter_and_disposal",
       "0012_inventory_disposal_hold",
+      "0013_inventory_eod_snapshot_and_retroactive_approval",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -68,6 +69,9 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "inventory_audit_logs",
       "cost_recalc_jobs",
       "disposal_hold_lots",
+      "daily_inventory_snapshots",
+      "inventory_job_runs",
+      "retroactive_approval_requests",
     ];
 
     for (const table of expectedTables) {
@@ -117,5 +121,13 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("DISPOSAL_HOLD_NOT_SUPPORTED");
     expect(combinedUp).toContain("rpc_create_batch_disposal_slip_from_holds");
     expect(combinedUp).toContain("rpc_get_disposal_hold_report");
+
+    // Binh An EOD 22:00-23:59 Snapshot Job & <= 1-Month Retroactive Approval checks (0013)
+    expect(combinedUp).toContain("RETROACTIVE_PERIOD_EXCEEDED");
+    expect(combinedUp).toContain("pg_try_advisory_xact_lock");
+    expect(combinedUp).toContain("rpc_run_eod_wac_and_snapshot");
+    expect(combinedUp).toContain("rpc_create_retroactive_approval_request");
+    expect(combinedUp).toContain("rpc_review_retroactive_approval_request");
+    expect(combinedUp).toContain("rpc_get_daily_snapshots");
   });
 });
