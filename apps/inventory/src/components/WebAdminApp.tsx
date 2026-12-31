@@ -266,6 +266,7 @@ export function WebAdminApp() {
         headers["x-inventory-preview-mode"] = "1";
       }
       const res = await fetch(url, {
+        cache: "no-store",
         ...init,
         headers: {
           ...headers,
@@ -299,88 +300,109 @@ export function WebAdminApp() {
       const permSet = new Set(permRes.permissions);
       setPerms(permSet);
 
-      if (permSet.has("products.view")) {
-        const qs = new URLSearchParams();
-        if (productFilter.q) qs.set("q", productFilter.q);
-        if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
-        setProducts(await apiFetch<PublicProduct[]>(`/api/inventory/products?${qs.toString()}`));
-      } else {
-        setProducts([]);
-      }
+      const runSafe = async (task: () => Promise<void>) => {
+        try {
+          await task();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
+        }
+      };
 
-      if (permSet.has("nxt.view_qty")) {
-        const qs = new URLSearchParams();
-        if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
-        if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
-        if (nxtFilter.from) qs.set("from", nxtFilter.from);
-        if (nxtFilter.to) qs.set("to", nxtFilter.to);
-        setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
-      } else {
-        setNxtRows([]);
-      }
-
-      if (permSet.has("orders.view")) {
-        const qs = new URLSearchParams();
-        if (orderFilter.q) qs.set("q", orderFilter.q);
-        if (orderFilter.orderStatus) qs.set("order_status", orderFilter.orderStatus);
-        if (orderFilter.fulfillmentStatus) qs.set("fulfillment_status", orderFilter.fulfillmentStatus);
-        if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
-        if (orderFilter.from) qs.set("from", orderFilter.from);
-        if (orderFilter.to) qs.set("to", orderFilter.to);
-        setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
-      } else {
-        setOrders([]);
-      }
-
-      if (permSet.has("inbound.view")) {
-        const qs = new URLSearchParams();
-        if (inboundFilter.q) qs.set("q", inboundFilter.q);
-        if (inboundFilter.status) qs.set("status", inboundFilter.status);
-        if (inboundFilter.from) qs.set("from", inboundFilter.from);
-        if (inboundFilter.to) qs.set("to", inboundFilter.to);
-        setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
-      } else {
-        setInboundList([]);
-      }
-
-      if (permSet.has("outbound.view")) {
-        const qs = new URLSearchParams();
-        if (outboundFilter.q) qs.set("q", outboundFilter.q);
-        if (outboundFilter.reason) qs.set("reason", outboundFilter.reason);
-        if (outboundFilter.status) qs.set("status", outboundFilter.status);
-        if (outboundFilter.from) qs.set("from", outboundFilter.from);
-        if (outboundFilter.to) qs.set("to", outboundFilter.to);
-        setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
-      } else {
-        setOutboundList([]);
-      }
-
-      if (permSet.has("outbound.view") || permSet.has("products.view")) {
-        setOddLotOverview(await apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"));
-        const hqs = new URLSearchParams();
-        if (holdFilter.from) hqs.set("from", holdFilter.from);
-        if (holdFilter.to) hqs.set("to", holdFilter.to);
-        if (holdFilter.status) hqs.set("status", holdFilter.status);
-        setDisposalHoldReport(await apiFetch<DisposalHoldReport>(`/api/inventory/disposals/holds?${hqs.toString()}`));
-      } else {
-        setOddLotOverview(null);
-        setDisposalHoldReport(null);
-      }
-
-      if (permSet.has("nxt.view_qty")) {
-        setDailySnapshots(await apiFetch<DailyInventorySnapshot[]>("/api/inventory/snapshots"));
-        setJobRuns(await apiFetch<InventoryJobRun[]>("/api/inventory/jobs/eod-runs"));
-      } else {
-        setDailySnapshots([]);
-        setJobRuns([]);
-      }
-      setRetroRequests(await apiFetch<RetroactiveApprovalRequest[]>("/api/inventory/retroactive-requests"));
-
-      if (permSet.has("users.manage")) {
-        setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
-      } else {
-        setRbacMeta(null);
-      }
+      await Promise.all([
+        runSafe(async () => {
+          if (permSet.has("products.view")) {
+            const qs = new URLSearchParams();
+            if (productFilter.q) qs.set("q", productFilter.q);
+            if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
+            setProducts(await apiFetch<PublicProduct[]>(`/api/inventory/products?${qs.toString()}`));
+          } else {
+            setProducts([]);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("nxt.view_qty")) {
+            const qs = new URLSearchParams();
+            if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
+            if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
+            if (nxtFilter.from) qs.set("from", nxtFilter.from);
+            if (nxtFilter.to) qs.set("to", nxtFilter.to);
+            setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
+          } else {
+            setNxtRows([]);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("orders.view")) {
+            const qs = new URLSearchParams();
+            if (orderFilter.q) qs.set("q", orderFilter.q);
+            if (orderFilter.orderStatus) qs.set("order_status", orderFilter.orderStatus);
+            if (orderFilter.fulfillmentStatus) qs.set("fulfillment_status", orderFilter.fulfillmentStatus);
+            if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
+            if (orderFilter.from) qs.set("from", orderFilter.from);
+            if (orderFilter.to) qs.set("to", orderFilter.to);
+            setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
+          } else {
+            setOrders([]);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("inbound.view")) {
+            const qs = new URLSearchParams();
+            if (inboundFilter.q) qs.set("q", inboundFilter.q);
+            if (inboundFilter.status) qs.set("status", inboundFilter.status);
+            if (inboundFilter.from) qs.set("from", inboundFilter.from);
+            if (inboundFilter.to) qs.set("to", inboundFilter.to);
+            setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
+          } else {
+            setInboundList([]);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("outbound.view")) {
+            const qs = new URLSearchParams();
+            if (outboundFilter.q) qs.set("q", outboundFilter.q);
+            if (outboundFilter.reason) qs.set("reason", outboundFilter.reason);
+            if (outboundFilter.status) qs.set("status", outboundFilter.status);
+            if (outboundFilter.from) qs.set("from", outboundFilter.from);
+            if (outboundFilter.to) qs.set("to", outboundFilter.to);
+            setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
+          } else {
+            setOutboundList([]);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("outbound.view") || permSet.has("products.view")) {
+            setOddLotOverview(await apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"));
+            const hqs = new URLSearchParams();
+            if (holdFilter.from) hqs.set("from", holdFilter.from);
+            if (holdFilter.to) hqs.set("to", holdFilter.to);
+            if (holdFilter.status) hqs.set("status", holdFilter.status);
+            setDisposalHoldReport(await apiFetch<DisposalHoldReport>(`/api/inventory/disposals/holds?${hqs.toString()}`));
+          } else {
+            setOddLotOverview(null);
+            setDisposalHoldReport(null);
+          }
+        }),
+        runSafe(async () => {
+          if (permSet.has("nxt.view_qty")) {
+            setDailySnapshots(await apiFetch<DailyInventorySnapshot[]>("/api/inventory/snapshots"));
+            setJobRuns(await apiFetch<InventoryJobRun[]>("/api/inventory/jobs/eod-runs"));
+          } else {
+            setDailySnapshots([]);
+            setJobRuns([]);
+          }
+        }),
+        runSafe(async () => {
+          setRetroRequests(await apiFetch<RetroactiveApprovalRequest[]>("/api/inventory/retroactive-requests"));
+        }),
+        runSafe(async () => {
+          if (permSet.has("users.manage")) {
+            setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
+          } else {
+            setRbacMeta(null);
+          }
+        }),
+      ]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
     }
@@ -960,29 +982,6 @@ export function WebAdminApp() {
         </div>
 
         <div className="header-controls">
-          {authUser ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#ecfdf5", border: "1px solid #a7f3d0", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
-              <span style={{ fontWeight: 700, color: "#065f46" }}>{authUser.email ?? authUser.account_identifier}</span>
-              <span className="badge badge-emerald">{ROLE_OPTIONS.find((r) => r.key === authUser.role)?.vi ?? authUser.role}</span>
-              {authUser.role === "OWNER" && (
-                <button
-                  className="btn btn-outline btn-sm"
-                  style={{ padding: "2px 6px", fontSize: 11 }}
-                  onClick={() => setPreviewMode((v) => !v)}
-                >
-                  {previewMode ? "Về quyền thật" : "Xem thử vai trò"}
-                </button>
-              )}
-              <button className="btn btn-outline btn-sm" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => void handleLogout()}>
-                Đăng xuất
-              </button>
-            </div>
-          ) : (
-            <Link href="/login" className="btn btn-primary btn-sm" style={{ textDecoration: "none" }}>
-              🔐 Đăng nhập Gmail
-            </Link>
-          )}
-
           {(!authUser || previewMode) && (
             <div style={{ display: "flex", alignItems: "center", gap: 6, background: "#f1f5f9", padding: "4px 10px", borderRadius: 10, fontSize: 12 }}>
               <span style={{ color: "#64748b", fontWeight: 600 }}>{lang === "vi" ? "Vai trò:" : "Role:"}</span>
@@ -1009,51 +1008,90 @@ export function WebAdminApp() {
             <button onClick={() => setLang("vi")} className="btn btn-sm" style={{ background: lang === "vi" ? "#fff" : "transparent", color: lang === "vi" ? "#1e3a8a" : "#64748b" }}>VI</button>
             <button onClick={() => setLang("en")} className="btn btn-sm" style={{ background: lang === "en" ? "#fff" : "transparent", color: lang === "en" ? "#1e3a8a" : "#64748b" }}>EN</button>
           </div>
-
-          <Link href="/pwa" className="btn btn-outline btn-sm" style={{ textDecoration: "none" }}>
-            📱 PWA Mobile
-          </Link>
-
-          <button
-            className="btn btn-outline btn-sm"
-            onClick={async () => {
-              await apiFetch("/api/inventory/reset", { method: "POST" });
-              setSelectedOrderNo(null);
-              setSelectedProductId(null);
-              showToast("Đã khôi phục dữ liệu mẫu.");
-              await refreshData();
-            }}
-          >
-            {lang === "vi" ? "Khôi phục dữ liệu mẫu" : "Restore sample"}
-          </button>
         </div>
       </header>
 
       <div className="body-layout">
         {/* SIDEBAR */}
         <aside className="sidebar">
-          {([
-            { id: "nxt", icon: "📊", vi: "Nhập – Xuất – Tồn", en: "In – Out – Balance" },
-            { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
-            { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
-            { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
-            { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
-            { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
-            { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
-          ] as const).map((item) => (
-            <button
-              key={item.id}
-              onClick={() => {
-                setSection(item.id);
-                setSelectedOrderNo(null);
-                setSelectedProductId(null);
-              }}
-              className={`nav-btn ${section === item.id ? "active" : ""}`}
-            >
-              <span>{item.icon}</span>
-              <span>{lang === "vi" ? item.vi : item.en}</span>
-            </button>
-          ))}
+          <div className="sidebar-nav">
+            {([
+              { id: "nxt", icon: "📊", vi: "Nhập – Xuất – Tồn", en: "In – Out – Balance" },
+              { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
+              { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
+              { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
+              { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
+              { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
+              { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
+            ] as const).map((item) => (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setSection(item.id);
+                  setSelectedOrderNo(null);
+                  setSelectedProductId(null);
+                }}
+                className={`nav-btn ${section === item.id ? "active" : ""}`}
+              >
+                <span>{item.icon}</span>
+                <span>{lang === "vi" ? item.vi : item.en}</span>
+                {item.id === "users" && (rbacMeta?.pending_users?.length ?? 0) > 0 && (
+                  <span
+                    className="tabular"
+                    style={{
+                      marginLeft: "auto",
+                      background: "#eab308",
+                      color: "#111827",
+                      borderRadius: 999,
+                      padding: "1px 8px",
+                      fontSize: 11,
+                      fontWeight: 800,
+                    }}
+                  >
+                    {rbacMeta?.pending_users.length}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          <div className="sidebar-footer">
+            {authUser ? (
+              <div className="sidebar-profile-card">
+                <div className="sidebar-profile-name">
+                  {authUser.email ?? authUser.account_identifier}
+                </div>
+                <span className="sidebar-profile-role">
+                  {ROLE_OPTIONS.find((r) => r.key === authUser.role)?.vi ?? authUser.role}
+                </span>
+                {authUser.role === "OWNER" && (
+                  <button
+                    type="button"
+                    className="sidebar-logout-btn"
+                    style={{ padding: "6px 10px", fontSize: 11.5 }}
+                    onClick={() => setPreviewMode((v) => !v)}
+                  >
+                    {previewMode ? "Về quyền thật" : "Xem thử vai trò"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sidebar-logout-btn"
+                  onClick={() => void handleLogout()}
+                >
+                  Đăng xuất
+                </button>
+              </div>
+            ) : (
+              <Link
+                href="/login"
+                className="sidebar-logout-btn"
+                style={{ textDecoration: "none", textAlign: "center", display: "block" }}
+              >
+                Đăng nhập
+              </Link>
+            )}
+          </div>
         </aside>
 
         {/* MAIN CONTENT */}
@@ -2227,9 +2265,6 @@ export function WebAdminApp() {
                   <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                     <div>
                       <h2 style={{ margin: 0, fontSize: 20 }}>Tài khoản & Phân quyền (26 quyền nguyên tử)</h2>
-                      <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
-                        Đổi vai trò hoặc tạm khóa tài khoản sẽ tự tăng <code>session_version</code> để thu hồi/làm mới phiên real-time.
-                      </p>
                     </div>
                     {usersTab === "list" && (
                       <button className="btn btn-emerald" onClick={() => setShowUserModal(true)}>+ Thêm nhân sự</button>
@@ -2295,7 +2330,10 @@ export function WebAdminApp() {
                                         }))
                                       }
                                     >
-                                      {ROLE_OPTIONS.map((r) => (
+                                      {(rbacMeta.roles?.length
+                                        ? rbacMeta.roles.map((r) => ({ key: r.key, vi: r.labelVi }))
+                                        : ROLE_OPTIONS
+                                      ).map((r) => (
                                         <option key={r.key} value={r.key}>{r.vi}</option>
                                       ))}
                                     </select>

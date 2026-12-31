@@ -561,22 +561,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           >
             Mở PWA (/pwa)
           </a>
-          <span
-            style={{
-              background: "#eef2f7",
-              color: "#1b498e",
-              border: "1px solid #cbd5e1",
-              borderRadius: 999,
-              padding: "4px 12px",
-              fontSize: 12,
-              fontWeight: 700,
-            }}
-          >
-            {initialActor.kind === "SYSADMIN"
-              ? `SYSADMIN${initialActor.username ? ` · ${initialActor.username}` : ""} (v${sessionVersion})`
-              : `QUẢN TRỊ (${initialActor.roleLabel})`}
-            {initialActor.email ? ` · ${initialActor.email}` : ""}
-          </span>
           <button
             type="button"
             className="btn-secondary"
@@ -584,145 +568,163 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           >
             Làm mới
           </button>
-          {initialActor.authenticated && (
-            <button type="button" className="btn-secondary" onClick={() => void handleLogout()}>
-              Đăng xuất
-            </button>
-          )}
         </div>
       </header>
 
       <div className="body-layout">
         <aside className="sidebar" style={{ background: "#0f294d" }}>
-          <div
-            style={{
-              fontSize: 11,
-              fontWeight: 700,
-              letterSpacing: "0.06em",
-              textTransform: "uppercase",
-              color: "rgba(255,255,255,0.65)",
-              padding: "8px 12px 4px",
-            }}
-          >
-            Cấu hình hệ thống
+          <div className="sidebar-nav">
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                letterSpacing: "0.06em",
+                textTransform: "uppercase",
+                color: "rgba(255,255,255,0.65)",
+                padding: "8px 12px 4px",
+              }}
+            >
+              Cấu hình hệ thống
+            </div>
+
+            <button
+              type="button"
+              className={`nav-btn ${section === "users" ? "active" : ""}`}
+              onClick={() => setSection("users")}
+            >
+              <span>Tài khoản &amp; Vai trò động</span>
+              {(overview?.counts.pending_users ?? 0) > 0 && (
+                <span
+                  className="tabular"
+                  style={{
+                    marginLeft: "auto",
+                    background: "#eab308",
+                    color: "#111827",
+                    borderRadius: 999,
+                    padding: "1px 8px",
+                    fontSize: 11,
+                    fontWeight: 800,
+                  }}
+                >
+                  {overview?.counts.pending_users}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-btn ${section === "config" ? "active" : ""}`}
+              onClick={() => setSection("config")}
+            >
+              <span>Tham số sys_config</span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-btn ${section === "audit" ? "active" : ""}`}
+              onClick={() => setSection("audit")}
+            >
+              <span>Nhật ký &amp; Job (Chỉ đọc)</span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-btn ${section === "security" ? "active" : ""}`}
+              onClick={() => setSection("security")}
+            >
+              <span>Đổi mật khẩu</span>
+              {mustChangePassword && (
+                <span
+                  style={{
+                    marginLeft: "auto",
+                    background: "#eab308",
+                    color: "#111827",
+                    borderRadius: 999,
+                    padding: "1px 7px",
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                  }}
+                >
+                  Mặc định
+                </span>
+              )}
+            </button>
           </div>
 
-          <button
-            type="button"
-            className={`nav-btn ${section === "users" ? "active" : ""}`}
-            onClick={() => setSection("users")}
-          >
-            <span>Tài khoản &amp; Vai trò động</span>
-            {(overview?.counts.pending_users ?? 0) > 0 && (
-              <span
-                className="tabular"
-                style={{
-                  marginLeft: "auto",
-                  background: "#eab308",
-                  color: "#111827",
-                  borderRadius: 999,
-                  padding: "1px 8px",
-                  fontSize: 11,
-                  fontWeight: 800,
-                }}
-              >
-                {overview?.counts.pending_users}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={`nav-btn ${section === "config" ? "active" : ""}`}
-            onClick={() => setSection("config")}
-          >
-            <span>Tham số sys_config</span>
-          </button>
-
-          <button
-            type="button"
-            className={`nav-btn ${section === "audit" ? "active" : ""}`}
-            onClick={() => setSection("audit")}
-          >
-            <span>Nhật ký &amp; Job (Chỉ đọc)</span>
-          </button>
-
-          <button
-            type="button"
-            className={`nav-btn ${section === "security" ? "active" : ""}`}
-            onClick={() => setSection("security")}
-          >
-            <span>Đổi mật khẩu</span>
-            {mustChangePassword && (
-              <span
-                style={{
-                  marginLeft: "auto",
-                  background: "#eab308",
-                  color: "#111827",
-                  borderRadius: 999,
-                  padding: "1px 7px",
-                  fontSize: 10.5,
-                  fontWeight: 800,
-                }}
-              >
-                Mặc định
-              </span>
-            )}
-          </button>
-
-          <div
-            style={{
-              marginTop: "auto",
-              padding: "12px",
-              borderRadius: 10,
-              background: "rgba(255,255,255,0.08)",
-              color: "rgba(255,255,255,0.88)",
-              fontSize: 12,
-              lineHeight: 1.5,
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 700, color: "#eab308", marginBottom: 4 }}>
-                Dùng chung giao diện nghiệp vụ
+          <div className="sidebar-footer">
+            <div
+              style={{
+                padding: "12px",
+                borderRadius: 10,
+                background: "rgba(255,255,255,0.08)",
+                color: "rgba(255,255,255,0.88)",
+                fontSize: 12,
+                lineHeight: 1.5,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, color: "#eab308", marginBottom: 4 }}>
+                  Dùng chung giao diện nghiệp vụ
+                </div>
+                Phiên <code>sysadmin</code> truy cập trực tiếp Web Admin (<code>/</code>) và PWA (<code>/pwa</code>) với đủ 26 quyền như <code>ADMIN</code>; mọi thao tác đều ghi vào <code>inventory_audit_logs</code>.
               </div>
-              Phiên <code>sysadmin</code> truy cập trực tiếp Web Admin (<code>/</code>) và PWA (<code>/pwa</code>) với đủ 26 quyền như <code>ADMIN</code>; mọi thao tác đều ghi vào <code>inventory_audit_logs</code>.
+              <div style={{ display: "flex", gap: 6 }}>
+                <a
+                  href="/"
+                  style={{
+                    flex: 1,
+                    textAlign: "center",
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    background: "#7a1c24",
+                    color: "#fff",
+                    fontWeight: 700,
+                    textDecoration: "none",
+                    fontSize: 12,
+                  }}
+                >
+                  Web Admin /
+                </a>
+                <a
+                  href="/pwa"
+                  style={{
+                    flex: 1,
+                    textAlign: "center",
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    background: "rgba(255,255,255,0.16)",
+                    color: "#fff",
+                    fontWeight: 700,
+                    textDecoration: "none",
+                    fontSize: 12,
+                  }}
+                >
+                  PWA /pwa
+                </a>
+              </div>
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <a
-                href="/"
-                style={{
-                  flex: 1,
-                  textAlign: "center",
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  background: "#7a1c24",
-                  color: "#fff",
-                  fontWeight: 700,
-                  textDecoration: "none",
-                  fontSize: 12,
-                }}
-              >
-                Web Admin /
-              </a>
-              <a
-                href="/pwa"
-                style={{
-                  flex: 1,
-                  textAlign: "center",
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  background: "rgba(255,255,255,0.16)",
-                  color: "#fff",
-                  fontWeight: 700,
-                  textDecoration: "none",
-                  fontSize: 12,
-                }}
-              >
-                PWA /pwa
-              </a>
+
+            <div className="sidebar-profile-card">
+              <div className="sidebar-profile-name">
+                {initialActor.username || initialActor.email || initialActor.name}
+              </div>
+              <span className="sidebar-profile-role">
+                {initialActor.kind === "SYSADMIN"
+                  ? `Quản trị viên (${initialActor.roleLabel}) · v${sessionVersion}`
+                  : `Quản trị (${initialActor.roleLabel})`}
+              </span>
+              {initialActor.authenticated && (
+                <button
+                  type="button"
+                  className="sidebar-logout-btn"
+                  onClick={() => void handleLogout()}
+                >
+                  Đăng xuất
+                </button>
+              )}
             </div>
           </div>
         </aside>

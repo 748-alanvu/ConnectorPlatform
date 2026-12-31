@@ -137,5 +137,17 @@ describe("Kho Xưởng Bình An Google OAuth Login & Root Redirect Flow", () => 
     );
     expect(pendingPage).toContain("Đăng xuất");
     expect(pendingPage).toContain("/api/auth/logout");
+
+    // Production Web Admin UI cleanup checks
+    const webAdminUi = readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/WebAdminApp.tsx"),
+      "utf8",
+    );
+    expect(webAdminUi).not.toContain("PWA Mobile");
+    expect(webAdminUi).not.toContain("Khôi phục dữ liệu mẫu");
+    expect(webAdminUi).not.toContain("/api/inventory/reset");
+    expect(webAdminUi).not.toContain("Đổi vai trò hoặc tạm khóa tài khoản sẽ tự tăng");
+    expect(webAdminUi).toContain("sidebar-footer");
+    expect(webAdminUi).toContain("sidebar-profile-card");
   });
 });
