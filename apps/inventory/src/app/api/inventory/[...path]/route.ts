@@ -18,141 +18,13 @@ import {
   RoleKeySchema,
   RunEodJobSchema,
   UpdateProductSchema,
-  type ActorContext,
   type PermissionCode,
-  type RoleKey,
 } from "@connector-platform/inventory";
-import { readInventorySessionCookie } from "@/lib/auth-session";
-import { getInventoryService, type InventoryBackend } from "@/lib/server-store";
-import { SYSADMIN_SESSION_COOKIE, verifySysAdminSession } from "@/lib/sysadmin-session";
-
-const BUSINESS_MUTATION_RESOURCES = new Set([
-  "products",
-  "orders",
-  "nxt",
-  "inbound",
-  "outbound",
-  "disposals",
-  "snapshots",
-  "retroactive-requests",
-  "jobs",
-]);
-
-function extractClientIp(req: NextRequest): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  return req.headers.get("x-real-ip")?.trim() || "127.0.0.1";
-}
-
-async function resolveActor(req: NextRequest, service: InventoryBackend): Promise<ActorContext> {
-  const previewHeader = req.headers.get("x-inventory-preview-mode");
-  const session = readInventorySessionCookie(req);
-  const ipAddress = extractClientIp(req);
-
-  // When a real OAuth session cookie is present (and not in explicit dev role-preview), enforce live DB user status
-  if (session && previewHeader !== "1") {
-    const liveUser = await service.getUserSessionProfile(session.userId);
-    if (!liveUser) {
-      throw new InventoryError("SESSION_REVOKED", "Phiên đăng nhập không còn hợp lệ.", 401);
-    }
-    if (liveUser.status === "PENDING_APPROVAL") {
-      throw new InventoryError(
-        "ACCOUNT_PENDING_APPROVAL",
-        "Tài khoản đang chờ Admin phê duyệt. Không có quyền truy cập dữ liệu kho.",
-        403,
-      );
-    }
-    if (liveUser.status === "REJECTED") {
-      throw new InventoryError("ACCOUNT_REJECTED", "Tài khoản đã bị từ chối cấp quyền.", 403);
-    }
-    if (liveUser.status === "SUSPENDED") {
-      throw new InventoryError("ACCOUNT_LOCKED", "Tài khoản đã bị tạm khóa.", 401);
-    }
-    if (!liveUser.role) {
-      throw new InventoryError("ROLE_NOT_ASSIGNED", "Tài khoản chưa được gán vai trò.", 403);
-    }
-    if (liveUser.session_version !== session.sessionVersion) {
-      throw new InventoryError(
-        "SESSION_REVOKED",
-        "Vai trò hoặc trạng thái tài khoản đã thay đổi. Vui lòng tải lại trang.",
-        401,
-      );
-    }
-    return {
-      userId: liveUser.id,
-      role: liveUser.role,
-      sessionVersion: liveUser.session_version,
-      ipAddress,
-    };
-  }
-
-  // Standalone SysAdmin technical support session (Read-only on business resources; writes blocked with 403 SYSADMIN_READ_ONLY)
-  if (previewHeader !== "1") {
-    const rawSysToken = req.cookies.get(SYSADMIN_SESSION_COOKIE)?.value;
-    if (rawSysToken) {
-      const verified = verifySysAdminSession(rawSysToken);
-      if (!verified) {
-        throw new InventoryError("SESSION_REVOKED", "Phiên SysAdmin không hợp lệ hoặc đã hết hạn.", 401);
-      }
-      const liveSys = await service.getSysAdminAccountById(verified.sysadminId);
-      if (!liveSys || liveSys.status !== "ACTIVE" || liveSys.session_version !== verified.sessionVersion) {
-        throw new InventoryError("SESSION_REVOKED", "Phiên SysAdmin đã bị thu hồi.", 401);
-      }
-      return {
-        userId: "sysadmin",
-        role: "OWNER",
-        ipAddress,
-        isSysAdmin: true,
-        sysAdminUsername: liveSys.username,
-      };
-    }
-  }
-
-  const rawRole = (req.headers.get("x-inventory-role") ?? "OWNER").toUpperCase();
-  const parsed = RoleKeySchema.safeParse(rawRole);
-  const role: RoleKey = parsed.success ? parsed.data : "SALES";
-  const defaultUserByRole: Record<string, string> = {
-    OWNER: "u-01",
-    ADMIN: "u-01",
-    ACCOUNTANT: "u-02",
-    WAREHOUSE_MANAGER: "u-03",
-    WAREHOUSE_STAFF: "u-04",
-    SALES: "u-05",
-  };
-  const userId = req.headers.get("x-inventory-user-id") ?? defaultUserByRole[role] ?? "u-05";
-  const rawSession = req.headers.get("x-inventory-session-version");
-  const sessionVersion = rawSession ? Number(rawSession) : undefined;
-  return {
-    userId,
-    role,
-    sessionVersion: Number.isFinite(sessionVersion) ? sessionVersion : undefined,
-    ipAddress,
-  };
-}
-
-async function auditSysAdminBusinessWrite(
-  actor: ActorContext,
-  service: InventoryBackend,
-  method: string,
-  path: string[],
-  payload?: Record<string, unknown>,
-): Promise<void> {
-  const [resource, id, sub] = path;
-  if (!actor.isSysAdmin || !resource || !BUSINESS_MUTATION_RESOURCES.has(resource)) {
-    return;
-  }
-  await service.recordSysAdminAccessLog(actor, {
-    action_type: `SYSADMIN_${method}_${resource.toUpperCase()}${sub ? `_${sub.toUpperCase()}` : ""}`,
-    entity_table: resource,
-    entity_id: id,
-    target: `${method} /api/inventory/${path.join("/")}`,
-    new_values: payload && Object.keys(payload).length > 0 ? { payload } : undefined,
-    reason: `SysAdmin thực hiện thao tác nghiệp vụ ${method} /api/inventory/${path.join("/")}`,
-  });
-}
+import {
+  auditSysAdminBusinessRequest,
+  resolveBusinessActor,
+} from "@/lib/business-session";
+import { getInventoryService } from "@/lib/server-store";
 
 function errorResponse(err: unknown): NextResponse {
   if (err instanceof InventoryError) {
@@ -171,18 +43,11 @@ export async function GET(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = await resolveActor(req, service);
+    const actor = await resolveBusinessActor(req, service);
     const sp = req.nextUrl.searchParams;
     const [resource, id, sub] = path;
 
-    if (actor.isSysAdmin && resource && BUSINESS_MUTATION_RESOURCES.has(resource)) {
-      await service.recordSysAdminAccessLog(actor, {
-        action_type: `SYSADMIN_VIEW_${resource.toUpperCase()}`,
-        entity_table: resource,
-        entity_id: id,
-        target: `GET /api/inventory/${path.join("/")}`,
-      });
-    }
+    await auditSysAdminBusinessRequest(actor, service, "GET", path);
 
     if (resource === "nxt" && id === "export.csv") {
       const csv = await service.exportNxtCsv(actor, {
@@ -356,9 +221,11 @@ export async function POST(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = await resolveActor(req, service);
+    const actor = await resolveBusinessActor(req, service);
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-    await auditSysAdminBusinessWrite(actor, service, "POST", path, body);
+    await auditSysAdminBusinessRequest(actor, service, "POST", path, {
+      new_values: Object.keys(body).length > 0 ? { payload: body } : null,
+    });
     const [resource, id, sub] = path;
 
     if (resource === "reset") {
@@ -561,9 +428,11 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = await resolveActor(req, service);
+    const actor = await resolveBusinessActor(req, service);
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-    await auditSysAdminBusinessWrite(actor, service, "PATCH", path, body);
+    await auditSysAdminBusinessRequest(actor, service, "PATCH", path, {
+      new_values: Object.keys(body).length > 0 ? { payload: body } : null,
+    });
     const [resource, id, sub] = path;
 
     if (resource === "products" && id) {
@@ -623,8 +492,8 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
   try {
     const { path } = await context.params;
     const service = getInventoryService();
-    const actor = await resolveActor(req, service);
-    await auditSysAdminBusinessWrite(actor, service, "DELETE", path);
+    const actor = await resolveBusinessActor(req, service);
+    await auditSysAdminBusinessRequest(actor, service, "DELETE", path);
     const [resource, id] = path;
 
     if (resource === "products" && id) {

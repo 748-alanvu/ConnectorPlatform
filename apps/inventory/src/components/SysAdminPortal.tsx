@@ -4,16 +4,9 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AuditActorType,
   AuditLogEntry,
-  DailyInventorySnapshot,
-  DisposalHoldReport,
   EodJobScheduleConfig,
-  InventoryDocumentRecord,
   InventoryJobRun,
-  NxtRowFull,
-  OddLotDisposalOverview,
-  OrderRecord,
   PermissionCode,
-  PublicProduct,
   RoleDefinition,
   RoleKey,
   StaffUser,
@@ -21,8 +14,7 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 
-type SysAdminSection = "users" | "support" | "config" | "audit" | "security";
-type SupportSubTab = "nxt" | "products" | "orders" | "docs" | "disposals_snapshots";
+type SysAdminSection = "users" | "config" | "audit" | "security";
 
 interface InitialSysAdminActor {
   kind: "SYSADMIN" | "USERS_MANAGE";
@@ -75,15 +67,9 @@ function fmtDateTime(iso: string | null | undefined): string {
   return d.toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", hour12: false });
 }
 
-function fmtMoney(v: number | null | undefined): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
-  return `${Math.round(v).toLocaleString("vi-VN")} đ`;
-}
-
 export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdminActor }) {
   const [section, setSection] = useState<SysAdminSection>("users");
   const [usersTab, setUsersTab] = useState<"accounts" | "matrix">("accounts");
-  const [supportTab, setSupportTab] = useState<SupportSubTab>("nxt");
   const [auditTab, setAuditTab] = useState<"logs" | "jobs">("logs");
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -93,19 +79,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [configEntries, setConfigEntries] = useState<SysConfigEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [jobRuns, setJobRuns] = useState<InventoryJobRun[]>([]);
-
-  // Technical Support Read-Only state (loaded on demand when entering Support tab)
-  const [supportLoading, setSupportLoading] = useState(false);
-  const [supportNxt, setSupportNxt] = useState<NxtRowFull[]>([]);
-  const [supportProducts, setSupportProducts] = useState<PublicProduct[]>([]);
-  const [supportOrders, setSupportOrders] = useState<OrderRecord[]>([]);
-  const [supportInbound, setSupportInbound] = useState<InventoryDocumentRecord[]>([]);
-  const [supportOutbound, setSupportOutbound] = useState<InventoryDocumentRecord[]>([]);
-  const [supportDisposals, setSupportDisposals] = useState<{
-    holds: DisposalHoldReport;
-    odd_lots: OddLotDisposalOverview;
-  } | null>(null);
-  const [supportSnapshots, setSupportSnapshots] = useState<DailyInventorySnapshot[]>([]);
 
   // Pending user approval drafts
   const [pendingDrafts, setPendingDrafts] = useState<
@@ -273,44 +246,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   }, [auditFilter, showNotice, sysFetch]);
 
-  const loadSupportTab = useCallback(
-    async (tab: SupportSubTab) => {
-      setSupportLoading(true);
-      try {
-        if (tab === "nxt") {
-          const rows = await sysFetch<NxtRowFull[]>("support/nxt");
-          setSupportNxt(rows);
-        } else if (tab === "products") {
-          const rows = await sysFetch<PublicProduct[]>("support/products?include_archived=true");
-          setSupportProducts(rows);
-        } else if (tab === "orders") {
-          const rows = await sysFetch<OrderRecord[]>("support/orders");
-          setSupportOrders(rows);
-        } else if (tab === "docs") {
-          const [inb, out] = await Promise.all([
-            sysFetch<InventoryDocumentRecord[]>("support/inbound"),
-            sysFetch<InventoryDocumentRecord[]>("support/outbound"),
-          ]);
-          setSupportInbound(inb);
-          setSupportOutbound(out);
-        } else if (tab === "disposals_snapshots") {
-          const [disp, snaps] = await Promise.all([
-            sysFetch<{ holds: DisposalHoldReport; odd_lots: OddLotDisposalOverview }>("support/disposal-holds"),
-            sysFetch<DailyInventorySnapshot[]>("support/snapshots"),
-          ]);
-          setSupportDisposals(disp);
-          setSupportSnapshots(snaps);
-        }
-        void loadAuditLogs();
-      } catch (err) {
-        showNotice(err instanceof Error ? err.message : "Không thể tải dữ liệu hỗ trợ kỹ thuật.", "err");
-      } finally {
-        setSupportLoading(false);
-      }
-    },
-    [loadAuditLogs, showNotice, sysFetch],
-  );
-
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
@@ -318,12 +253,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   useEffect(() => {
     void loadAuditLogs();
   }, [loadAuditLogs]);
-
-  useEffect(() => {
-    if (section === "support") {
-      void loadSupportTab(supportTab);
-    }
-  }, [section, supportTab, loadSupportTab]);
 
   const allRoles = useMemo(() => rbac?.roles ?? [], [rbac?.roles]);
 
@@ -588,41 +517,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
-  const handleConfirmInboundFromPortal = async (docId: string, docNo: string) => {
-    try {
-      await sysFetch(`inbound/${docId}/confirm`, { method: "POST", body: JSON.stringify({}) });
-      showNotice(`Đã xác nhận phiếu nhập ${docNo} và ghi vào inventory_audit_logs.`);
-      await Promise.all([loadSupportTab("docs"), loadAuditLogs()]);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Xác nhận phiếu nhập thất bại.", "err");
-    }
-  };
-
-  const handleConfirmOutboundFromPortal = async (docId: string, docNo: string) => {
-    try {
-      await sysFetch(`outbound/${docId}/confirm`, { method: "POST", body: JSON.stringify({}) });
-      showNotice(`Đã xác nhận phiếu xuất ${docNo} và ghi vào inventory_audit_logs.`);
-      await Promise.all([loadSupportTab("docs"), loadAuditLogs()]);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Xác nhận phiếu xuất thất bại.", "err");
-    }
-  };
-
-  const handleRunEodFromPortal = async () => {
-    try {
-      const res = await sysFetch<{ start_date: string; end_date: string; snapshots_upserted: number }>(
-        "jobs/eod-recalc",
-        { method: "POST", body: JSON.stringify({}) },
-      );
-      showNotice(
-        `Đã chạy job chốt sổ (${res.start_date} → ${res.end_date}, ${res.snapshots_upserted} snapshots) & ghi audit log.`,
-      );
-      await Promise.all([loadAll(), loadSupportTab("disposals_snapshots"), loadAuditLogs()]);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Chạy job chốt sổ thất bại.", "err");
-    }
-  };
-
   const handleLogout = async () => {
     await fetch("/api/sysadmin/auth/logout", { method: "POST" });
     window.location.replace("/sysadmin");
@@ -647,12 +541,26 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           <div>
             <div className="brand-title">Kho Xưởng Bình An — Cổng Quản Trị Hệ Thống</div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
-              Route độc lập <code>/sysadmin</code> · Toàn quyền Vận hành kho &amp; Cấu hình hệ thống · Vai trò động · Tracking Audit Log đầy đủ (UTC+7)
+              Cấu hình chuyên biệt <code>/sysadmin</code> · Dùng chung giao diện nghiệp vụ chính <code>/</code> &amp; <code>/pwa</code> (quyền tương đương <code>ADMIN</code>, tracking Audit Log UTC+7)
             </div>
           </div>
         </div>
 
         <div className="header-controls">
+          <a
+            href="/"
+            className="btn-primary"
+            style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
+          >
+            Mở Web Admin (/)
+          </a>
+          <a
+            href="/pwa"
+            className="btn-secondary"
+            style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
+          >
+            Mở PWA (/pwa)
+          </a>
           <span
             style={{
               background: "#eef2f7",
@@ -696,7 +604,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               padding: "8px 12px 4px",
             }}
           >
-            Quản trị & Hỗ trợ kỹ thuật
+            Cấu hình hệ thống
           </div>
 
           <button
@@ -704,7 +612,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             className={`nav-btn ${section === "users" ? "active" : ""}`}
             onClick={() => setSection("users")}
           >
-            <span>Tài khoản & Vai trò động</span>
+            <span>Tài khoản &amp; Vai trò động</span>
             {(overview?.counts.pending_users ?? 0) > 0 && (
               <span
                 className="tabular"
@@ -725,14 +633,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
 
           <button
             type="button"
-            className={`nav-btn ${section === "support" ? "active" : ""}`}
-            onClick={() => setSection("support")}
-          >
-            <span>Nghiệp vụ kho (Toàn quyền)</span>
-          </button>
-
-          <button
-            type="button"
             className={`nav-btn ${section === "config" ? "active" : ""}`}
             onClick={() => setSection("config")}
           >
@@ -744,7 +644,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             className={`nav-btn ${section === "audit" ? "active" : ""}`}
             onClick={() => setSection("audit")}
           >
-            <span>Nhật ký & Job (Chỉ đọc)</span>
+            <span>Nhật ký &amp; Job (Chỉ đọc)</span>
           </button>
 
           <button
@@ -776,15 +676,54 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               padding: "12px",
               borderRadius: 10,
               background: "rgba(255,255,255,0.08)",
-              color: "rgba(255,255,255,0.85)",
+              color: "rgba(255,255,255,0.88)",
               fontSize: 12,
               lineHeight: 1.5,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
             }}
           >
-            <div style={{ fontWeight: 700, color: "#eab308", marginBottom: 4 }}>
-              Toàn quyền &amp; Tracking Audit Log
+            <div>
+              <div style={{ fontWeight: 700, color: "#eab308", marginBottom: 4 }}>
+                Dùng chung giao diện nghiệp vụ
+              </div>
+              Phiên <code>sysadmin</code> truy cập trực tiếp Web Admin (<code>/</code>) và PWA (<code>/pwa</code>) với đủ 26 quyền như <code>ADMIN</code>; mọi thao tác đều ghi vào <code>inventory_audit_logs</code>.
             </div>
-            <code>sysadmin</code> có đầy đủ quyền vận hành kho, đơn hàng, nhập/xuất, giá vốn, snapshot và cấu hình hệ thống (ẩn khỏi danh sách nhân sự nghiệp vụ). Mọi thao tác đọc/ghi/duyệt đều ghi đầy đủ vào <code>inventory_audit_logs</code> kèm IP &amp; UTC+7.
+            <div style={{ display: "flex", gap: 6 }}>
+              <a
+                href="/"
+                style={{
+                  flex: 1,
+                  textAlign: "center",
+                  padding: "6px 8px",
+                  borderRadius: 8,
+                  background: "#7a1c24",
+                  color: "#fff",
+                  fontWeight: 700,
+                  textDecoration: "none",
+                  fontSize: 12,
+                }}
+              >
+                Web Admin /
+              </a>
+              <a
+                href="/pwa"
+                style={{
+                  flex: 1,
+                  textAlign: "center",
+                  padding: "6px 8px",
+                  borderRadius: 8,
+                  background: "rgba(255,255,255,0.16)",
+                  color: "#fff",
+                  fontWeight: 700,
+                  textDecoration: "none",
+                  fontSize: 12,
+                }}
+              >
+                PWA /pwa
+              </a>
+            </div>
           </div>
         </aside>
 
@@ -898,14 +837,14 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                     className={usersTab === "accounts" ? "btn-primary" : "btn-secondary"}
                     onClick={() => setUsersTab("accounts")}
                   >
-                    Tài khoản & Duyệt ({rbac.users.length})
+                    Tài khoản &amp; Duyệt ({rbac.users.length})
                   </button>
                   <button
                     type="button"
                     className={usersTab === "matrix" ? "btn-primary" : "btn-secondary"}
                     onClick={() => setUsersTab("matrix")}
                   >
-                    Ma trận RBAC & Vai trò động ({allRoles.length} vai trò × 26 quyền)
+                    Ma trận RBAC &amp; Vai trò động ({allRoles.length} vai trò × 26 quyền)
                   </button>
                 </div>
 
@@ -1021,7 +960,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                         Tài khoản Gmail đang chờ phê duyệt ({rbac.pending_users.length})
                       </strong>
                       <span style={{ fontSize: 12, color: "#92400e" }}>
-                        User PENDING_APPROVAL bị chặn 100% ở tầng RLS cho tới khi được cấp vai trò & kho
+                        User PENDING_APPROVAL bị chặn 100% ở tầng RLS cho tới khi được cấp vai trò &amp; kho
                       </span>
                     </div>
 
@@ -1034,7 +973,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                         <table style={{ width: "100%", borderCollapse: "collapse" }}>
                           <thead>
                             <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                              <th style={{ padding: "10px 12px" }}>Họ tên & Gmail</th>
+                              <th style={{ padding: "10px 12px" }}>Họ tên &amp; Gmail</th>
                               <th style={{ padding: "10px 12px" }}>Gán vai trò</th>
                               <th style={{ padding: "10px 12px" }}>Gán kho mặc định</th>
                               <th style={{ padding: "10px 12px" }}>Ghi chú duyệt / từ chối</th>
@@ -1107,7 +1046,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                                       style={{ marginRight: 6 }}
                                       onClick={() => void handleApproveUser(u)}
                                     >
-                                      Duyệt & Cấp quyền
+                                      Duyệt &amp; Cấp quyền
                                     </button>
                                     <button
                                       type="button"
@@ -1145,7 +1084,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       }}
                     >
                       <strong style={{ color: "var(--navy)" }}>
-                        Danh sách nhân sự nghiệp vụ & Kiểm soát phiên real-time ({managedUsers.length})
+                        Danh sách nhân sự nghiệp vụ &amp; Kiểm soát phiên real-time ({managedUsers.length})
                       </strong>
                       <span style={{ fontSize: 12, color: "var(--muted)" }}>
                         Tài khoản hạ tầng <code>sysadmin</code> được ẩn khỏi danh sách nhân sự nghiệp vụ
@@ -1408,7 +1347,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                         <thead>
                           <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
                             <th style={{ padding: "9px 12px" }}>Mã vai trò</th>
-                            <th style={{ padding: "9px 12px" }}>Tên hiển thị & Mô tả</th>
+                            <th style={{ padding: "9px 12px" }}>Tên hiển thị &amp; Mô tả</th>
                             <th style={{ padding: "9px 12px" }}>Loại</th>
                             <th style={{ padding: "9px 12px", textAlign: "right" }}>Số quyền</th>
                             <th style={{ padding: "9px 12px", textAlign: "right" }}>Nhân sự</th>
@@ -1494,14 +1433,14 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                   >
                     <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
                       <strong style={{ color: "var(--navy)" }}>
-                        Ma trận 26 quyền nguyên tử × {allRoles.length} vai trò (đổi quyền tự động tăng session_version & ghi audit log)
+                        Ma trận 26 quyền nguyên tử × {allRoles.length} vai trò (đổi quyền tự động tăng session_version &amp; ghi audit log)
                       </strong>
                     </div>
                     <div style={{ overflowX: "auto" }}>
                       <table style={{ width: "100%", borderCollapse: "collapse" }}>
                         <thead>
                           <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                            <th style={{ padding: "10px 12px", minWidth: 260 }}>Mã quyền & Mô tả</th>
+                            <th style={{ padding: "10px 12px", minWidth: 260 }}>Mã quyền &amp; Mô tả</th>
                             {allRoles.map((r) => (
                               <th key={r.key} style={{ padding: "10px 10px", textAlign: "center", fontSize: 12 }}>
                                 <div>{r.labelVi}</div>
@@ -1554,344 +1493,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
-          {/* SECTION 2: FULL BUSINESS OPERATIONS & TECHNICAL SUPPORT (FULL ACCESS + FULL AUDIT LOG) */}
-          {section === "support" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div
-                style={{
-                  background: "#ecfdf5",
-                  border: "1px solid #6ee7b7",
-                  borderRadius: 12,
-                  padding: "12px 16px",
-                  color: "#065f46",
-                  fontSize: 13,
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                }}
-              >
-                <div>
-                  <strong>Toàn quyền Vận hành &amp; Hỗ trợ (SYSADMIN Full Access):</strong> Tài khoản <code>sysadmin</code> có đầy đủ quyền đọc/ghi/duyệt trên kho, đơn hàng, nhập/xuất, giá vốn, khu chờ hủy và snapshot. Mọi thao tác đều được ghi đầy đủ vào <code>inventory_audit_logs</code> kèm <code>actor_type = SYSADMIN</code>, IP và thời gian UTC+7.
-                </div>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  style={{ whiteSpace: "nowrap" }}
-                  onClick={() => void handleRunEodFromPortal()}
-                >
-                  Chạy Job Chốt sổ &amp; Snapshot
-                </button>
-              </div>
-
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                {(
-                  [
-                    ["nxt", "Báo cáo NXT & Giá vốn"],
-                    ["products", "SKU & Tồn kho"],
-                    ["orders", "Đơn hàng"],
-                    ["docs", "Phiếu Nhập / Xuất"],
-                    ["disposals_snapshots", "Khu chờ hủy & Snapshot"],
-                  ] as Array<[SupportSubTab, string]>
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={supportTab === key ? "btn-primary" : "btn-secondary"}
-                    onClick={() => setSupportTab(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ marginLeft: "auto" }}
-                  onClick={() => void loadSupportTab(supportTab)}
-                >
-                  Tải lại dữ liệu
-                </button>
-              </div>
-
-              {supportLoading ? (
-                <div style={{ padding: 20, background: "#fff", borderRadius: 12, border: "1px solid var(--border)" }}>
-                  Đang tải dữ liệu nghiệp vụ ở chế độ chỉ đọc...
-                </div>
-              ) : (
-                <>
-                  {supportTab === "nxt" && (
-                    <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                      <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                        <strong style={{ color: "var(--navy)" }}>Báo cáo Nhập – Xuất – Tồn & Giá vốn ({supportNxt.length} SKU — Chỉ đọc)</strong>
-                      </div>
-                      <div style={{ overflowX: "auto" }}>
-                        <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                          <thead>
-                            <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                              <th style={{ padding: "9px 10px" }}>SKU</th>
-                              <th style={{ padding: "9px 10px" }}>Tên sản phẩm</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Đầu kỳ</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Nhập</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Xuất</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Cuối kỳ</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Giá vốn BQ</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Giá trị cuối kỳ</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {supportNxt.map((row, idx) => (
-                              <tr key={row.product_id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                <td style={{ padding: "8px 10px", fontWeight: 700 }}>{row.sku_code}</td>
-                                <td style={{ padding: "8px 10px" }}>{row.product_name}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{row.opening_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{row.inbound_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{row.outbound_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right", fontWeight: 700 }}>{row.closing_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{fmtMoney(row.unit_cost)}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right", fontWeight: 700 }}>{fmtMoney(row.closing_val)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </section>
-                  )}
-
-                  {supportTab === "products" && (
-                    <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                      <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                        <strong style={{ color: "var(--navy)" }}>Danh mục SKU, Tồn kho & Giá vốn ({supportProducts.length} — Chỉ đọc)</strong>
-                      </div>
-                      <div style={{ overflowX: "auto" }}>
-                        <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                          <thead>
-                            <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                              <th style={{ padding: "9px 10px" }}>SKU / Khổ</th>
-                              <th style={{ padding: "9px 10px" }}>Tên hàng</th>
-                              <th style={{ padding: "9px 10px" }}>Vị trí</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Tồn vật lý</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Tồn tạm giữ</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Chờ hủy</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Giá vốn BQ</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Giá bán</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {supportProducts.map((p, idx) => (
-                              <tr key={p.id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                <td style={{ padding: "8px 10px", fontWeight: 700 }}>
-                                  {p.sku_code} {p.width_cm ? `(${p.width_cm}cm)` : ""}
-                                </td>
-                                <td style={{ padding: "8px 10px" }}>{p.name}</td>
-                                <td style={{ padding: "8px 10px" }}><code>{p.location_code}</code></td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right", fontWeight: 700 }}>{p.on_hand_qty} {p.unit}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{p.reserved_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{p.damaged_qty}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{fmtMoney(p.avg_cost_price)}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{fmtMoney(p.sale_price)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </section>
-                  )}
-
-                  {supportTab === "orders" && (
-                    <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                      <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                        <strong style={{ color: "var(--navy)" }}>Danh sách Đơn hàng ({supportOrders.length} — Chỉ đọc)</strong>
-                      </div>
-                      <div style={{ overflowX: "auto" }}>
-                        <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                          <thead>
-                            <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                              <th style={{ padding: "9px 10px" }}>Mã đơn</th>
-                              <th style={{ padding: "9px 10px" }}>Ngày</th>
-                              <th style={{ padding: "9px 10px" }}>Khách hàng</th>
-                              <th style={{ padding: "9px 10px" }}>Trạng thái đơn</th>
-                              <th style={{ padding: "9px 10px" }}>Thanh toán</th>
-                              <th style={{ padding: "9px 10px", textAlign: "right" }}>Tổng tiền</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {supportOrders.map((o, idx) => (
-                              <tr key={o.id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                <td style={{ padding: "8px 10px", fontWeight: 700 }}>{o.order_no}</td>
-                                <td className="tabular" style={{ padding: "8px 10px" }}>{o.order_date}</td>
-                                <td style={{ padding: "8px 10px" }}>{o.customer_name} · {o.customer_phone}</td>
-                                <td style={{ padding: "8px 10px" }}>{o.order_status}</td>
-                                <td style={{ padding: "8px 10px" }}>{o.payment_status}</td>
-                                <td className="tabular" style={{ padding: "8px 10px", textAlign: "right", fontWeight: 700 }}>{fmtMoney(o.total_amount)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </section>
-                  )}
-
-                  {supportTab === "docs" && (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 14 }}>
-                      <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                        <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                          <strong style={{ color: "var(--navy)" }}>Phiếu nhập kho ({supportInbound.length} — Chỉ đọc)</strong>
-                        </div>
-                        <div style={{ overflowX: "auto" }}>
-                          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                            <thead>
-                              <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                                <th style={{ padding: "9px 10px" }}>Số phiếu</th>
-                                <th style={{ padding: "9px 10px" }}>Ngày</th>
-                                <th style={{ padding: "9px 10px" }}>NCC</th>
-                                <th style={{ padding: "9px 10px" }}>Trạng thái</th>
-                                <th style={{ padding: "9px 10px" }}>Chi tiết (SL × Đơn giá nhập)</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Thao tác</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {supportInbound.map((d, idx) => (
-                                <tr key={d.id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                  <td style={{ padding: "8px 10px", fontWeight: 700 }}>{d.document_no}</td>
-                                  <td className="tabular" style={{ padding: "8px 10px" }}>{d.doc_date}</td>
-                                  <td style={{ padding: "8px 10px" }}>{d.supplier_name || d.supplier_code || "—"}</td>
-                                  <td style={{ padding: "8px 10px" }}>{d.doc_status}</td>
-                                  <td style={{ padding: "8px 10px", fontSize: 12 }}>
-                                    {d.items.map((it) => `${it.sku_code}: ${it.qty}${it.unit} × ${fmtMoney(it.unit_cost)}`).join(" | ")}
-                                  </td>
-                                  <td style={{ padding: "8px 10px", textAlign: "right" }}>
-                                    {d.doc_status === "NEW" ? (
-                                      <button
-                                        type="button"
-                                        className="btn-primary"
-                                        style={{ padding: "4px 10px", fontSize: 12 }}
-                                        onClick={() => void handleConfirmInboundFromPortal(d.id, d.document_no)}
-                                      >
-                                        Xác nhận nhập
-                                      </button>
-                                    ) : (
-                                      <span style={{ fontSize: 12, color: "var(--muted)" }}>—</span>
-                                    )}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </section>
-
-                      <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                        <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                          <strong style={{ color: "var(--navy)" }}>Phiếu xuất kho ({supportOutbound.length} — Chỉ đọc)</strong>
-                        </div>
-                        <div style={{ overflowX: "auto" }}>
-                          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                            <thead>
-                              <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                                <th style={{ padding: "9px 10px" }}>Số phiếu</th>
-                                <th style={{ padding: "9px 10px" }}>Ngày</th>
-                                <th style={{ padding: "9px 10px" }}>Lý do / Người nhận</th>
-                                <th style={{ padding: "9px 10px" }}>Trạng thái</th>
-                                <th style={{ padding: "9px 10px" }}>Chi tiết SKU</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Thao tác</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {supportOutbound.map((d, idx) => (
-                                <tr key={d.id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                  <td style={{ padding: "8px 10px", fontWeight: 700 }}>{d.document_no}</td>
-                                  <td className="tabular" style={{ padding: "8px 10px" }}>{d.doc_date}</td>
-                                  <td style={{ padding: "8px 10px" }}>{d.outbound_reason} · {d.receiver_name || "—"}</td>
-                                  <td style={{ padding: "8px 10px" }}>{d.doc_status}</td>
-                                  <td style={{ padding: "8px 10px", fontSize: 12 }}>
-                                    {d.items.map((it) => `${it.sku_code}: ${it.qty}${it.unit}`).join(" | ")}
-                                  </td>
-                                  <td style={{ padding: "8px 10px", textAlign: "right" }}>
-                                    {d.doc_status === "NEW" ? (
-                                      <button
-                                        type="button"
-                                        className="btn-primary"
-                                        style={{ padding: "4px 10px", fontSize: 12 }}
-                                        onClick={() => void handleConfirmOutboundFromPortal(d.id, d.document_no)}
-                                      >
-                                        Xác nhận xuất
-                                      </button>
-                                    ) : (
-                                      <span style={{ fontSize: 12, color: "var(--muted)" }}>—</span>
-                                    )}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </section>
-                    </div>
-                  )}
-
-                  {supportTab === "disposals_snapshots" && (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 14 }}>
-                      <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
-                        <strong style={{ color: "var(--navy)" }}>Khu chờ hủy & Vải lẻ &lt; 1m (Chỉ đọc)</strong>
-                        {supportDisposals && (
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginTop: 10, fontSize: 13 }}>
-                            <span>Chờ hủy: <strong className="tabular">{supportDisposals.holds.summary.pending_hold_qty}m</strong> ({fmtMoney(supportDisposals.holds.summary.pending_hold_value)})</span>
-                            <span>Đã hủy: <strong className="tabular">{supportDisposals.holds.summary.disposed_qty}m</strong> ({fmtMoney(supportDisposals.holds.summary.disposed_value)})</span>
-                            <span>Đề xuất vải lẻ &lt; 1m: <strong className="tabular">{supportDisposals.odd_lots.suggestions.length} SKU</strong></span>
-                          </div>
-                        )}
-                      </section>
-
-                      <section style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
-                        <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
-                          <strong style={{ color: "var(--navy)" }}>Snapshot tồn đầu/cuối kỳ NXT ({supportSnapshots.length} — Chỉ đọc)</strong>
-                        </div>
-                        <div style={{ overflowX: "auto" }}>
-                          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                            <thead>
-                              <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
-                                <th style={{ padding: "9px 10px" }}>Ngày</th>
-                                <th style={{ padding: "9px 10px" }}>SKU</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Đầu kỳ</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Nhập / Xuất</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Cuối kỳ</th>
-                                <th style={{ padding: "9px 10px", textAlign: "right" }}>Giá vốn</th>
-                                <th style={{ padding: "9px 10px" }}>Dirty</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {supportSnapshots.length === 0 ? (
-                                <tr>
-                                  <td colSpan={7} style={{ padding: 16, textAlign: "center", color: "var(--muted)" }}>
-                                    Chưa có snapshot cuối ngày nào.
-                                  </td>
-                                </tr>
-                              ) : (
-                                supportSnapshots.map((s, idx) => (
-                                  <tr key={s.id} style={{ borderTop: "1px solid var(--border)", background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff" }}>
-                                    <td className="tabular" style={{ padding: "8px 10px" }}>{s.snapshot_date}</td>
-                                    <td style={{ padding: "8px 10px", fontWeight: 700 }}>{s.sku_code}</td>
-                                    <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{s.opening_qty}</td>
-                                    <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>+{s.inbound_qty} / -{s.outbound_qty}</td>
-                                    <td className="tabular" style={{ padding: "8px 10px", textAlign: "right", fontWeight: 700 }}>{s.closing_qty}</td>
-                                    <td className="tabular" style={{ padding: "8px 10px", textAlign: "right" }}>{fmtMoney(s.unit_cost)}</td>
-                                    <td style={{ padding: "8px 10px" }}>{s.is_dirty ? "Cần tính lại" : "Sạch"}</td>
-                                  </tr>
-                                ))
-                              )}
-                            </tbody>
-                          </table>
-                        </div>
-                      </section>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {/* SECTION 3: SYS_CONFIG MANAGEMENT */}
+          {/* SECTION 2: SYS_CONFIG MANAGEMENT */}
           {section === "config" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <form
@@ -2063,7 +1665,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
-          {/* SECTION 4: READ-ONLY AUDIT LOGS (WITH ACTOR_TYPE, IP, UTC+7) & JOB RUNS */}
+          {/* SECTION 3: READ-ONLY AUDIT LOGS (WITH ACTOR_TYPE, IP, UTC+7) & JOB RUNS */}
           {section === "audit" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -2093,7 +1695,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                     borderRadius: 999,
                   }}
                 >
-                  Chế độ CHỈ ĐỌC · Ghi đầy đủ actor_type, IP & thời gian UTC+7
+                  Chế độ CHỈ ĐỌC · Ghi đầy đủ actor_type, IP &amp; thời gian UTC+7
                 </span>
               </div>
 
@@ -2115,7 +1717,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
                     >
                       <option value="">Mọi actor_type</option>
-                      <option value="SYSADMIN">SYSADMIN (Hạ tầng / Hỗ trợ)</option>
+                      <option value="SYSADMIN">SYSADMIN (Tài khoản hạ tầng)</option>
                       <option value="BUSINESS_USER">BUSINESS_USER (Nhân sự)</option>
                     </select>
                     <input
@@ -2135,9 +1737,11 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       <option value="inventory_users">inventory_users</option>
                       <option value="inventory_sysadmin_accounts">inventory_sysadmin_accounts</option>
                       <option value="sys_config">sys_config</option>
-                      <option value="nxt_report">nxt_report</option>
+                      <option value="nxt">nxt</option>
                       <option value="products">products</option>
                       <option value="orders">orders</option>
+                      <option value="inbound">inbound</option>
+                      <option value="outbound">outbound</option>
                       <option value="inventory_documents">inventory_documents</option>
                     </select>
                     <button type="button" className="btn-secondary" onClick={() => void loadAuditLogs()}>
@@ -2153,7 +1757,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                           <th style={{ padding: "10px 12px" }}>actor_type / IP</th>
                           <th style={{ padding: "10px 12px" }}>Hành động</th>
                           <th style={{ padding: "10px 12px" }}>Bảng / Đối tượng</th>
-                          <th style={{ padding: "10px 12px" }}>Lý do & Chi tiết</th>
+                          <th style={{ padding: "10px 12px" }}>Lý do &amp; Chi tiết</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2311,7 +1915,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
-          {/* SECTION 5: CHANGE SYSADMIN PASSWORD */}
+          {/* SECTION 4: CHANGE SYSADMIN PASSWORD */}
           {section === "security" && (
             <section
               style={{

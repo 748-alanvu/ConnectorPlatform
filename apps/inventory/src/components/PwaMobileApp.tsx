@@ -32,7 +32,7 @@ type PwaRole = "OWNER" | "WAREHOUSE_MANAGER" | "SALES";
 type TabId = "home" | "orders" | "slips" | "nxt" | "lookup";
 
 function mapRoleToPwa(r: RoleKey): PwaRole {
-  if (r === "OWNER") return "OWNER";
+  if (r === "OWNER" || r === "ADMIN") return "OWNER";
   if (r === "WAREHOUSE_MANAGER" || r === "WAREHOUSE_STAFF") return "WAREHOUSE_MANAGER";
   return "SALES";
 }

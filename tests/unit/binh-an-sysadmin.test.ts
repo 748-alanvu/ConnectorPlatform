@@ -20,6 +20,11 @@ import {
   signInventorySession,
 } from "../../apps/inventory/src/lib/auth-session";
 import { SYSADMIN_SESSION_COOKIE } from "../../apps/inventory/src/lib/sysadmin-session";
+import {
+  auditSysAdminBusinessRequest,
+  handleAuthMeRequest,
+  resolveBusinessActor,
+} from "../../apps/inventory/src/lib/business-session";
 
 const OWNER: ActorContext = { userId: "u-01", role: "OWNER" };
 const ACCOUNTANT: ActorContext = { userId: "u-02", role: "ACCOUNTANT" };
@@ -732,11 +737,15 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
       "utf8",
     );
 
-    // SysAdminPortal routes through /api/sysadmin/* with full access (no SYSADMIN_READ_ONLY block)
+    // SysAdminPortal only hosts dedicated governance sections (no duplicated business menus) + quick links to / and /pwa
     expect(sysAdminUi).toContain("/api/sysadmin/");
     expect(sysAdminUi).not.toContain("/api/inventory/");
-    expect(sysAdminUi).toContain("support/nxt");
+    expect(sysAdminUi).not.toContain("support/nxt");
+    expect(sysAdminUi).not.toContain("Hỗ trợ kỹ thuật");
+    expect(sysAdminUi).not.toContain("Nghiệp vụ kho");
     expect(sysAdminUi).not.toContain("SYSADMIN_READ_ONLY");
+    expect(sysAdminUi).toContain('href="/"');
+    expect(sysAdminUi).toContain('href="/pwa"');
 
     // Business Web Admin (/) and PWA (/pwa) stay cleanly isolated without links to /sysadmin
     expect(webAdminUi.toLowerCase()).not.toContain("/sysadmin");
@@ -960,5 +969,113 @@ describe("Unit & Route Tests: Kho Xưởng Bình An Standalone /sysadmin Portal"
     );
     expect(logoutRes.status).toBe(200);
     expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+
+  it("recognizes binh_an_sysadmin_session on shared business UI (/ and /pwa via /api/auth/me) and /api/inventory/* with full 26 ADMIN permissions + full audit logging", async () => {
+    const svc = new BinhAnInventoryService({ seed: true });
+
+    // 1. Login on /sysadmin -> obtain binh_an_sysadmin_session HttpOnly cookie
+    const loginRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.88" },
+        body: JSON.stringify({ username: "sysadmin", password: "abcd@1234" }),
+      }),
+      ["auth", "login"],
+      svc,
+    );
+    expect(loginRes.status).toBe(200);
+    const cookieV1 = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+    // 2. Visiting / or /pwa calls GET /api/auth/me -> recognizes sysadmin session as ACTIVE ADMIN
+    const meRes = await handleAuthMeRequest(
+      new Request("http://localhost/api/auth/me", {
+        method: "GET",
+        headers: { cookie: cookieV1 },
+      }),
+      svc,
+      { oauthConfigured: true },
+    );
+    expect(meRes.status).toBe(200);
+    const meJson = (await meRes.json()) as {
+      data: {
+        authenticated: boolean;
+        auth_kind: string;
+        user: { id: string; role: string; status: string; account_identifier: string };
+      };
+    };
+    expect(meJson.data.authenticated).toBe(true);
+    expect(meJson.data.auth_kind).toBe("SYSADMIN");
+    expect(meJson.data.user.role).toBe("ADMIN");
+    expect(meJson.data.user.status).toBe("ACTIVE");
+    expect(meJson.data.user.account_identifier).toBe("sysadmin");
+
+    // 3. Business /api/inventory/* resolves actor with role=ADMIN (all 26 atomic permissions) + isSysAdmin=true
+    const bizReq = new Request("http://localhost/api/inventory/nxt", {
+      method: "GET",
+      headers: { cookie: cookieV1, "x-forwarded-for": "198.51.100.88" },
+    });
+    const actor = await resolveBusinessActor(bizReq, svc);
+    expect(actor.role).toBe("ADMIN");
+    expect(actor.isSysAdmin).toBe(true);
+    expect(actor.ipAddress).toBe("198.51.100.88");
+
+    const perms = svc.getActorPermissions(actor);
+    expect(perms.size).toBe(26);
+    expect(perms.has("nxt.view_cost")).toBe(true);
+    expect(perms.has("inbound.confirm")).toBe(true);
+    expect(perms.has("outbound.confirm")).toBe(true);
+    expect(perms.has("orders.refund")).toBe(true);
+
+    // 4. Perform business read & write through shared inventory APIs -> succeeds + writes audit log
+    const nxtRows = svc.getNxtReport(actor);
+    expect(nxtRows.length).toBeGreaterThan(0);
+    expect("unit_cost" in nxtRows[0]!).toBe(true);
+    await auditSysAdminBusinessRequest(actor, svc, "GET", ["nxt"]);
+
+    const prod = svc.createProduct(actor, {
+      sku_code: "BA-SHARED-UI-01",
+      width_cm: 320,
+      name: "Vải tạo qua Web Admin bởi SysAdmin",
+      default_cost: 98000,
+      sale_price: 145000,
+      on_hand_qty: 20,
+    });
+    await auditSysAdminBusinessRequest(actor, svc, "POST", ["products"], {
+      new_values: { id: prod.id, sku_code: prod.sku_code },
+    });
+
+    const sysLogs = svc.listAuditLogs(OWNER, { actor_type: "SYSADMIN" });
+    const actionSet = new Set(sysLogs.map((l) => l.action_type));
+    expect(actionSet.has("SYSADMIN_VIEW_NXT")).toBe(true);
+    expect(actionSet.has("SYSADMIN_POST_PRODUCTS")).toBe(true);
+    const postProdLog = sysLogs.find((l) => l.action_type === "SYSADMIN_POST_PRODUCTS")!;
+    expect(postProdLog.ip_address).toBe("198.51.100.88");
+    expect(postProdLog.occurred_at_vn).toMatch(/\+07:00$/);
+
+    // 5. After password change, stale v1 cookie is immediately rejected on BOTH /api/auth/me AND /api/inventory/*
+    svc.changeSysAdminPassword("00000000-0000-0000-0000-000000000901", {
+      current_password: "abcd@1234",
+      new_password: "NewStrong@2026!",
+      confirm_password: "NewStrong@2026!",
+    });
+
+    const staleMeRes = await handleAuthMeRequest(
+      new Request("http://localhost/api/auth/me", { headers: { cookie: cookieV1 } }),
+      svc,
+      { oauthConfigured: true },
+    );
+    const staleMeJson = (await staleMeRes.json()) as {
+      data: { authenticated: boolean; session_revoked: boolean };
+    };
+    expect(staleMeJson.data.authenticated).toBe(false);
+    expect(staleMeJson.data.session_revoked).toBe(true);
+
+    await expect(
+      resolveBusinessActor(
+        new Request("http://localhost/api/inventory/products", { headers: { cookie: cookieV1 } }),
+        svc,
+      ),
+    ).rejects.toMatchObject({ code: "SESSION_REVOKED", statusCode: 401 });
   });
 });
