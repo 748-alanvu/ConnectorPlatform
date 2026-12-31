@@ -65,9 +65,21 @@ function LoginFormContent() {
 
   const handleGoogleOAuth = async () => {
     setError(null);
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim().replace(/\/+$/, "");
-    if (!supabaseUrl || supabaseUrl.includes("<project-ref>")) {
+    const rawSupabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+    if (!rawSupabaseUrl || rawSupabaseUrl.includes("<project-ref>")) {
       setError("Hệ thống đăng nhập Google OAuth chưa được cấu hình. Vui lòng liên hệ quản trị viên.");
+      return;
+    }
+
+    let supabaseOrigin: string;
+    try {
+      const parsed = new URL(rawSupabaseUrl);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new Error("Invalid protocol");
+      }
+      supabaseOrigin = parsed.origin;
+    } catch {
+      setError("Cấu hình NEXT_PUBLIC_SUPABASE_URL không hợp lệ. Vui lòng liên hệ quản trị viên.");
       return;
     }
 
@@ -78,11 +90,11 @@ function LoginFormContent() {
       sessionStorage.setItem("binh_an_oauth_next", nextPath);
       const redirectTo = `${window.location.origin}/auth/callback`;
       const authUrl =
-        `${supabaseUrl}/auth/v1/authorize?provider=google` +
+        `${supabaseOrigin}/auth/v1/authorize?provider=google` +
         `&redirect_to=${encodeURIComponent(redirectTo)}` +
         `&code_challenge=${encodeURIComponent(challenge)}` +
         `&code_challenge_method=S256` +
-        `&query_params=${encodeURIComponent("prompt=select_account")}`;
+        `&prompt=select_account`;
       window.location.href = authUrl;
     } catch {
       setError("Không thể khởi tạo phiên đăng nhập Google OAuth.");
