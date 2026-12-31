@@ -95,32 +95,75 @@ function LoginFormContent() {
       style={{
         minHeight: "100vh",
         display: "flex",
+        flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        padding: 20,
-        background: "#F4F6F9",
+        padding: "24px 16px",
+        background: "linear-gradient(180deg, #F8FAFC 0%, #EEF2F6 100%)",
       }}
     >
       <div
         className="card"
         style={{
-          maxWidth: 420,
+          maxWidth: 440,
           width: "100%",
-          padding: 32,
+          padding: "36px 32px 28px",
+          borderRadius: 20,
+          border: "1px solid #E5E7EB",
+          boxShadow: "0 14px 36px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.03)",
           display: "flex",
           flexDirection: "column",
-          gap: 20,
+          gap: 24,
         }}
       >
         <div style={{ textAlign: "center" }}>
-          <img
-            src="/logo-binhan.png"
-            alt="Kho Xưởng Bình An"
-            style={{ width: 72, height: 72, objectFit: "contain", margin: "0 auto 12px", display: "block" }}
-          />
-          <h1 style={{ margin: 0, fontSize: 22, color: "#7A1C24", fontWeight: 800 }}>
-            Kho Xưởng Bình An
+          <div
+            style={{
+              width: 96,
+              height: 96,
+              borderRadius: 16,
+              background: "#FFFFFF",
+              border: "1px solid #E5E7EB",
+              boxShadow: "0 8px 20px rgba(122, 28, 36, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05)",
+              padding: 8,
+              margin: "0 auto 18px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+            }}
+          >
+            <img
+              src="/logo-binhan.png"
+              alt="Azaria Binh An"
+              style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+            />
+          </div>
+
+          <h1
+            style={{
+              margin: "0 0 8px",
+              fontSize: 24,
+              lineHeight: 1.25,
+              letterSpacing: "-0.02em",
+              color: "#7A1C24",
+              fontWeight: 800,
+            }}
+          >
+            Azaria Binh An
           </h1>
+
+          <p
+            style={{
+              margin: "0 auto",
+              maxWidth: 340,
+              fontSize: 13.5,
+              lineHeight: 1.55,
+              color: "#4B5563",
+            }}
+          >
+            Khu vực truy cập nội bộ — Vui lòng đăng nhập bằng tài khoản đã được cấp quyền.
+          </p>
         </div>
 
         <button
@@ -129,11 +172,14 @@ function LoginFormContent() {
           style={{
             width: "100%",
             minHeight: 48,
+            borderRadius: 12,
             fontSize: 14.5,
+            fontWeight: 600,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             gap: 10,
+            boxShadow: "0 4px 12px rgba(122, 28, 36, 0.18)",
           }}
           disabled={loading}
           onClick={handleGoogleOAuth}
@@ -157,6 +203,18 @@ function LoginFormContent() {
             {error}
           </div>
         )}
+
+        <footer
+          style={{
+            borderTop: "1px solid #F1F5F9",
+            paddingTop: 16,
+            textAlign: "center",
+            fontSize: 12,
+            color: "#6B7280",
+          }}
+        >
+          © 2026 Azaria Bình An. Tất cả quyền được bảo lưu.
+        </footer>
       </div>
     </div>
   );

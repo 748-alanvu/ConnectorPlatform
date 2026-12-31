@@ -110,9 +110,15 @@ describe("Kho Xưởng Bình An Google OAuth Login & Root Redirect Flow", () => 
     expect(homePage).toContain("resolveAppPageAccess");
     expect(homePage).toContain("redirect(access.redirectTo)");
 
-    // Exact Google login button text
+    // Branding, subtitle, copyright footer, and exact Google login button text
+    expect(loginPage).toContain("Azaria Binh An");
+    expect(loginPage).toContain(
+      "Khu vực truy cập nội bộ — Vui lòng đăng nhập bằng tài khoản đã được cấp quyền.",
+    );
+    expect(loginPage).toContain("© 2026 Azaria Bình An. Tất cả quyền được bảo lưu.");
     expect(loginPage).toContain("Đăng nhập bằng Google (Gmail )");
-    // Removed subtitle, dev email form, and Webadmin/PWA labels
+    // Removed old title, subtitle, dev email form, and Webadmin/PWA labels
+    expect(loginPage).not.toContain("Kho Xưởng Bình An");
     expect(loginPage).not.toContain(
       "Đăng nhập bằng Gmail cá nhân (Google OAuth). Tài khoản mới sẽ ở trạng thái chờ Admin phê duyệt và cấp quyền.",
     );
@@ -123,7 +129,9 @@ describe("Kho Xưởng Bình An Google OAuth Login & Root Redirect Flow", () => 
     expect(loginPage.toLowerCase()).not.toContain("webadmin");
     expect(loginPage.toLowerCase()).not.toContain("pwa");
 
-    // Clean pending-approval waiting notice + Đăng xuất button
+    // Clean pending-approval waiting notice + consistent branding/footer + Đăng xuất button
+    expect(pendingPage).toContain("Azaria Binh An");
+    expect(pendingPage).toContain("© 2026 Azaria Bình An. Tất cả quyền được bảo lưu.");
     expect(pendingPage).toContain(
       "Tài khoản của bạn đang chờ Admin phê duyệt để truy cập hệ thống Kho Xưởng Bình An.",
     );

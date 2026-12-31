@@ -85,10 +85,11 @@ function PendingApprovalContent() {
       style={{
         minHeight: "100vh",
         display: "flex",
+        flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        padding: 20,
-        background: "#F4F6F9",
+        padding: "24px 16px",
+        background: "linear-gradient(180deg, #F8FAFC 0%, #EEF2F6 100%)",
       }}
     >
       <div
@@ -96,18 +97,51 @@ function PendingApprovalContent() {
         style={{
           maxWidth: 460,
           width: "100%",
-          padding: 32,
+          padding: "36px 32px 28px",
+          borderRadius: 20,
+          border: "1px solid #E5E7EB",
+          boxShadow: "0 14px 36px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.03)",
           display: "flex",
           flexDirection: "column",
-          gap: 18,
+          gap: 20,
         }}
       >
         <div style={{ textAlign: "center" }}>
-          <img
-            src="/logo-binhan.png"
-            alt="Kho Xưởng Bình An"
-            style={{ width: 68, height: 68, objectFit: "contain", margin: "0 auto 12px", display: "block" }}
-          />
+          <div
+            style={{
+              width: 96,
+              height: 96,
+              borderRadius: 16,
+              background: "#FFFFFF",
+              border: "1px solid #E5E7EB",
+              boxShadow: "0 8px 20px rgba(122, 28, 36, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05)",
+              padding: 8,
+              margin: "0 auto 16px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+            }}
+          >
+            <img
+              src="/logo-binhan.png"
+              alt="Azaria Binh An"
+              style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+            />
+          </div>
+
+          <div
+            style={{
+              fontSize: 15,
+              fontWeight: 800,
+              color: "#7A1C24",
+              letterSpacing: "-0.01em",
+              marginBottom: 10,
+            }}
+          >
+            Azaria Binh An
+          </div>
+
           <span className={`badge ${badgeClass}`} style={{ marginBottom: 10 }}>
             {statusLabel}
           </span>
@@ -148,7 +182,7 @@ function PendingApprovalContent() {
           <button
             type="button"
             className="btn btn-primary"
-            style={{ width: "100%", minHeight: 44 }}
+            style={{ width: "100%", minHeight: 44, borderRadius: 12 }}
             disabled={checking || loggingOut}
             onClick={checkStatus}
           >
@@ -157,13 +191,25 @@ function PendingApprovalContent() {
           <button
             type="button"
             className="btn btn-outline"
-            style={{ width: "100%", minHeight: 44 }}
+            style={{ width: "100%", minHeight: 44, borderRadius: 12 }}
             disabled={loggingOut}
             onClick={handleLogout}
           >
             {loggingOut ? "Đang đăng xuất..." : "Đăng xuất"}
           </button>
         </div>
+
+        <footer
+          style={{
+            borderTop: "1px solid #F1F5F9",
+            paddingTop: 16,
+            textAlign: "center",
+            fontSize: 12,
+            color: "#6B7280",
+          }}
+        >
+          © 2026 Azaria Bình An. Tất cả quyền được bảo lưu.
+        </footer>
       </div>
     </div>
   );
