@@ -15,34 +15,103 @@ export interface DatabasePoolOptions {
   sslCaPath?: string;
 }
 
-function isLocalConnectionString(connectionString: string): boolean {
+function isLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function isSupabaseHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
   return (
-    connectionString.includes("127.0.0.1") ||
-    connectionString.includes("localhost")
+    h === "supabase.com" ||
+    h.endsWith(".supabase.com") ||
+    h === "supabase.co" ||
+    h.endsWith(".supabase.co")
   );
 }
 
-/**
- * Creates a lightweight pg.Pool tuned for Oracle VM (1 GB RAM) + Supabase Supavisor transaction pooling.
- */
-export function createDatabasePool(options: DatabasePoolOptions): Pool {
-  const isLocal = isLocalConnectionString(options.connectionString);
-  const caPath = options.sslCaPath ?? process.env.DB_SSL_CA_PATH;
-  const sslConfig = isLocal
-    ? undefined
-    : caPath
-      ? {
-          rejectUnauthorized: true,
-          ca: readFileSync(caPath, "utf8"),
-        }
-      : {
-          rejectUnauthorized:
-            options.sslRejectUnauthorized ??
-            process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false",
-        };
+function parseConnectionStringInfo(connectionString: string): {
+  sanitizedConnectionString: string;
+  isLocal: boolean;
+  isSupabase: boolean;
+  sslMode: string | null;
+} {
+  try {
+    const parsed = new URL(connectionString);
+    const isLocal = isLocalHostname(parsed.hostname);
+    const isSupabase = isSupabaseHostname(parsed.hostname);
+    const sslMode = parsed.searchParams.get("sslmode")?.trim().toLowerCase() ?? null;
 
-  const config: PoolConfig = {
-    connectionString: options.connectionString,
+    // In pg v8+, sslmode=require/prefer/verify-ca in the connection string makes
+    // pg-connection-string overwrite PoolConfig.ssl with `{}` (rejectUnauthorized: true).
+    // Remove sslmode/uselibpqcompat so our explicit PoolConfig.ssl object takes effect.
+    if (sslMode && sslMode !== "disable") {
+      parsed.searchParams.delete("sslmode");
+      parsed.searchParams.delete("uselibpqcompat");
+    }
+
+    return {
+      sanitizedConnectionString: parsed.toString(),
+      isLocal,
+      isSupabase,
+      sslMode,
+    };
+  } catch {
+    const lower = connectionString.toLowerCase();
+    const isLocal = lower.includes("127.0.0.1") || lower.includes("localhost");
+    const isSupabase = lower.includes("supabase.com") || lower.includes("supabase.co");
+    const match = /[?&]sslmode=([^&]+)/i.exec(connectionString);
+    const sslMode = match?.[1]?.toLowerCase() ?? null;
+    const sanitizedConnectionString =
+      sslMode && sslMode !== "disable"
+        ? connectionString
+            .replace(/([?&])(sslmode|uselibpqcompat)=[^&]*/gi, "$1")
+            .replace(/[?&]+$/, "")
+            .replace(/\?&/, "?")
+        : connectionString;
+    return { sanitizedConnectionString, isLocal, isSupabase, sslMode };
+  }
+}
+
+/**
+ * Resolves pg.PoolConfig with cloud/Supabase-safe SSL handling.
+ * - Local hosts (`localhost` / `127.0.0.1` / `::1`) without `sslmode` connect without SSL.
+ * - Remote/cloud hosts, Supabase (`*.supabase.com` / `*.supabase.co`), `sslmode=require`,
+ *   or production non-local hosts default to `ssl: { rejectUnauthorized: false }` (unless a
+ *   custom CA via `sslCaPath`/`DB_SSL_CA_PATH` or `DB_SSL_REJECT_UNAUTHORIZED=true` is set).
+ * - Strips `sslmode` from the URL when managing SSL via `config.ssl` so pg v8+ does not
+ *   clobber `rejectUnauthorized: false` with strict verification.
+ */
+export function resolveDatabasePoolConfig(options: DatabasePoolOptions): PoolConfig {
+  const { sanitizedConnectionString, isLocal, isSupabase, sslMode } =
+    parseConnectionStringInfo(options.connectionString);
+  const caPath = options.sslCaPath ?? process.env.DB_SSL_CA_PATH;
+  const sslDisabled = sslMode === "disable";
+  const wantsSsl =
+    !sslDisabled &&
+    (isSupabase ||
+      Boolean(sslMode) ||
+      !isLocal ||
+      (process.env.NODE_ENV === "production" && !isLocal));
+
+  let sslConfig: PoolConfig["ssl"];
+  if (wantsSsl) {
+    if (caPath) {
+      sslConfig = {
+        rejectUnauthorized: true,
+        ca: readFileSync(caPath, "utf8"),
+      };
+    } else {
+      const rejectUnauthorized =
+        options.sslRejectUnauthorized !== undefined
+          ? options.sslRejectUnauthorized
+          : process.env.DB_SSL_REJECT_UNAUTHORIZED === "true";
+      sslConfig = { rejectUnauthorized };
+    }
+  }
+
+  return {
+    connectionString: wantsSsl ? sanitizedConnectionString : options.connectionString,
     max: options.max ?? Number(process.env.DB_POOL_MAX ?? 5),
     idleTimeoutMillis:
       options.idleTimeoutMillis ?? Number(process.env.DB_IDLE_TIMEOUT_MS ?? 30_000),
@@ -50,8 +119,13 @@ export function createDatabasePool(options: DatabasePoolOptions): Pool {
       options.connectionTimeoutMillis ?? Number(process.env.DB_CONNECTION_TIMEOUT_MS ?? 5_000),
     ...(sslConfig ? { ssl: sslConfig } : {}),
   };
+}
 
-  return new Pool(config);
+/**
+ * Creates a lightweight pg.Pool tuned for Oracle VM (1 GB RAM) + Supabase Supavisor transaction pooling.
+ */
+export function createDatabasePool(options: DatabasePoolOptions): Pool {
+  return new Pool(resolveDatabasePoolConfig(options));
 }
 
 export function assertValidUuid(value: string, label = "UUID"): void {

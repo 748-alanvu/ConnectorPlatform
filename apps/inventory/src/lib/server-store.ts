@@ -31,6 +31,7 @@ export function getInventoryService(): InventoryBackend {
       globalThis.__binhAnInventoryPool = createDatabasePool({
         connectionString: process.env.DATABASE_URL!,
         max: Number(process.env.DB_POOL_MAX ?? 5),
+        sslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === "true",
       });
     }
     if (!globalThis.__binhAnPgInventoryService) {
