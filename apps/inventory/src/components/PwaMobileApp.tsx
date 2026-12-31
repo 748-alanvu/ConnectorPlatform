@@ -95,9 +95,11 @@ export function PwaMobileApp() {
   }, [loadAuthSession]);
 
   const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setAuthUser(null);
-    showToast("Đã đăng xuất Gmail.");
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.assign("/login?next=/pwa");
+    }
   };
 
   const apiRole: RoleKey = authUser?.status === "ACTIVE" && authUser.role ? authUser.role : role;

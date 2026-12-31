@@ -92,6 +92,64 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
   });
 }
 
+export type AppPageAccessResult =
+  | { allowed: true; authKind: "SYSADMIN" | "BUSINESS_USER" }
+  | { allowed: false; redirectTo: string };
+
+/**
+ * Server-side access check for root `/` and `/pwa` pages.
+ * - Unauthenticated users are immediately redirected to `/login`.
+ * - Authenticated but unapproved (`PENDING_APPROVAL` / `REJECTED` / `SUSPENDED` / no role)
+ *   users are redirected to `/pending-approval`.
+ * - Authenticated & approved users (`ACTIVE` + role) or valid `sysadmin` sessions proceed directly.
+ */
+export async function resolveAppPageAccess(
+  cookiesMap: { get(name: string): { value: string } | undefined },
+  service: InventoryBackend,
+  currentPath: "/" | "/pwa" = "/",
+): Promise<AppPageAccessResult> {
+  const loginTarget =
+    currentPath === "/" ? "/login" : `/login?next=${encodeURIComponent(currentPath)}`;
+  const pendingTarget =
+    currentPath === "/"
+      ? "/pending-approval"
+      : `/pending-approval?next=${encodeURIComponent(currentPath)}`;
+
+  // 1. Standalone SysAdmin session cookie -> allowed directly on `/` and `/pwa`
+  const rawSysToken = cookiesMap.get(SYSADMIN_SESSION_COOKIE)?.value;
+  if (rawSysToken) {
+    const verifiedSys = verifySysAdminSession(rawSysToken);
+    if (verifiedSys) {
+      const liveSys = await service.getSysAdminAccountById(verifiedSys.sysadminId);
+      if (
+        liveSys &&
+        liveSys.status === "ACTIVE" &&
+        liveSys.session_version === verifiedSys.sessionVersion
+      ) {
+        return { allowed: true, authKind: "SYSADMIN" };
+      }
+    }
+  }
+
+  // 2. Google OAuth business session cookie
+  const rawBizToken = cookiesMap.get(INVENTORY_SESSION_COOKIE)?.value;
+  const session = verifyInventorySession(rawBizToken);
+  if (!session) {
+    return { allowed: false, redirectTo: loginTarget };
+  }
+
+  const liveUser = await service.getUserSessionProfile(session.userId);
+  if (!liveUser) {
+    return { allowed: false, redirectTo: loginTarget };
+  }
+
+  if (liveUser.status !== "ACTIVE" || !liveUser.role) {
+    return { allowed: false, redirectTo: pendingTarget };
+  }
+
+  return { allowed: true, authKind: "BUSINESS_USER" };
+}
+
 /**
  * Shared GET /api/auth/me handler used by Web Admin (`/`) and PWA (`/pwa`).
  * Recognizes BOTH:

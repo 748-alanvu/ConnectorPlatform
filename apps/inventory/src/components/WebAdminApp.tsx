@@ -247,11 +247,12 @@ export function WebAdminApp() {
   }, [loadAuthSession]);
 
   const handleLogout = useCallback(async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setAuthUser(null);
-    setPreviewMode(false);
-    showToast("Đã đăng xuất tài khoản Gmail.");
-  }, [showToast]);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.assign("/login");
+    }
+  }, []);
 
   const isPreviewHeadersEnabled = !authUser || previewMode;
 

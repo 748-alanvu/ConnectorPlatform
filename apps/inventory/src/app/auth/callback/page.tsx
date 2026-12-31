@@ -11,7 +11,8 @@ export default function AuthCallbackPage() {
   useEffect(() => {
     async function finalizeOAuth() {
       try {
-        const nextPath = sessionStorage.getItem("binh_an_oauth_next") || "/";
+        const rawNext = sessionStorage.getItem("binh_an_oauth_next") || "/";
+        const nextPath = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/";
         const search = new URLSearchParams(window.location.search);
         const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
 
@@ -41,10 +42,14 @@ export default function AuthCallbackPage() {
         sessionStorage.removeItem("binh_an_pkce_verifier");
         sessionStorage.removeItem("binh_an_oauth_next");
 
-        if (json.data?.user?.status === "ACTIVE") {
+        if (json.data?.user?.status === "ACTIVE" && json.data?.user?.role) {
           router.replace(nextPath);
         } else {
-          router.replace(`/pending-approval?next=${encodeURIComponent(nextPath)}`);
+          const pendingUrl =
+            nextPath === "/"
+              ? "/pending-approval"
+              : `/pending-approval?next=${encodeURIComponent(nextPath)}`;
+          router.replace(pendingUrl);
         }
       } catch {
         setError("Lỗi mạng khi hoàn tất đăng nhập Google OAuth.");

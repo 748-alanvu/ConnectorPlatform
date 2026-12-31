@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { InventoryError } from "@connector-platform/inventory";
 import {
@@ -14,8 +13,6 @@ export async function POST(req: NextRequest) {
       access_token?: string;
       code?: string;
       code_verifier?: string;
-      dev_email?: string;
-      dev_full_name?: string;
     };
 
     let authUserId: string;
@@ -62,18 +59,6 @@ export async function POST(req: NextRequest) {
       email = verified.email;
       fullName = verified.full_name;
       avatarUrl = verified.avatar_url;
-    } else if (body.dev_email && process.env.NODE_ENV !== "production") {
-      // Local/Staging QC simulator when Supabase Google OAuth env vars are not yet configured
-      const trimmed = body.dev_email.trim().toLowerCase();
-      if (!trimmed.includes("@")) {
-        return NextResponse.json(
-          { error: { code: "INVALID_EMAIL", message: "Vui lòng nhập địa chỉ Gmail hợp lệ." } },
-          { status: 400 },
-        );
-      }
-      authUserId = randomUUID();
-      email = trimmed;
-      fullName = body.dev_full_name?.trim() || trimmed.split("@")[0] || trimmed;
     } else {
       return NextResponse.json(
         { error: { code: "MISSING_OAUTH_TOKEN", message: "Thiếu token đăng nhập Google OAuth." } },
