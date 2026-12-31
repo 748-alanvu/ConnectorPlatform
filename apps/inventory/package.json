@@ -17,6 +17,8 @@
   },
   "scripts": {
     "dev": "next dev -p 3003",
+    "prebuild": "node scripts/ensure-workspace-deps.mjs",
+    "build:deps": "pnpm --filter @connector-platform/inventory-web^... build",
     "build": "next build",
     "start": "next start -p 3003",
     "typecheck": "tsc --noEmit",

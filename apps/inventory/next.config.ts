@@ -1,4 +1,8 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Kho Xưởng Bình An — Standalone Subdomain Deployment (e.g. https://kho.<domain>, no `/kho` subpath).
@@ -9,7 +13,13 @@ const nextConfig: NextConfig = {
   basePath: "",
   poweredByHeader: false,
   reactStrictMode: true,
-  transpilePackages: ["@connector-platform/inventory"],
+  outputFileTracingRoot: path.join(__dirname, "../.."),
+  serverExternalPackages: ["pg", "pg-native"],
+  transpilePackages: [
+    "@connector-platform/inventory",
+    "@connector-platform/database",
+    "@connector-platform/observability",
+  ],
 };
 
 export default nextConfig;
