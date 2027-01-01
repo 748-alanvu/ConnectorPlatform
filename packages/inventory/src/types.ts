@@ -285,6 +285,7 @@ export type MenuKey =
   | "products"
   | "inbound"
   | "outbound"
+  | "disposal"
   | "eod"
   | "users";
 

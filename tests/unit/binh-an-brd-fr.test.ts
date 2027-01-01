@@ -314,6 +314,37 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
     expect(patchJson.data.map.eod).toBe(false);
     expect(patchJson.data.map.users).toBe(true);
     expect(patchJson.data.map.available_stock).toBe(true);
+    expect(patchJson.data.map.disposal).toBe(true);
+
+    // SysAdmin can toggle the dedicated `disposal` menu on/off
+    const toggleDispRes = await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/menu-visibility", {
+        method: "PATCH",
+        headers: { cookie: cookiePair, "content-type": "application/json" },
+        body: JSON.stringify({ updates: { disposal: false } }),
+      }),
+      ["menu-visibility"],
+      svc,
+    );
+    expect(toggleDispRes.status).toBe(200);
+    const toggleDispJson = (await toggleDispRes.json()) as { data: { map: Record<string, boolean> } };
+    expect(toggleDispJson.data.map.disposal).toBe(false);
+    expect(evaluateVisibleMenus(toggleDispJson.data.map, DEFAULT_ROLE_PERMISSIONS.OWNER)).not.toContain("disposal");
+    expect(isMenuAccessible("disposal", toggleDispJson.data.map, DEFAULT_ROLE_PERMISSIONS.OWNER)).toEqual({
+      allowed: false,
+      reason: "MENU_DISABLED",
+    });
+
+    // Re-enable disposal for subsequent assertions
+    await handleSysAdminApi(
+      new Request("http://localhost/api/sysadmin/menu-visibility", {
+        method: "PATCH",
+        headers: { cookie: cookiePair, "content-type": "application/json" },
+        body: JSON.stringify({ updates: { disposal: true } }),
+      }),
+      ["menu-visibility"],
+      svc,
+    );
 
     // 4. Sidebar renders item ONLY when BOTH menu_visibility_config[key] === true AND role has permission
     const ownerMenus = evaluateVisibleMenus(patchJson.data.map, DEFAULT_ROLE_PERMISSIONS.OWNER);
@@ -392,6 +423,28 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
       expect(nextPos).toBeGreaterThan(lastPos);
       lastPos = nextPos;
     }
+
+    // Outbound list is clean & unified (zero disposal KPIs / callout / Khu chờ hủy);
+    // all disposal widgets live on the dedicated `section === "disposal"` screen.
+    const outboundStart = webAdminUi.indexOf('{section === "outbound" && (');
+    const disposalStart = webAdminUi.indexOf('{section === "disposal" && (');
+    const eodStart = webAdminUi.indexOf('{section === "eod" && (');
+    expect(outboundStart).toBeGreaterThan(-1);
+    expect(disposalStart).toBeGreaterThan(outboundStart);
+    expect(eodStart).toBeGreaterThan(disposalStart);
+
+    const outboundSlice = webAdminUi.slice(outboundStart, disposalStart);
+    expect(outboundSlice).toContain("Lọc theo lý do xuất");
+    expect(outboundSlice).not.toContain("Cấu hình làm tròn bán");
+    expect(outboundSlice).not.toContain("Đề xuất xuất hủy vải lẻ");
+    expect(outboundSlice).not.toContain("Khu chờ hủy (DISPOSAL_HOLD)");
+
+    const disposalSlice = webAdminUi.slice(disposalStart, eodStart);
+    expect(disposalSlice).toContain("Cấu hình làm tròn bán");
+    expect(disposalSlice).toContain("SKU có vải lẻ");
+    expect(disposalSlice).toContain("Đề xuất xuất hủy vải lẻ");
+    expect(disposalSlice).toContain("Khu chờ hủy (DISPOSAL_HOLD)");
+    expect(disposalSlice).toContain("Gộp tạo phiếu xuất hủy");
 
     // Login page 4-color Google SVG inside white circular badge + single-line button + enlarged logo box
     expect(loginPage).toContain("#4285F4");

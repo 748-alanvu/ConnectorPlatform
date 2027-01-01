@@ -72,6 +72,13 @@ export const MENU_DEFINITIONS: readonly MenuDefinition[] = [
     locked: false,
   },
   {
+    key: "disposal",
+    labelVi: "Khu chờ hủy & Xuất hủy",
+    labelEn: "Disposal & Odd-Lots",
+    requiredPermissions: ["outbound.view", "products.view"],
+    locked: false,
+  },
+  {
     key: "eod",
     labelVi: "Hồi tố & Chốt sổ 22h",
     labelEn: "Retroactive & EOD",
@@ -97,6 +104,7 @@ export function createDefaultMenuVisibilityMap(): MenuVisibilityMap {
     products: true,
     inbound: true,
     outbound: true,
+    disposal: true,
     eod: true,
     users: true,
   };

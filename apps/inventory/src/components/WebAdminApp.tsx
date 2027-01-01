@@ -72,7 +72,8 @@ const SIDEBAR_MENU_META: ReadonlyArray<{ id: MenuKey; icon: string; vi: string; 
   { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
   { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
   { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
-  { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
+  { id: "outbound", icon: "📤", vi: "Phiếu xuất kho", en: "Outbound Slips" },
+  { id: "disposal", icon: "♻️", vi: "Khu chờ hủy & Xuất hủy", en: "Disposal & Odd-Lots" },
   { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
   { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
 ];
@@ -2960,14 +2961,14 @@ export function WebAdminApp({
             </div>
           )}
 
-          {/* 5. UNIFIED OUTBOUND SLIPS + FLOOR_METER ODD-LOT (< 1m) DISPOSAL WORKFLOW */}
+          {/* 5. UNIFIED OUTBOUND SLIPS (Matches Orders list clean layout) */}
           {section === "outbound" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu xuất hàng</h2>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Phiếu xuất kho</h2>
                   <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
-                    Danh sách hợp nhất toàn bộ phiếu xuất kho (Xuất bán, Cắt mẫu, Xuất may rèm, Trả NCC, Xuất hủy). Lọc nhanh theo lý do, trạng thái và ngày xuất.
+                    Danh sách hợp nhất toàn bộ phiếu xuất kho (Xuất bán, Cắt mẫu, Xuất may rèm, Trả NCC, Xuất hủy).
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -3177,6 +3178,35 @@ export function WebAdminApp({
                     </tbody>
                   </table>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* 5A. DEDICATED SCREEN: KHU CHỜ HỦY & BÁO CÁO XUẤT HỦY (FLOOR_METER ODD-LOT + DISPOSAL_HOLD) */}
+          {section === "disposal" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Khu chờ hủy &amp; Báo cáo xuất hủy</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
+                    Theo dõi quy tắc bán mét nguyên <code>FLOOR_METER</code>, đề xuất xuất hủy vải lẻ (&lt; 1m) và quy trình gộp duyệt xuất hủy 2 bước (<code>IS_DISPOSAL = TRUE</code>).
+                  </p>
+                </div>
+                {perms.has("outbound.view") && menuVisibility.outbound && (
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={() => {
+                      setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
+                      setSection("outbound");
+                      if (typeof window !== "undefined") {
+                        window.history.replaceState(null, "", "/?tab=outbound");
+                      }
+                    }}
+                  >
+                    Xem phiếu xuất hủy (PXH) ↗
+                  </button>
+                )}
               </div>
 
               {/* Disposal KPI Summary Strip */}

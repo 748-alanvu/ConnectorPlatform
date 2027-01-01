@@ -366,6 +366,7 @@ export const MenuKeySchema = z.enum([
   "products",
   "inbound",
   "outbound",
+  "disposal",
   "eod",
   "users",
 ]);

@@ -62,6 +62,13 @@ export const CLIENT_MENU_DEFINITIONS: readonly ClientMenuDefinition[] = [
     locked: false,
   },
   {
+    key: "disposal",
+    labelVi: "Khu chờ hủy & Xuất hủy",
+    labelEn: "Disposal & Odd-Lots",
+    requiredPermissions: ["outbound.view", "products.view"],
+    locked: false,
+  },
+  {
     key: "eod",
     labelVi: "Hồi tố & Chốt sổ 22h",
     labelEn: "Retroactive & EOD",
@@ -85,6 +92,7 @@ export function createClientDefaultMenuVisibilityMap(): MenuVisibilityMap {
     products: true,
     inbound: true,
     outbound: true,
+    disposal: true,
     eod: true,
     users: true,
   };
