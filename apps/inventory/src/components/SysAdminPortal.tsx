@@ -6,6 +6,9 @@ import type {
   AuditLogEntry,
   EodJobScheduleConfig,
   InventoryJobRun,
+  MenuKey,
+  MenuVisibilityItem,
+  MenuVisibilityMap,
   PermissionCode,
   RoleDefinition,
   RoleKey,
@@ -14,7 +17,7 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 
-type SysAdminSection = "users" | "config" | "audit" | "security";
+type SysAdminSection = "users" | "menu" | "config" | "audit" | "security";
 
 interface InitialSysAdminActor {
   kind: "SYSADMIN" | "USERS_MANAGE";
@@ -77,6 +80,8 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [rbac, setRbac] = useState<RbacMetadataPayload | null>(null);
   const [configEntries, setConfigEntries] = useState<SysConfigEntry[]>([]);
+  const [menuVisibilityItems, setMenuVisibilityItems] = useState<MenuVisibilityItem[]>([]);
+  const [savingMenuKey, setSavingMenuKey] = useState<MenuKey | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [jobRuns, setJobRuns] = useState<InventoryJobRun[]>([]);
 
@@ -201,17 +206,19 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, rbacData, cfg, jobs] = await Promise.all([
+      const [ov, rbacData, cfg, jobs, menuCfg] = await Promise.all([
         sysFetch<OverviewPayload>("overview"),
         sysFetch<RbacMetadataPayload>("users"),
         sysFetch<SysConfigEntry[]>("config"),
         sysFetch<InventoryJobRun[]>("job-runs"),
+        sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>("menu-visibility"),
       ]);
       setOverview(ov);
       setRbac(rbacData);
       setConfigEntries(cfg);
       syncConfigFormFromEntries(cfg);
       setJobRuns(jobs);
+      setMenuVisibilityItems(menuCfg.items ?? []);
 
       const defaultWh = rbacData.warehouses.find((w) => w.is_default)?.id ?? rbacData.warehouses[0]?.id ?? "";
       setNewUserForm((prev) => (prev.default_warehouse_id ? prev : { ...prev, default_warehouse_id: defaultWh }));
@@ -455,6 +462,40 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
+  const handleToggleMenuVisibility = async (item: MenuVisibilityItem) => {
+    if (item.locked) {
+      showNotice("Không thể tắt menu quản trị hệ thống / tài khoản (users).", "err");
+      return;
+    }
+    if (initialActor.kind !== "SYSADMIN") {
+      showNotice("Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.", "err");
+      return;
+    }
+    setSavingMenuKey(item.menu_key);
+    try {
+      const nextVisible = !item.is_visible;
+      const res = await sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>(
+        "menu-visibility",
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            updates: { [item.menu_key]: nextVisible },
+            reason: `SysAdmin ${nextVisible ? "bật" : "tắt"} hiển thị menu ${item.label_vi} (${item.menu_key})`,
+          }),
+        },
+      );
+      setMenuVisibilityItems(res.items);
+      showNotice(
+        `Đã ${nextVisible ? "bật" : "tắt"} hiển thị mục "${item.label_vi}" trên thanh menu trái.`,
+      );
+      await loadAuditLogs();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Không thể cập nhật cấu hình menu.", "err");
+    } finally {
+      setSavingMenuKey(null);
+    }
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingConfig(true);
@@ -609,6 +650,14 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                   {overview?.counts.pending_users}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-btn ${section === "menu" ? "active" : ""}`}
+              onClick={() => setSection("menu")}
+            >
+              <span>Hiển thị Menu trái</span>
             </button>
 
             <button
@@ -1492,6 +1541,105 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                   </section>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* SECTION: FR-SYS-MENU LEFT-SIDEBAR VISIBILITY TOGGLES */}
+          {section === "menu" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div
+                style={{
+                  background: "#fff",
+                  border: "1px solid var(--border)",
+                  borderRadius: 12,
+                  padding: 18,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 14,
+                }}
+              >
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 16, color: "var(--navy)" }}>
+                    Cấu hình hiển thị Menu trái (<code>menu_visibility_config</code>)
+                  </h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--muted)" }}>
+                    Chỉ tài khoản <code>sysadmin</code> được bật/tắt mục menu theo tenant. Một mục chỉ hiển thị khi <strong>vừa được bật tại đây</strong> và <strong>vai trò người dùng có quyền tương ứng</strong>. Mục <code>Tài khoản &amp; Phân quyền</code> luôn được khóa bật để tránh tự khóa quản trị.
+                  </p>
+                </div>
+
+                <div style={{ overflowX: "auto" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
+                        <th style={{ padding: "10px 12px" }}>Mục menu</th>
+                        <th style={{ padding: "10px 12px" }}>Mã khóa</th>
+                        <th style={{ padding: "10px 12px" }}>Trạng thái</th>
+                        <th style={{ padding: "10px 12px" }}>Cập nhật gần nhất</th>
+                        <th style={{ padding: "10px 12px", textAlign: "right" }}>Bật / Tắt</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {menuVisibilityItems.map((item) => (
+                        <tr key={item.menu_key} style={{ borderTop: "1px solid var(--border)" }}>
+                          <td style={{ padding: "10px 12px", fontWeight: 700 }}>
+                            {item.label_vi}
+                            <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 400 }}>
+                              {item.label_en}
+                            </div>
+                          </td>
+                          <td style={{ padding: "10px 12px", fontFamily: "monospace", fontSize: 12 }}>
+                            {item.menu_key}
+                          </td>
+                          <td style={{ padding: "10px 12px" }}>
+                            {item.locked ? (
+                              <span className="badge badge-sky">Bắt buộc bật (Khóa bảo vệ)</span>
+                            ) : item.is_visible ? (
+                              <span className="badge badge-emerald">Đang hiển thị</span>
+                            ) : (
+                              <span className="badge badge-rose">Đang ẩn</span>
+                            )}
+                          </td>
+                          <td style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
+                            {fmtDateTime(item.updated_at)}
+                            {item.updated_by ? ` · ${item.updated_by}` : ""}
+                          </td>
+                          <td style={{ padding: "10px 12px", textAlign: "right" }}>
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 8,
+                                cursor: item.locked || initialActor.kind !== "SYSADMIN" ? "not-allowed" : "pointer",
+                                fontSize: 12.5,
+                                fontWeight: 600,
+                              }}
+                              title={
+                                item.locked
+                                  ? "Không thể tắt menu quản trị hệ thống / tài khoản"
+                                  : initialActor.kind !== "SYSADMIN"
+                                    ? "Chỉ tài khoản sysadmin mới được thay đổi"
+                                    : undefined
+                              }
+                            >
+                              <input
+                                type="checkbox"
+                                checked={item.is_visible}
+                                disabled={
+                                  item.locked ||
+                                  initialActor.kind !== "SYSADMIN" ||
+                                  savingMenuKey === item.menu_key
+                                }
+                                onChange={() => void handleToggleMenuVisibility(item)}
+                              />
+                              <span>{item.is_visible ? "Bật" : "Tắt"}</span>
+                            </label>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           )}
 

@@ -73,6 +73,7 @@ export const CreateProductSchema = z.object({
   description: z.string().trim().max(2000).optional().default(""),
   pack_spec: z.string().trim().min(1).max(100).default("Cây 50m"),
   unit: z.string().trim().min(1).max(20).default("m"),
+  conversion_factor: z.number().positive().optional().default(1),
   location_code: z.string().trim().max(64).nullable().optional(),
   min_stock_qty: z.number().min(0).optional().default(0),
   default_cost: z.number().min(0).default(0),
@@ -93,6 +94,7 @@ export const CreateProductSchema = z.object({
 });
 
 export const UpdateProductSchema = CreateProductSchema.partial().extend({
+  status: z.enum(["ACTIVE", "ARCHIVED"]).optional(),
   expected_version: z.number().int().positive().optional(),
   expected_updated_at: z.string().optional(),
 });
@@ -296,6 +298,24 @@ export const UpdateUserWarehouseSchema = z.object({
 });
 
 export const RevokeUserSessionSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const MenuKeySchema = z.enum([
+  "nxt",
+  "available_stock",
+  "orders",
+  "products",
+  "inbound",
+  "outbound",
+  "eod",
+  "users",
+]);
+
+export const UpdateMenuVisibilitySchema = z.object({
+  updates: z.record(MenuKeySchema, z.boolean()).refine((obj) => Object.keys(obj).length > 0, {
+    message: "Vui lòng chọn ít nhất một mục menu để cập nhật.",
+  }),
   reason: z.string().trim().max(500).nullable().optional(),
 });
 

@@ -2,9 +2,156 @@ import {
   InventoryError,
   type ActorContext,
   type AuditActorType,
+  type MenuKey,
+  type MenuVisibilityMap,
+  type PermissionCode,
   type SysConfigEntry,
   type SysConfigUpdateInput,
 } from "./types.js";
+
+/** Exact BRD FR-PROD transaction guard messages (HTTP 409 Conflict). */
+export const FR_PROD_EDIT_LOCKED_MESSAGE =
+  "Không thể thay đổi ĐVT, quy cách hoặc hệ số vì sản phẩm đã phát sinh giao dịch.";
+
+export const FR_PROD_DELETE_LOCKED_MESSAGE =
+  "Không thể xóa sản phẩm đã phát sinh giao dịch nhập/xuất/tồn để đảm bảo tính chính xác của báo cáo. Vui lòng chuyển sang trạng thái Ngừng kinh doanh.";
+
+export interface MenuDefinition {
+  key: MenuKey;
+  labelVi: string;
+  labelEn: string;
+  requiredPermissions: PermissionCode[];
+  locked: boolean;
+}
+
+/**
+ * Canonical left-sidebar menu definitions for FR-SYS-MENU.
+ * `users` (sysadmin/users config menu) is locked and can NEVER be disabled.
+ */
+export const MENU_DEFINITIONS: readonly MenuDefinition[] = [
+  {
+    key: "nxt",
+    labelVi: "Nhập – Xuất – Tồn",
+    labelEn: "In – Out – Balance",
+    requiredPermissions: ["nxt.view_qty"],
+    locked: false,
+  },
+  {
+    key: "available_stock",
+    labelVi: "Tồn khả dụng",
+    labelEn: "Available Stock",
+    requiredPermissions: ["products.view", "nxt.view_qty"],
+    locked: false,
+  },
+  {
+    key: "orders",
+    labelVi: "Đơn hàng",
+    labelEn: "Orders",
+    requiredPermissions: ["orders.view"],
+    locked: false,
+  },
+  {
+    key: "products",
+    labelVi: "Sản phẩm",
+    labelEn: "Products",
+    requiredPermissions: ["products.view"],
+    locked: false,
+  },
+  {
+    key: "inbound",
+    labelVi: "Phiếu nhập hàng",
+    labelEn: "Inbound Receipts",
+    requiredPermissions: ["inbound.view"],
+    locked: false,
+  },
+  {
+    key: "outbound",
+    labelVi: "Phiếu xuất hàng",
+    labelEn: "Outbound Slips",
+    requiredPermissions: ["outbound.view"],
+    locked: false,
+  },
+  {
+    key: "eod",
+    labelVi: "Hồi tố & Chốt sổ 22h",
+    labelEn: "Retroactive & EOD",
+    requiredPermissions: ["nxt.view_qty"],
+    locked: false,
+  },
+  {
+    key: "users",
+    labelVi: "Tài khoản & Phân quyền",
+    labelEn: "Users & RBAC",
+    requiredPermissions: ["users.manage"],
+    locked: true,
+  },
+] as const;
+
+export const LOCKED_MENU_KEYS = new Set<MenuKey>(["users"]);
+
+export function createDefaultMenuVisibilityMap(): MenuVisibilityMap {
+  return {
+    nxt: true,
+    available_stock: true,
+    orders: true,
+    products: true,
+    inbound: true,
+    outbound: true,
+    eod: true,
+    users: true,
+  };
+}
+
+export function normalizeMenuVisibilityMap(
+  raw?: Partial<Record<string, boolean>> | null,
+): MenuVisibilityMap {
+  const base = createDefaultMenuVisibilityMap();
+  if (raw) {
+    for (const def of MENU_DEFINITIONS) {
+      if (typeof raw[def.key] === "boolean") {
+        base[def.key] = def.locked ? true : Boolean(raw[def.key]);
+      }
+    }
+  }
+  base.users = true;
+  return base;
+}
+
+/**
+ * Evaluates which left-sidebar menus should be rendered for the current user:
+ * an item is visible ONLY when BOTH `menuVisibility[key] === true` AND
+ * the user's role grants at least one required permission for that menu.
+ */
+export function evaluateVisibleMenus(
+  visibility: Partial<Record<string, boolean>> | null | undefined,
+  actorPermissions: Iterable<PermissionCode>,
+): MenuKey[] {
+  const map = normalizeMenuVisibilityMap(visibility);
+  const permSet = new Set<PermissionCode>(actorPermissions);
+  return MENU_DEFINITIONS.filter(
+    (def) => map[def.key] === true && def.requiredPermissions.some((p) => permSet.has(p)),
+  ).map((def) => def.key);
+}
+
+export function isMenuAccessible(
+  menuKey: MenuKey,
+  visibility: Partial<Record<string, boolean>> | null | undefined,
+  actorPermissions: Iterable<PermissionCode>,
+): { allowed: boolean; reason?: "MENU_DISABLED" | "FORBIDDEN" } {
+  const map = normalizeMenuVisibilityMap(visibility);
+  if (map[menuKey] !== true) {
+    return { allowed: false, reason: "MENU_DISABLED" };
+  }
+  const def = MENU_DEFINITIONS.find((d) => d.key === menuKey);
+  if (!def) {
+    return { allowed: false, reason: "MENU_DISABLED" };
+  }
+  const permSet = new Set<PermissionCode>(actorPermissions);
+  if (!def.requiredPermissions.some((p) => permSet.has(p))) {
+    return { allowed: false, reason: "FORBIDDEN" };
+  }
+  return { allowed: true };
+}
 
 /**
  * Formats an instant as an ISO-8601 timestamp in Vietnam timezone (UTC+7, Asia/Ho_Chi_Minh).

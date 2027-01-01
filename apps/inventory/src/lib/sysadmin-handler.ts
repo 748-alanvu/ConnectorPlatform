@@ -20,6 +20,7 @@ import {
   RoleKeySchema,
   RunEodJobSchema,
   SysAdminLoginSchema,
+  UpdateMenuVisibilitySchema,
   UpdateProductSchema,
   UpdateRoleSchema,
   UpdateSysConfigSchema,
@@ -1206,6 +1207,12 @@ export async function handleSysAdminApi(
         });
       }
 
+      if (resource === "menu-visibility") {
+        return jsonResponse({
+          data: await service.getMenuVisibilityConfig(),
+        });
+      }
+
       if (resource === "audit-logs") {
         const limitRaw = sp.get("limit");
         const limit = limitRaw ? Number(limitRaw) : 100;
@@ -1352,6 +1359,38 @@ export async function handleSysAdminApi(
         }
         const updated = await service.updateSysConfig(actor, parsed.data);
         return jsonResponse({ data: updated, schedule: service.getEodScheduleConfig() });
+      }
+
+      if (resource === "menu-visibility") {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.",
+              },
+            },
+            403,
+          );
+        }
+        const parsed = UpdateMenuVisibilitySchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: parsed.error.issues[0]?.message ?? "Cấu hình hiển thị menu không hợp lệ.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.updateMenuVisibilityConfig(
+            { ...actor, isSysAdmin: true },
+            parsed.data,
+          ),
+        });
       }
 
       if (resource === "users" && id && sub === "role") {

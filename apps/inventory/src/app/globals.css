@@ -602,6 +602,67 @@ body {
   border-color: var(--navy);
 }
 
+/* Auth / Login Card Responsive Framing */
+.auth-logo-box {
+  width: 112px;
+  height: 112px;
+  border-radius: 24px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 10px 26px rgba(122, 28, 36, 0.1), 0 2px 8px rgba(15, 23, 42, 0.06);
+  padding: 10px;
+  margin: 0 auto 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.google-signin-btn {
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(122, 28, 36, 0.18);
+}
+
+.google-icon-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.15);
+}
+
+.google-signin-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+@media (min-width: 640px) {
+  .auth-logo-box {
+    width: 128px;
+    height: 128px;
+  }
+  .google-signin-btn {
+    padding: 12px 24px;
+    font-size: 15px;
+  }
+}
+
 @media (max-width: 960px) {
   .body-layout {
     flex-direction: column;

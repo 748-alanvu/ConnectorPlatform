@@ -3,12 +3,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import type {
+  AvailableStockPage,
+  AvailableStockStatusFilter,
   DailyInventorySnapshot,
   DisposalHoldInput,
   DisposalHoldReason,
   DisposalHoldReport,
   InventoryDocumentRecord,
   InventoryJobRun,
+  MenuKey,
+  MenuVisibilityMap,
   NxtRow,
   NxtRowFull,
   OddLotDisposalOverview,
@@ -22,6 +26,13 @@ import type {
   StaffUser,
   WarehouseSummary,
 } from "@connector-platform/inventory";
+import {
+  CLIENT_MENU_DEFINITIONS as MENU_DEFINITIONS,
+  createClientDefaultMenuVisibilityMap as createDefaultMenuVisibilityMap,
+  evaluateClientVisibleMenus as evaluateVisibleMenus,
+  FR_PROD_DELETE_LOCKED_MESSAGE,
+  FR_PROD_EDIT_LOCKED_MESSAGE,
+} from "@/lib/client-menu";
 
 const DISPOSAL_HOLD_REASONS: Array<{ key: DisposalHoldReason; label: string }> = [
   { key: "SHORT_END_LT_1M", label: "Khúc đầu/cuối < 1m (SHORT_END_LT_1M)" },
@@ -47,8 +58,19 @@ interface ConfirmHoldDraft {
   note: string;
 }
 
-type Section = "nxt" | "orders" | "products" | "inbound" | "outbound" | "eod" | "users";
+type Section = MenuKey;
 type Lang = "vi" | "en";
+
+const SIDEBAR_MENU_META: ReadonlyArray<{ id: MenuKey; icon: string; vi: string; en: string }> = [
+  { id: "nxt", icon: "📊", vi: "Nhập – Xuất – Tồn", en: "In – Out – Balance" },
+  { id: "available_stock", icon: "📋", vi: "Tồn khả dụng", en: "Available Stock" },
+  { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
+  { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
+  { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
+  { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
+  { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
+  { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
+];
 
 interface RbacMetadataPayload {
   roles: Array<{ key: RoleKey; labelVi: string; labelEn: string }>;
@@ -82,11 +104,27 @@ function useDebouncedValue<T>(value: T, delayMs = 250): T {
   return debounced;
 }
 
-export function WebAdminApp() {
+export function WebAdminApp({
+  initialSection,
+  initialMenuVisibility,
+  disabledMenuNotice,
+}: {
+  initialSection?: MenuKey;
+  initialMenuVisibility?: MenuVisibilityMap;
+  disabledMenuNotice?: MenuKey | null;
+} = {}) {
   const [role, setRole] = useState<RoleKey>("OWNER");
   const [lang, setLang] = useState<Lang>("vi");
-  const [section, setSection] = useState<Section>("nxt");
+  const [section, setSection] = useState<Section>(initialSection ?? "nxt");
   const [perms, setPerms] = useState<Set<PermissionCode>>(new Set());
+  const [menuVisibility, setMenuVisibility] = useState<MenuVisibilityMap>(
+    initialMenuVisibility ?? createDefaultMenuVisibilityMap(),
+  );
+  const [menuDisabledBanner, setMenuDisabledBanner] = useState<string | null>(() => {
+    if (!disabledMenuNotice) return null;
+    const def = MENU_DEFINITIONS.find((m) => m.key === disabledMenuNotice);
+    return `Mục "${def?.labelVi ?? disabledMenuNotice}" hiện đang bị tắt bởi quản trị hệ thống.`;
+  });
   const [toast, setToast] = useState<string | null>(null);
 
   // Google OAuth & Approval session state
@@ -100,6 +138,8 @@ export function WebAdminApp() {
   // Data states
   const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
   const [products, setProducts] = useState<PublicProduct[]>([]);
+  const [availableStockPage, setAvailableStockPage] = useState<AvailableStockPage | null>(null);
+  const [availableStockLoading, setAvailableStockLoading] = useState(false);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [inboundList, setInboundList] = useState<InventoryDocumentRecord[]>([]);
   const [outboundList, setOutboundList] = useState<InventoryDocumentRecord[]>([]);
@@ -144,8 +184,24 @@ export function WebAdminApp() {
 
   // Filters
   const [nxtFilter, setNxtFilter] = useState({ skuQ: "", orderQ: "", from: "2026-12-01", to: "2026-12-31" });
+  const [availFilter, setAvailFilter] = useState<{
+    q: string;
+    item_type: string;
+    location_code: string;
+    stock_status: AvailableStockStatusFilter;
+    page: number;
+    page_size: number;
+  }>({
+    q: "",
+    item_type: "",
+    location_code: "",
+    stock_status: "ALL",
+    page: 1,
+    page_size: 20,
+  });
+  const debouncedAvailQ = useDebouncedValue(availFilter.q, 250);
   const [orderFilter, setOrderFilter] = useState({ q: "", orderStatus: "", fulfillmentStatus: "", paymentStatus: "", from: "", to: "" });
-  const [productFilter, setProductFilter] = useState({ q: "", itemType: "" });
+  const [productFilter, setProductFilter] = useState({ q: "", itemType: "", status: "ALL" as "ALL" | "ACTIVE" | "ARCHIVED" });
   const [inboundFilter, setInboundFilter] = useState({ q: "", status: "", from: "", to: "" });
   const [outboundFilter, setOutboundFilter] = useState({ q: "", reason: "", status: "", from: "", to: "" });
 
@@ -170,6 +226,7 @@ export function WebAdminApp() {
   });
 
   const [showProductModal, setShowProductModal] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<PublicProduct | null>(null);
   const [productForm, setProductForm] = useState({
     sku_code: "",
     width_cm: "320",
@@ -178,7 +235,10 @@ export function WebAdminApp() {
     item_type: "FABRIC" as "FABRIC" | "ACCESSORY" | "SERVICE",
     pack_spec: "Cây 50m",
     unit: "m",
+    conversion_factor: "1",
     location_code: "",
+    description: "",
+    status: "ACTIVE" as "ACTIVE" | "ARCHIVED",
     default_cost: 95000,
     sale_price: 130000,
     on_hand_qty: 0,
@@ -310,8 +370,15 @@ export function WebAdminApp() {
 
       await Promise.all([
         runSafe(async () => {
+          const menuCfg = await apiFetch<{ map: MenuVisibilityMap }>("/api/inventory/menu-visibility");
+          if (menuCfg?.map) {
+            setMenuVisibility(menuCfg.map);
+          }
+        }),
+        runSafe(async () => {
           if (permSet.has("products.view")) {
             const qs = new URLSearchParams();
+            qs.set("include_archived", "true");
             if (productFilter.q) qs.set("q", productFilter.q);
             if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
             setProducts(await apiFetch<PublicProduct[]>(`/api/inventory/products?${qs.toString()}`));
@@ -412,6 +479,85 @@ export function WebAdminApp() {
     void refreshData();
   }, [refreshData]);
 
+  // FR-AVAIL: Server-side paginated Available Stock query (no N+1)
+  const loadAvailableStock = useCallback(async () => {
+    if (!authChecked) return;
+    if (authUser && authUser.status !== "ACTIVE") return;
+    if (!perms.has("products.view") && !perms.has("nxt.view_qty")) {
+      setAvailableStockPage(null);
+      return;
+    }
+    setAvailableStockLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (debouncedAvailQ.trim()) qs.set("q", debouncedAvailQ.trim());
+      if (availFilter.item_type) qs.set("item_type", availFilter.item_type);
+      if (availFilter.location_code) qs.set("location_code", availFilter.location_code);
+      if (availFilter.stock_status && availFilter.stock_status !== "ALL") {
+        qs.set("stock_status", availFilter.stock_status);
+      }
+      qs.set("page", String(availFilter.page));
+      qs.set("page_size", String(availFilter.page_size));
+      const data = await apiFetch<AvailableStockPage>(`/api/inventory/available-stock?${qs.toString()}`);
+      setAvailableStockPage(data);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tồn khả dụng.");
+    } finally {
+      setAvailableStockLoading(false);
+    }
+  }, [
+    apiFetch,
+    authChecked,
+    authUser,
+    availFilter.item_type,
+    availFilter.location_code,
+    availFilter.page,
+    availFilter.page_size,
+    availFilter.stock_status,
+    debouncedAvailQ,
+    perms,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (section === "available_stock") {
+      void loadAvailableStock();
+    }
+  }, [loadAvailableStock, section]);
+
+  // FR-SYS-MENU: Intersect tenant menu visibility config with actor RBAC permissions
+  const visibleMenuKeys = useMemo(() => {
+    if (perms.size === 0) {
+      return SIDEBAR_MENU_META.filter((m) => menuVisibility[m.id] === true).map((m) => m.id);
+    }
+    return evaluateVisibleMenus(menuVisibility, perms);
+  }, [menuVisibility, perms]);
+
+  const visibleSidebarItems = useMemo(
+    () => SIDEBAR_MENU_META.filter((m) => visibleMenuKeys.includes(m.id)),
+    [visibleMenuKeys],
+  );
+
+  // Gracefully redirect away if current tab is disabled for the tenant or forbidden by RBAC
+  useEffect(() => {
+    if (perms.size === 0) return;
+    if (!visibleMenuKeys.includes(section)) {
+      if (!menuVisibility[section]) {
+        const def = MENU_DEFINITIONS.find((m) => m.key === section);
+        setMenuDisabledBanner(
+          `Mục "${def?.labelVi ?? section}" hiện đang bị tắt bởi quản trị hệ thống.`,
+        );
+      }
+      const fallback = visibleMenuKeys[0];
+      if (fallback) {
+        setSection(fallback);
+        if (typeof window !== "undefined") {
+          window.history.replaceState(null, "", `/?tab=${fallback}`);
+        }
+      }
+    }
+  }, [menuVisibility, perms, section, visibleMenuKeys]);
+
   const filteredOrderProducts = useMemo(() => {
     const q = debouncedOrderSku.trim().toLowerCase();
     if (!q) return products;
@@ -462,31 +608,6 @@ export function WebAdminApp() {
     a.click();
     URL.revokeObjectURL(url);
     showToast("Đã xuất báo cáo NXT (CSV).");
-  };
-
-  const handleExportProductsCsv = async () => {
-    const qs = new URLSearchParams();
-    if (productFilter.q) qs.set("q", productFilter.q);
-    if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
-    const exportHeaders: Record<string, string> = { "x-inventory-role": role };
-    if (isPreviewHeadersEnabled) {
-      exportHeaders["x-inventory-preview-mode"] = "1";
-    }
-    const res = await fetch(`/api/inventory/products/export.csv?${qs.toString()}`, {
-      headers: exportHeaders,
-    });
-    if (!res.ok) {
-      showToast("Không thể xuất CSV tồn kho sản phẩm.");
-      return;
-    }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "ton_kho_kho_xuong_binh_an.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Đã xuất CSV tồn kho (gồm cột Tồn tạm giữ & Khả dụng FLOOR).");
   };
 
   const handleCreateOddLotDisposal = async (productId: string, skuCode: string, oddLotQty: number) => {
@@ -566,49 +687,132 @@ export function WebAdminApp() {
     }
   };
 
-  const handleCreateProduct = async () => {
+  const openCreateProductModal = () => {
+    setEditingProduct(null);
+    setProductForm({
+      sku_code: "",
+      width_cm: "320",
+      raw_spec_label: "",
+      name: "",
+      item_type: "FABRIC",
+      pack_spec: "Cây 50m",
+      unit: "m",
+      conversion_factor: "1",
+      location_code: "",
+      description: "",
+      status: "ACTIVE",
+      default_cost: 95000,
+      sale_price: 130000,
+      on_hand_qty: 0,
+    });
+    setShowProductModal(true);
+  };
+
+  const openEditProductModal = (prod: PublicProduct) => {
+    setEditingProduct(prod);
+    setProductForm({
+      sku_code: prod.sku_code,
+      width_cm: prod.width_cm !== null && prod.width_cm !== undefined ? String(prod.width_cm) : "",
+      raw_spec_label: prod.raw_spec_label ?? "",
+      name: prod.name,
+      item_type: prod.item_type,
+      pack_spec: prod.pack_spec,
+      unit: prod.unit,
+      conversion_factor: String(prod.conversion_factor ?? prod.unit_conversions?.[0]?.factor ?? 1),
+      location_code: prod.location_code ?? "",
+      description: prod.description ?? "",
+      status: prod.status,
+      default_cost: prod.default_cost ?? 0,
+      sale_price: prod.sale_price ?? 0,
+      on_hand_qty: prod.on_hand_qty ?? 0,
+    });
+    setShowProductModal(true);
+  };
+
+  const handleSaveProduct = async () => {
     try {
-      await apiFetch("/api/inventory/products", {
-        method: "POST",
-        body: JSON.stringify({
-          sku_code: productForm.sku_code,
-          width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
-          raw_spec_label: productForm.raw_spec_label || null,
+      if (editingProduct) {
+        const isLocked = (editingProduct.tx_count ?? 0) > 0;
+        const payload: Record<string, unknown> = {
           name: productForm.name,
           item_type: productForm.item_type,
-          pack_spec: productForm.pack_spec,
-          unit: productForm.unit,
+          width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
+          raw_spec_label: productForm.raw_spec_label || null,
           location_code: productForm.location_code || null,
-          default_cost: Number(productForm.default_cost || 0),
-          sale_price: Number(productForm.sale_price || 0),
-          on_hand_qty: Number(productForm.on_hand_qty || 0),
-        }),
-      });
-      setShowProductModal(false);
-      showToast("Đã thêm sản phẩm mới.");
+          description: productForm.description,
+          status: productForm.status,
+          expected_version: editingProduct.version,
+        };
+        if (!isLocked) {
+          payload.sku_code = productForm.sku_code;
+          payload.pack_spec = productForm.pack_spec;
+          payload.unit = productForm.unit;
+          payload.conversion_factor = Number(productForm.conversion_factor || 1);
+        }
+        await apiFetch(`/api/inventory/products/${editingProduct.id}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        setShowProductModal(false);
+        setEditingProduct(null);
+        showToast("Đã cập nhật thông tin sản phẩm.");
+      } else {
+        await apiFetch("/api/inventory/products", {
+          method: "POST",
+          body: JSON.stringify({
+            sku_code: productForm.sku_code,
+            width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
+            raw_spec_label: productForm.raw_spec_label || null,
+            name: productForm.name,
+            item_type: productForm.item_type,
+            pack_spec: productForm.pack_spec,
+            unit: productForm.unit,
+            conversion_factor: Number(productForm.conversion_factor || 1),
+            location_code: productForm.location_code || null,
+            description: productForm.description,
+            default_cost: Number(productForm.default_cost || 0),
+            sale_price: Number(productForm.sale_price || 0),
+            on_hand_qty: Number(productForm.on_hand_qty || 0),
+          }),
+        });
+        setShowProductModal(false);
+        showToast("Đã thêm sản phẩm mới.");
+      }
       await refreshData();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Lỗi tạo sản phẩm");
+      showToast(err instanceof Error ? err.message : "Lỗi lưu sản phẩm");
     }
   };
 
-  const handleDeleteOrArchiveProduct = async (prod: PublicProduct) => {
+  const handleToggleProductStatus = async (prod: PublicProduct) => {
+    const nextStatus = prod.status === "ACTIVE" ? "ARCHIVED" : "ACTIVE";
+    try {
+      await apiFetch(`/api/inventory/products/${prod.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus, expected_version: prod.version }),
+      });
+      showToast(
+        nextStatus === "ARCHIVED"
+          ? `Đã chuyển ${prod.sku_code} sang Ngừng kinh doanh.`
+          : `Đã kích hoạt lại sản phẩm ${prod.sku_code}.`,
+      );
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể đổi trạng thái sản phẩm");
+    }
+  };
+
+  const handleDeleteProduct = async (prod: PublicProduct) => {
+    if ((prod.tx_count ?? 0) > 0) {
+      showToast(FR_PROD_DELETE_LOCKED_MESSAGE);
+      return;
+    }
     try {
       await apiFetch(`/api/inventory/products/${prod.id}`, { method: "DELETE" });
       showToast(`Đã xóa sản phẩm ${prod.sku_code}.`);
       await refreshData();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Không thể xóa";
-      if (msg.includes("giao dịch") && perms.has("products.manage_approve")) {
-        await apiFetch(`/api/inventory/products/${prod.id}/archive`, {
-          method: "POST",
-          body: JSON.stringify({ reason: "Đã phát sinh giao dịch — chuyển Ngừng kinh doanh" }),
-        });
-        showToast(`${prod.sku_code} đã phát sinh giao dịch -> chuyển sang Ngừng kinh doanh (Archive).`);
-        await refreshData();
-      } else {
-        showToast(msg);
-      }
+      showToast(err instanceof Error ? err.message : FR_PROD_DELETE_LOCKED_MESSAGE);
     }
   };
 
@@ -1015,21 +1219,17 @@ export function WebAdminApp() {
         {/* SIDEBAR */}
         <aside className="sidebar">
           <div className="sidebar-nav">
-            {([
-              { id: "nxt", icon: "📊", vi: "Nhập – Xuất – Tồn", en: "In – Out – Balance" },
-              { id: "orders", icon: "📦", vi: "Đơn hàng", en: "Orders" },
-              { id: "products", icon: "🧵", vi: "Sản phẩm", en: "Products" },
-              { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
-              { id: "outbound", icon: "📤", vi: "Phiếu xuất hàng", en: "Outbound Slips" },
-              { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
-              { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
-            ] as const).map((item) => (
+            {visibleSidebarItems.map((item) => (
               <button
                 key={item.id}
                 onClick={() => {
                   setSection(item.id);
+                  setMenuDisabledBanner(null);
                   setSelectedOrderNo(null);
                   setSelectedProductId(null);
+                  if (typeof window !== "undefined") {
+                    window.history.replaceState(null, "", `/?tab=${item.id}`);
+                  }
                 }}
                 className={`nav-btn ${section === item.id ? "active" : ""}`}
               >
@@ -1096,6 +1296,290 @@ export function WebAdminApp() {
 
         {/* MAIN CONTENT */}
         <main className="main-area">
+          {menuDisabledBanner && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 14,
+                padding: "10px 14px",
+                borderRadius: 10,
+                background: "#fffbeb",
+                border: "1px solid #fcd34d",
+                color: "#92400e",
+                fontSize: 13,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+              }}
+            >
+              <span>{menuDisabledBanner}</span>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => setMenuDisabledBanner(null)}
+              >
+                Đóng
+              </button>
+            </div>
+          )}
+
+          {/* FR-AVAIL: TỒN KHẢ DỤNG (EXACT 12 COLUMNS, SERVER-SIDE PAGINATION) */}
+          {section === "available_stock" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Tồn khả dụng</h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Theo dõi tồn thực tế, tồn tạm giữ và khả dụng bán (Tồn thực tế − Tồn tạm giữ) theo từng SKU.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    className="btn btn-outline"
+                    onClick={() =>
+                      setAvailFilter({
+                        q: "",
+                        item_type: "",
+                        location_code: "",
+                        stock_status: "ALL",
+                        page: 1,
+                        page_size: availFilter.page_size,
+                      })
+                    }
+                  >
+                    Xóa bộ lọc
+                  </button>
+                  <button className="btn btn-outline" onClick={() => void loadAvailableStock()}>
+                    Làm mới
+                  </button>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="filter-grid">
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>
+                      Tìm Mã SP / Tên sản phẩm
+                    </label>
+                    <input
+                      className="input"
+                      value={availFilter.q}
+                      onChange={(e) => setAvailFilter((f) => ({ ...f, q: e.target.value, page: 1 }))}
+                      placeholder="VD: BA01-1, Vải Cotton..."
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Loại</label>
+                    <select
+                      className="select"
+                      value={availFilter.item_type}
+                      onChange={(e) => setAvailFilter((f) => ({ ...f, item_type: e.target.value, page: 1 }))}
+                    >
+                      <option value="">Tất cả loại</option>
+                      <option value="FABRIC">Vải (FABRIC)</option>
+                      <option value="ACCESSORY">Phụ kiện (ACCESSORY)</option>
+                      <option value="SERVICE">Dịch vụ (SERVICE)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>Vị trí kho</label>
+                    <select
+                      className="select"
+                      value={availFilter.location_code}
+                      onChange={(e) => setAvailFilter((f) => ({ ...f, location_code: e.target.value, page: 1 }))}
+                    >
+                      <option value="">Tất cả vị trí</option>
+                      {(availableStockPage?.locations ?? []).map((loc) => (
+                        <option key={loc} value={loc}>
+                          {loc}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: "#64748b", display: "block", marginBottom: 4 }}>
+                      Trạng thái tồn
+                    </label>
+                    <select
+                      className="select"
+                      value={availFilter.stock_status}
+                      onChange={(e) =>
+                        setAvailFilter((f) => ({
+                          ...f,
+                          stock_status: e.target.value as AvailableStockStatusFilter,
+                          page: 1,
+                        }))
+                      }
+                    >
+                      <option value="ALL">Tất cả trạng thái</option>
+                      <option value="IN_STOCK">Còn hàng khả dụng (&gt; 0)</option>
+                      <option value="LOW_STOCK">Sắp hết (≤ tồn tối thiểu)</option>
+                      <option value="OUT_OF_STOCK">Hết hàng (= 0)</option>
+                      <option value="RESERVED">Đang có tạm giữ (&gt; 0)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="card-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Mã SP</th>
+                        <th>Khổ (cm)</th>
+                        <th>Tem gốc</th>
+                        <th>Vị trí kho</th>
+                        <th>Tên sản phẩm</th>
+                        <th>Loại</th>
+                        <th>Quy cách / ĐVT</th>
+                        <th className="num">Tồn thực tế</th>
+                        <th className="num">Tồn tạm giữ</th>
+                        <th className="num">Khả dụng bán</th>
+                        <th className="num">Giá vốn mặc định</th>
+                        <th className="num">Lịch sử</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {availableStockLoading && !availableStockPage ? (
+                        <tr>
+                          <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
+                            Đang tải dữ liệu tồn khả dụng...
+                          </td>
+                        </tr>
+                      ) : (availableStockPage?.items.length ?? 0) === 0 ? (
+                        <tr>
+                          <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
+                            Không tìm thấy sản phẩm phù hợp với bộ lọc.
+                          </td>
+                        </tr>
+                      ) : (
+                        availableStockPage!.items.map((row) => (
+                          <tr key={row.product_id}>
+                            <td style={{ fontWeight: 700, fontFamily: "monospace", color: "var(--navy)" }}>
+                              {row.sku_code}
+                            </td>
+                            <td className="tabular">{row.width_cm ? `${row.width_cm} cm` : "—"}</td>
+                            <td style={{ fontFamily: "monospace", fontSize: 12 }}>{row.raw_spec_label ?? "—"}</td>
+                            <td>
+                              <span className="badge badge-sky">{row.location_code ?? "DEFAULT"}</span>
+                            </td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                <span className="swatch" style={{ background: row.color_hex }} />
+                                <span>{row.name}</span>
+                              </div>
+                            </td>
+                            <td>
+                              <span className="badge">{row.item_type}</span>
+                            </td>
+                            <td>
+                              {row.pack_spec} / {row.unit}
+                            </td>
+                            <td className="num" style={{ fontWeight: 700 }}>
+                              {row.on_hand_qty}
+                            </td>
+                            <td className="num" style={{ color: "#b45309", fontWeight: 600 }}>
+                              {row.reserved_qty}
+                            </td>
+                            <td
+                              className="num"
+                              style={{
+                                color: row.available_qty > 0 ? "#047857" : "#be123c",
+                                fontWeight: 800,
+                              }}
+                            >
+                              {row.available_qty} {row.unit}
+                            </td>
+                            <td className="num">
+                              {availableStockPage!.can_view_cost && typeof row.default_cost === "number" ? (
+                                fmtMoney(row.default_cost, lang)
+                              ) : (
+                                <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>
+                                  Ẩn theo vai trò
+                                </span>
+                              )}
+                            </td>
+                            <td className="num">
+                              <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                disabled
+                                title="Sẽ mở ở Phase 2"
+                              >
+                                Lịch sử
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {availableStockPage && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 12,
+                      padding: "12px 16px",
+                      borderTop: "1px solid var(--border)",
+                      fontSize: 12.5,
+                      color: "#4B5563",
+                    }}
+                  >
+                    <div className="tabular">
+                      Hiển thị <strong>{availableStockPage.items.length}</strong> /{" "}
+                      <strong>{availableStockPage.total}</strong> sản phẩm · Trang{" "}
+                      <strong>{availableStockPage.page}</strong> /{" "}
+                      <strong>{availableStockPage.total_pages}</strong>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <select
+                        aria-label="Số dòng mỗi trang"
+                        className="select"
+                        style={{ width: "auto", padding: "5px 8px", fontSize: 12 }}
+                        value={availFilter.page_size}
+                        onChange={(e) =>
+                          setAvailFilter((f) => ({ ...f, page_size: Number(e.target.value), page: 1 }))
+                        }
+                      >
+                        <option value={10}>10 / trang</option>
+                        <option value={20}>20 / trang</option>
+                        <option value={50}>50 / trang</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={availableStockPage.page <= 1 || availableStockLoading}
+                        onClick={() => setAvailFilter((f) => ({ ...f, page: Math.max(1, f.page - 1) }))}
+                      >
+                        ← Trước
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={availableStockPage.page >= availableStockPage.total_pages || availableStockLoading}
+                        onClick={() =>
+                          setAvailFilter((f) => ({
+                            ...f,
+                            page: Math.min(availableStockPage.total_pages, f.page + 1),
+                          }))
+                        }
+                      >
+                        Sau →
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 1. NXT — EXACT 13 COLUMNS (Web Admin v9) */}
           {section === "nxt" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1401,29 +1885,35 @@ export function WebAdminApp() {
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: 20 }}>Sản phẩm (~150 SKU)</h2>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>Sản phẩm (Danh mục gốc)</h2>
                   <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
-                    Giữ mã hiển thị <code>BA01-1</code>, tách khổ <code>width_cm</code>, lưu tem gốc <code>raw_spec_label</code> & vị trí <code>storage_locations</code>.
+                    Quản lý thông tin danh mục sản phẩm (Master Data). Xem số lượng tồn thực tế &amp; khả dụng tại mục <strong>Tồn khả dụng</strong>.
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button className="btn btn-outline" onClick={handleExportProductsCsv}>
-                    Xuất CSV tồn kho
-                  </button>
                   {perms.has("products.create") && (
-                    <button className="btn btn-primary" onClick={() => setShowProductModal(true)}>+ Thêm sản phẩm</button>
+                    <button className="btn btn-primary" onClick={openCreateProductModal}>+ Thêm sản phẩm</button>
                   )}
                 </div>
               </div>
 
               <div className="card">
                 <div className="filter-grid">
-                  <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm SKU, tên, tem gốc, vị trí..." />
+                  <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm Mã SP, tên, tem gốc, vị trí..." />
                   <select className="select" value={productFilter.itemType} onChange={(e) => setProductFilter((f) => ({ ...f, itemType: e.target.value }))}>
                     <option value="">Loại sản phẩm: Tất cả</option>
                     <option value="FABRIC">Vải (FABRIC)</option>
                     <option value="ACCESSORY">Phụ kiện (ACCESSORY)</option>
                     <option value="SERVICE">Dịch vụ (SERVICE)</option>
+                  </select>
+                  <select
+                    className="select"
+                    value={productFilter.status}
+                    onChange={(e) => setProductFilter((f) => ({ ...f, status: e.target.value as "ALL" | "ACTIVE" | "ARCHIVED" }))}
+                  >
+                    <option value="ALL">Trạng thái: Tất cả</option>
+                    <option value="ACTIVE">Đang kinh doanh</option>
+                    <option value="ARCHIVED">Ngừng kinh doanh</option>
                   </select>
                 </div>
               </div>
@@ -1434,67 +1924,84 @@ export function WebAdminApp() {
                     <thead>
                       <tr>
                         <th>Mã SP</th>
-                        <th>Khổ (cm)</th>
-                        <th>Tem gốc</th>
-                        <th>Vị trí kho</th>
                         <th>Tên sản phẩm</th>
                         <th>Loại</th>
+                        <th>Khổ (cm)</th>
+                        <th>Tem gốc</th>
                         <th>Quy cách / ĐVT</th>
-                        <th className="num">Tồn thực tế</th>
-                        <th className="num">Tồn tạm giữ</th>
-                        <th className="num">Khả dụng bán (FLOOR)</th>
-                        <th className="num">Giá vốn mặc định</th>
+                        <th className="num">Hệ số</th>
+                        <th>Vị trí kho mặc định</th>
+                        <th>Trạng thái</th>
                         <th className="num">Thao tác</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {products.map((p) => {
-                        const floorSellable =
-                          typeof p.sellable_qty === "number"
-                            ? p.sellable_qty
-                            : p.item_type === "FABRIC"
-                              ? Math.floor(Math.max(0, p.on_hand_qty - p.reserved_qty))
-                              : Math.max(0, p.on_hand_qty - p.reserved_qty);
-                        const oddLot = p.odd_lot_qty ?? 0;
-                        return (
-                          <tr key={p.id}>
-                            <td><button className="code-link" onClick={() => setSelectedProductId(p.id)}>{p.sku_code}</button></td>
-                            <td className="tabular">{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
-                            <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
-                            <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
-                            <td>
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                                <span className="swatch" style={{ background: p.color_hex }} />
-                                <span>{p.name}</span>
-                              </div>
-                            </td>
-                            <td><span className="badge">{p.item_type}</span></td>
-                            <td>{p.pack_spec} ({p.unit})</td>
-                            <td className="num" style={{ fontWeight: 700 }}>
-                              {p.on_hand_qty}
-                              {oddLot > 0 && (
-                                <span className="badge badge-gold" style={{ marginLeft: 6, fontSize: 10.5 }}>
-                                  Lẻ {oddLot}m
+                      {products
+                        .filter((p) => productFilter.status === "ALL" || p.status === productFilter.status)
+                        .map((p) => {
+                          const hasTx = (p.tx_count ?? 0) > 0;
+                          const factor = p.conversion_factor ?? p.unit_conversions?.[0]?.factor ?? 1;
+                          return (
+                            <tr key={p.id}>
+                              <td>
+                                <button className="code-link" onClick={() => setSelectedProductId(p.id)}>
+                                  {p.sku_code}
+                                </button>
+                              </td>
+                              <td>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                  <span className="swatch" style={{ background: p.color_hex }} />
+                                  <span>{p.name}</span>
+                                </div>
+                              </td>
+                              <td><span className="badge">{p.item_type}</span></td>
+                              <td className="tabular">{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
+                              <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
+                              <td>{p.pack_spec} / {p.unit}</td>
+                              <td className="num tabular">{factor}</td>
+                              <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
+                              <td>
+                                <span className={`badge ${p.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`}>
+                                  {p.status === "ACTIVE" ? "Đang kinh doanh" : "Ngừng kinh doanh"}
                                 </span>
-                              )}
-                            </td>
-                            <td className="num" style={{ color: "#b45309", fontWeight: 600 }}>{p.reserved_qty}</td>
-                            <td className="num" style={{ color: "#047857", fontWeight: 800 }}>
-                              {floorSellable} {p.unit}
-                            </td>
-                            <td className="num">
-                              {canSeeCost && typeof p.default_cost === "number"
-                                ? fmtMoney(p.default_cost, lang)
-                                : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                            </td>
-                            <td className="num">
-                              <button className="btn btn-danger-outline btn-sm" onClick={() => handleDeleteOrArchiveProduct(p)}>
-                                Xóa / Archive
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                              </td>
+                              <td className="num">
+                                <div style={{ display: "inline-flex", gap: 6, justifyContent: "flex-end" }}>
+                                  {(perms.has("products.create") || perms.has("products.manage_approve")) && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline btn-sm"
+                                      title={hasTx ? FR_PROD_EDIT_LOCKED_MESSAGE : "Chỉnh sửa thông tin sản phẩm"}
+                                      onClick={() => openEditProductModal(p)}
+                                    >
+                                      Sửa
+                                    </button>
+                                  )}
+                                  {(perms.has("products.create") || perms.has("products.manage_approve")) && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline btn-sm"
+                                      onClick={() => void handleToggleProductStatus(p)}
+                                    >
+                                      {p.status === "ACTIVE" ? "Ngừng KD" : "Kích hoạt"}
+                                    </button>
+                                  )}
+                                  {perms.has("products.delete_unused") && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger-outline btn-sm"
+                                      disabled={hasTx}
+                                      title={hasTx ? FR_PROD_DELETE_LOCKED_MESSAGE : "Xóa sản phẩm chưa phát sinh giao dịch"}
+                                      onClick={() => void handleDeleteProduct(p)}
+                                    >
+                                      Xóa
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                     </tbody>
                   </table>
                 </div>
@@ -2564,29 +3071,174 @@ export function WebAdminApp() {
         </div>
       )}
 
-      {/* CREATE PRODUCT MODAL */}
-      {showProductModal && (
-        <div className="modal-backdrop">
-          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <h3 style={{ margin: 0 }}>Thêm sản phẩm mới</h3>
-            <div className="filter-grid">
-              <div><label style={{ fontSize: 11.5 }}>Mã SP (VD: BA02-12)</label><input className="input" value={productForm.sku_code} onChange={(e) => setProductForm((f) => ({ ...f, sku_code: e.target.value }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>Loại SP</label><select className="select" value={productForm.item_type} onChange={(e) => setProductForm((f) => ({ ...f, item_type: e.target.value as "FABRIC" | "ACCESSORY" | "SERVICE" }))}><option value="FABRIC">FABRIC</option><option value="ACCESSORY">ACCESSORY</option><option value="SERVICE">SERVICE</option></select></div>
-              <div><label style={{ fontSize: 11.5 }}>Khổ vải cm (null nếu PK/DV)</label><input className="input" value={productForm.width_cm} onChange={(e) => setProductForm((f) => ({ ...f, width_cm: e.target.value }))} placeholder="280 hoặc 320" /></div>
-              <div><label style={{ fontSize: 11.5 }}>Tem gốc (raw_spec_label)</label><input className="input" value={productForm.raw_spec_label} onChange={(e) => setProductForm((f) => ({ ...f, raw_spec_label: e.target.value }))} placeholder="BA02-12-320+-5cm" /></div>
-              <div style={{ gridColumn: "1 / -1" }}><label style={{ fontSize: 11.5 }}>Tên sản phẩm</label><input className="input" value={productForm.name} onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>Mã vị trí kho (storage_locations)</label><input className="input" value={productForm.location_code} onChange={(e) => setProductForm((f) => ({ ...f, location_code: e.target.value }))} placeholder="BA02-12-320-5" /></div>
-              <div><label style={{ fontSize: 11.5 }}>Quy cách</label><input className="input" value={productForm.pack_spec} onChange={(e) => setProductForm((f) => ({ ...f, pack_spec: e.target.value }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>ĐVT chính</label><input className="input" value={productForm.unit} onChange={(e) => setProductForm((f) => ({ ...f, unit: e.target.value }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>Giá vốn mặc định</label><input type="number" className="input" value={productForm.default_cost} onChange={(e) => setProductForm((f) => ({ ...f, default_cost: Number(e.target.value) }))} /></div>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button className="btn btn-outline" onClick={() => setShowProductModal(false)}>Hủy</button>
-              <button className="btn btn-primary" onClick={handleCreateProduct}>Lưu sản phẩm</button>
+      {/* CREATE / EDIT PRODUCT MODAL (FR-PROD) */}
+      {showProductModal && (() => {
+        const isEditLocked = Boolean(editingProduct && (editingProduct.tx_count ?? 0) > 0);
+        return (
+          <div className="modal-backdrop">
+            <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <h3 style={{ margin: 0 }}>
+                {editingProduct ? `Chỉnh sửa sản phẩm — ${editingProduct.sku_code}` : "Thêm sản phẩm mới"}
+              </h3>
+              {isEditLocked && (
+                <div
+                  role="note"
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: "#fffbeb",
+                    border: "1px solid #fcd34d",
+                    color: "#92400e",
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <strong>Khóa chỉnh sửa định lượng:</strong> {FR_PROD_EDIT_LOCKED_MESSAGE} Bạn vẫn có thể cập nhật tên sản phẩm, tem gốc, vị trí kho mặc định, ghi chú và trạng thái kinh doanh.
+                </div>
+              )}
+              <div className="filter-grid">
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Mã SP (VD: BA02-12)</label>
+                  <input
+                    className="input"
+                    disabled={isEditLocked}
+                    title={isEditLocked ? FR_PROD_EDIT_LOCKED_MESSAGE : undefined}
+                    value={productForm.sku_code}
+                    onChange={(e) => setProductForm((f) => ({ ...f, sku_code: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Loại SP</label>
+                  <select
+                    className="select"
+                    value={productForm.item_type}
+                    onChange={(e) => setProductForm((f) => ({ ...f, item_type: e.target.value as "FABRIC" | "ACCESSORY" | "SERVICE" }))}
+                  >
+                    <option value="FABRIC">FABRIC</option>
+                    <option value="ACCESSORY">ACCESSORY</option>
+                    <option value="SERVICE">SERVICE</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Khổ vải cm (trống nếu PK/DV)</label>
+                  <input
+                    className="input"
+                    value={productForm.width_cm}
+                    onChange={(e) => setProductForm((f) => ({ ...f, width_cm: e.target.value }))}
+                    placeholder="280 hoặc 320"
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Tem gốc (raw_spec_label)</label>
+                  <input
+                    className="input"
+                    value={productForm.raw_spec_label}
+                    onChange={(e) => setProductForm((f) => ({ ...f, raw_spec_label: e.target.value }))}
+                    placeholder="BA02-12-320+-5cm"
+                  />
+                </div>
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label style={{ fontSize: 11.5 }}>Tên sản phẩm</label>
+                  <input
+                    className="input"
+                    value={productForm.name}
+                    onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Vị trí kho mặc định</label>
+                  <input
+                    className="input"
+                    value={productForm.location_code}
+                    onChange={(e) => setProductForm((f) => ({ ...f, location_code: e.target.value }))}
+                    placeholder="BA02-12-320-5"
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Quy cách</label>
+                  <input
+                    className="input"
+                    disabled={isEditLocked}
+                    title={isEditLocked ? FR_PROD_EDIT_LOCKED_MESSAGE : undefined}
+                    value={productForm.pack_spec}
+                    onChange={(e) => setProductForm((f) => ({ ...f, pack_spec: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>ĐVT chính</label>
+                  <input
+                    className="input"
+                    disabled={isEditLocked}
+                    title={isEditLocked ? FR_PROD_EDIT_LOCKED_MESSAGE : undefined}
+                    value={productForm.unit}
+                    onChange={(e) => setProductForm((f) => ({ ...f, unit: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Hệ số quy đổi</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.0001"
+                    className="input"
+                    disabled={isEditLocked}
+                    title={isEditLocked ? FR_PROD_EDIT_LOCKED_MESSAGE : undefined}
+                    value={productForm.conversion_factor}
+                    onChange={(e) => setProductForm((f) => ({ ...f, conversion_factor: e.target.value }))}
+                  />
+                </div>
+                {editingProduct ? (
+                  <div>
+                    <label style={{ fontSize: 11.5 }}>Trạng thái</label>
+                    <select
+                      className="select"
+                      value={productForm.status}
+                      onChange={(e) => setProductForm((f) => ({ ...f, status: e.target.value as "ACTIVE" | "ARCHIVED" }))}
+                    >
+                      <option value="ACTIVE">Đang kinh doanh</option>
+                      <option value="ARCHIVED">Ngừng kinh doanh</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div>
+                    <label style={{ fontSize: 11.5 }}>Giá vốn mặc định</label>
+                    <input
+                      type="number"
+                      className="input"
+                      value={productForm.default_cost}
+                      onChange={(e) => setProductForm((f) => ({ ...f, default_cost: Number(e.target.value) }))}
+                    />
+                  </div>
+                )}
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label style={{ fontSize: 11.5 }}>Ghi chú</label>
+                  <input
+                    className="input"
+                    value={productForm.description}
+                    onChange={(e) => setProductForm((f) => ({ ...f, description: e.target.value }))}
+                    placeholder="Ghi chú mô tả sản phẩm..."
+                  />
+                </div>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => {
+                    setShowProductModal(false);
+                    setEditingProduct(null);
+                  }}
+                >
+                  Hủy
+                </button>
+                <button type="button" className="btn btn-primary" onClick={() => void handleSaveProduct()}>
+                  {editingProduct ? "Lưu thay đổi" : "Lưu sản phẩm"}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* CREATE INBOUND MODAL */}
       {showInboundModal && (

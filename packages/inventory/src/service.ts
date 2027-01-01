@@ -33,8 +33,13 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  FR_PROD_DELETE_LOCKED_MESSAGE,
+  FR_PROD_EDIT_LOCKED_MESSAGE,
+  LOCKED_MENU_KEYS,
+  MENU_DEFINITIONS,
   formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
+  normalizeMenuVisibilityMap,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
 } from "./sysadmin.js";
@@ -50,6 +55,9 @@ import {
   type ActorContext,
   type AuditLogEntry,
   type AuditLogFilter,
+  type AvailableStockFilter,
+  type AvailableStockPage,
+  type AvailableStockRow,
   type ChangeSysAdminPasswordInput,
   type CreateRoleInput,
   type DailyInventorySnapshot,
@@ -62,6 +70,10 @@ import {
   type InventoryDocumentRecord,
   type InventoryJobRun,
   type ItemType,
+  type MenuKey,
+  type MenuVisibilityItem,
+  type MenuVisibilityMap,
+  type MenuVisibilityUpdateInput,
   type NxtRow,
   type NxtRowFull,
   type OddLotDisposalOverview,
@@ -147,6 +159,7 @@ export interface CreateProductInput {
   description?: string;
   pack_spec?: string;
   unit?: string;
+  conversion_factor?: number;
   location_code?: string | null;
   min_stock_qty?: number;
   default_cost?: number;
@@ -247,6 +260,10 @@ export class BinhAnInventoryService {
   private eodJobLocked = false;
   private sellableRoundingMode: SellableRoundingMode = "FLOOR_METER";
   private sysConfig = new Map<string, SysConfigEntry>();
+  private menuVisibility = new Map<
+    MenuKey,
+    { is_visible: boolean; updated_by: string | null; updated_at: string }
+  >();
   private sysAdminAccounts: Array<SysAdminAccountPublic & { password_hash: string }> = [];
   private customRoles: RoleDefinition[] = [];
   private rolePermMap: Record<string, Set<PermissionCode>> = createDefaultRolePermMap();
@@ -281,6 +298,12 @@ export class BinhAnInventoryService {
       DEFAULT_SYS_CONFIG_ENTRIES.map((e) => [
         e.config_key,
         { ...e, updated_at: nowIso },
+      ]),
+    );
+    this.menuVisibility = new Map(
+      MENU_DEFINITIONS.map((def) => [
+        def.key,
+        { is_visible: true, updated_by: "system", updated_at: nowIso },
       ]),
     );
     this.sysAdminAccounts = [
@@ -467,8 +490,96 @@ export class BinhAnInventoryService {
     const availableRaw = Math.max(0, roundQty(prod.on_hand_qty - prod.reserved_qty));
     return {
       ...masked,
+      conversion_factor: prod.conversion_factor ?? prod.unit_conversions[0]?.factor ?? 1,
       sellable_qty: calcFloorSellableQty(availableRaw, prod.item_type, this.sellableRoundingMode),
       odd_lot_qty: calcOddLotRemainder(prod.on_hand_qty, prod.item_type),
+      tx_count: this.getProductTxCount(prod.id),
+    };
+  }
+
+  public listAvailableStock(
+    actor: ActorContext,
+    filter: AvailableStockFilter = {},
+  ): AvailableStockPage {
+    const perms = this.getActorPermissions(actor);
+    if (!hasPermission(perms, "products.view") && !hasPermission(perms, "nxt.view_qty")) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Không có quyền xem danh sách tồn khả dụng.",
+        403,
+      );
+    }
+    const canCost = hasPermission(perms, "nxt.view_cost");
+    const activeProducts = this.products.filter((p) => p.status === "ACTIVE");
+    const locations = Array.from(
+      new Set(activeProducts.map((p) => p.location_code ?? "DEFAULT")),
+    ).sort();
+
+    const q = (filter.q ?? "").trim().toLowerCase();
+    const itemType = filter.item_type?.trim() || "";
+    const locationCode = filter.location_code?.trim() || "";
+    const stockStatus = filter.stock_status ?? "ALL";
+
+    const filtered: AvailableStockRow[] = activeProducts
+      .map((p) => {
+        const availableQty = roundQty(Math.max(0, p.on_hand_qty - p.reserved_qty));
+        const row: AvailableStockRow = {
+          product_id: p.id,
+          sku_code: p.sku_code,
+          width_cm: p.width_cm,
+          raw_spec_label: p.raw_spec_label,
+          location_code: p.location_code ?? "DEFAULT",
+          name: p.name,
+          color_hex: p.color_hex,
+          item_type: p.item_type,
+          pack_spec: p.pack_spec,
+          unit: p.unit,
+          on_hand_qty: roundQty(p.on_hand_qty),
+          reserved_qty: roundQty(p.reserved_qty),
+          available_qty: availableQty,
+          min_stock_qty: roundQty(p.min_stock_qty),
+          ...(canCost ? { default_cost: roundMoney(p.default_cost) } : {}),
+        };
+        return row;
+      })
+      .filter((row) => {
+        if (itemType && row.item_type !== itemType) return false;
+        if (locationCode && (row.location_code ?? "DEFAULT") !== locationCode) return false;
+        if (q) {
+          const hay = `${row.sku_code} ${row.name} ${row.raw_spec_label ?? ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (stockStatus === "IN_STOCK" && row.available_qty <= 0) return false;
+        if (
+          stockStatus === "LOW_STOCK" &&
+          !(row.available_qty > 0 && row.available_qty <= row.min_stock_qty)
+        ) {
+          return false;
+        }
+        if (stockStatus === "OUT_OF_STOCK" && row.available_qty > 0) return false;
+        if (stockStatus === "RESERVED" && row.reserved_qty <= 0) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const skuCmp = a.sku_code.localeCompare(b.sku_code);
+        if (skuCmp !== 0) return skuCmp;
+        return (a.width_cm ?? 0) - (b.width_cm ?? 0);
+      });
+
+    const pageSize = Math.min(Math.max(Math.trunc(Number(filter.page_size ?? 20)) || 20, 1), 100);
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(Math.trunc(Number(filter.page ?? 1)) || 1, 1), totalPages);
+    const start = (page - 1) * pageSize;
+
+    return {
+      items: filtered.slice(start, start + pageSize),
+      total,
+      page,
+      page_size: pageSize,
+      total_pages: totalPages,
+      locations,
+      can_view_cost: canCost,
     };
   }
 
@@ -596,6 +707,7 @@ export class BinhAnInventoryService {
       description: input.description ?? "",
       pack_spec: input.pack_spec ?? "Cây 50m",
       unit: input.unit ?? "m",
+      conversion_factor: input.conversion_factor ?? input.unit_conversions?.[0]?.factor ?? 1,
       default_location_id: locId,
       location_code: locCode,
       min_stock_qty: roundQty(input.min_stock_qty ?? 0),
@@ -632,6 +744,7 @@ export class BinhAnInventoryService {
     actor: ActorContext,
     productId: string,
     patch: Partial<CreateProductInput> & {
+      status?: "ACTIVE" | "ARCHIVED";
       expected_version?: number;
       expected_updated_at?: string;
     },
@@ -648,33 +761,88 @@ export class BinhAnInventoryService {
       patch.expected_updated_at,
     );
 
-    const hasTx = this.productHasTransactions(product.id);
-    const touchingSensitive =
-      (patch.sku_code !== undefined && patch.sku_code !== product.sku_code) ||
-      (patch.unit !== undefined && patch.unit !== product.unit) ||
-      (patch.pack_spec !== undefined && patch.pack_spec !== product.pack_spec) ||
-      (patch.default_cost !== undefined && patch.default_cost !== product.default_cost);
-
-    if (hasTx && touchingSensitive && !hasPermission(perms, "products.manage_approve")) {
-      throw new InventoryError(
-        "FORBIDDEN_SENSITIVE_UPDATE",
-        "Sản phẩm đã phát sinh giao dịch: sửa SKU/ĐVT/Quy cách/Giá vốn yêu cầu quyền products.manage_approve.",
-        403,
-      );
-    }
     if (!hasPermission(perms, "products.create") && !hasPermission(perms, "products.manage_approve")) {
       throw new InventoryError("FORBIDDEN", "Không có quyền cập nhật sản phẩm.", 403);
     }
 
+    const txCount = this.getProductTxCount(product.id);
+    const currentFactor = product.conversion_factor ?? product.unit_conversions[0]?.factor ?? 1;
+    const touchingLockedQuantFields =
+      (patch.sku_code !== undefined && patch.sku_code.trim() !== product.sku_code) ||
+      (patch.unit !== undefined && patch.unit.trim() !== product.unit) ||
+      (patch.pack_spec !== undefined && patch.pack_spec.trim() !== product.pack_spec) ||
+      (patch.conversion_factor !== undefined &&
+        Math.abs(Number(patch.conversion_factor) - Number(currentFactor)) > 1e-6) ||
+      (patch.unit_conversions !== undefined &&
+        JSON.stringify(patch.unit_conversions) !== JSON.stringify(product.unit_conversions));
+
+    // FR-PROD strict guard: block quantitative/code edits with 409 Conflict when tx_count > 0
+    if (txCount > 0 && touchingLockedQuantFields) {
+      throw new InventoryError("PRODUCT_TX_EDIT_LOCKED", FR_PROD_EDIT_LOCKED_MESSAGE, 409);
+    }
+
     const oldSnapshot = structuredClone(product);
+    if (patch.sku_code !== undefined && patch.sku_code.trim() !== product.sku_code) {
+      const nextSku = patch.sku_code.trim();
+      const nextWidthKey = (patch.width_cm !== undefined ? patch.width_cm : product.width_cm) ?? 0;
+      const dup = this.products.find(
+        (p) =>
+          p.id !== product.id &&
+          p.sku_code.toLowerCase() === nextSku.toLowerCase() &&
+          (p.width_cm ?? 0) === nextWidthKey,
+      );
+      if (dup) {
+        throw new InventoryError(
+          "DUPLICATE_SKU_VARIANT",
+          `Đã tồn tại mã SKU ${nextSku} với khổ ${nextWidthKey || "mặc định"}.`,
+          409,
+        );
+      }
+      product.sku_code = nextSku;
+    }
+
     if (patch.name !== undefined) product.name = patch.name.trim();
+    if (patch.item_type !== undefined) product.item_type = patch.item_type;
+    if (patch.category !== undefined) product.category = patch.category;
     if (patch.width_cm !== undefined) product.width_cm = patch.width_cm;
     if (patch.raw_spec_label !== undefined) product.raw_spec_label = patch.raw_spec_label;
     if (patch.color_name !== undefined) product.color_name = patch.color_name;
     if (patch.color_hex !== undefined) product.color_hex = patch.color_hex;
     if (patch.description !== undefined) product.description = patch.description;
-    if (patch.pack_spec !== undefined) product.pack_spec = patch.pack_spec;
-    if (patch.unit !== undefined) product.unit = patch.unit;
+    if (patch.pack_spec !== undefined) product.pack_spec = patch.pack_spec.trim();
+    if (patch.unit !== undefined) product.unit = patch.unit.trim();
+    if (patch.conversion_factor !== undefined) {
+      product.conversion_factor = Number(patch.conversion_factor);
+    }
+    if (patch.location_code !== undefined) {
+      const nextLoc = patch.location_code?.trim() || "DEFAULT";
+      if (nextLoc === "DEFAULT") {
+        product.default_location_id = "00000000-0000-0000-0000-000000000201";
+        product.location_code = "DEFAULT";
+      } else {
+        let existingLoc = this.locations.find(
+          (l) => l.location_code.toLowerCase() === nextLoc.toLowerCase(),
+        );
+        if (!existingLoc) {
+          existingLoc = {
+            location_id: randomUUID(),
+            warehouse_id: BINH_AN_WAREHOUSE_ID,
+            location_code: nextLoc,
+            location_type: "SKU_LOCATION",
+            aisle: null,
+            rack: null,
+            bin: null,
+            name: `Vị trí tem kho ${nextLoc}`,
+            is_active: true,
+          };
+          this.locations.push(existingLoc);
+        }
+        product.default_location_id = existingLoc.location_id;
+        product.location_code = existingLoc.location_code;
+      }
+    }
+    if (patch.status !== undefined) product.status = patch.status;
+    if (patch.min_stock_qty !== undefined) product.min_stock_qty = roundQty(patch.min_stock_qty);
     if (patch.default_cost !== undefined) product.default_cost = roundMoney(patch.default_cost);
     if (patch.sale_price !== undefined) product.sale_price = roundMoney(patch.sale_price);
     if (patch.on_hand_qty !== undefined) product.on_hand_qty = roundQty(patch.on_hand_qty);
@@ -690,16 +858,24 @@ export class BinhAnInventoryService {
       entity_table: "products",
       entity_id: product.id,
       old_values: {
+        sku_code: oldSnapshot.sku_code,
         name: oldSnapshot.name,
         pack_spec: oldSnapshot.pack_spec,
         unit: oldSnapshot.unit,
+        conversion_factor: oldSnapshot.conversion_factor ?? 1,
+        location_code: oldSnapshot.location_code,
+        status: oldSnapshot.status,
         default_cost: oldSnapshot.default_cost,
         sale_price: oldSnapshot.sale_price,
       },
       new_values: {
+        sku_code: product.sku_code,
         name: product.name,
         pack_spec: product.pack_spec,
         unit: product.unit,
+        conversion_factor: product.conversion_factor ?? 1,
+        location_code: product.location_code,
+        status: product.status,
         default_cost: product.default_cost,
         sale_price: product.sale_price,
       },
@@ -717,23 +893,39 @@ export class BinhAnInventoryService {
     return structuredClone(product);
   }
 
+  public getProductTxCount(productId: string): number {
+    let count = 0;
+    for (const o of this.orders) {
+      for (const it of o.items) {
+        if (it.product_id === productId) count += 1;
+      }
+    }
+    for (const d of this.documents) {
+      for (const it of d.items) {
+        if (it.product_id === productId) count += 1;
+      }
+    }
+    for (const m of this.movements) {
+      if (m.product_id === productId) count += 1;
+    }
+    for (const lot of this.disposalHoldLots) {
+      if (lot.product_id === productId) count += 1;
+    }
+    const prod = this.products.find((p) => p.id === productId);
+    if (prod && prod.reserved_qty > 0) {
+      count += 1;
+    }
+    return count;
+  }
+
   public productHasTransactions(productId: string): boolean {
-    const inOrders = this.orders.some((o) =>
-      o.items.some((it) => it.product_id === productId),
-    );
-    if (inOrders) return true;
-    const inDocs = this.documents.some((d) =>
-      d.items.some((it) => it.product_id === productId),
-    );
-    if (inDocs) return true;
-    const inLedger = this.movements.some((m) => m.product_id === productId);
-    return inLedger;
+    return this.getProductTxCount(productId) > 0;
   }
 
   /**
-   * UT-SNAP-02: Delete Product Guard.
-   * Allows hard delete ONLY if the product has ZERO transactions in order_items,
-   * inbound_items, outbound_items, or stock_movements. Otherwise rejects with a clear business error.
+   * UT-SNAP-02 / FR-PROD: Delete Product Guard.
+   * Allows hard delete ONLY if tx_count === 0 across orders, inbound/outbound,
+   * reservations, disposal holds, and stock movements. Otherwise rejects with 409 Conflict.
    */
   public deleteProductGuard(actor: ActorContext, productId: string): { deleted: true; product_id: string } {
     this.assertPerm(actor, "products.delete_unused");
@@ -742,10 +934,10 @@ export class BinhAnInventoryService {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy sản phẩm ${productId}.`, 404);
     }
     const prod = this.products[idx]!;
-    if (this.productHasTransactions(prod.id)) {
+    if (this.getProductTxCount(prod.id) > 0) {
       throw new InventoryError(
         "PRODUCT_HAS_TRANSACTIONS",
-        `Sản phẩm ${prod.sku_code} đã phát sinh giao dịch (đơn hàng / phiếu kho). Không thể xóa cứng — hãy chuyển sang Ngừng kinh doanh (Archive).`,
+        FR_PROD_DELETE_LOCKED_MESSAGE,
         409,
       );
     }
@@ -3973,6 +4165,107 @@ export class BinhAnInventoryService {
       compensating_document_no: compDocNo,
       dirty_from_date: req.document_date,
     };
+  }
+
+  public getMenuVisibilityConfig(): { map: MenuVisibilityMap; items: MenuVisibilityItem[] } {
+    const raw: Partial<Record<MenuKey, boolean>> = {};
+    const nowIso = new Date().toISOString();
+    const items: MenuVisibilityItem[] = MENU_DEFINITIONS.map((def) => {
+      const entry = this.menuVisibility.get(def.key);
+      const isVisible = def.locked ? true : (entry?.is_visible ?? true);
+      raw[def.key] = isVisible;
+      return {
+        menu_key: def.key,
+        label_vi: def.labelVi,
+        label_en: def.labelEn,
+        is_visible: isVisible,
+        locked: def.locked,
+        updated_by: entry?.updated_by ?? null,
+        updated_at: entry?.updated_at ?? nowIso,
+      };
+    });
+    return {
+      map: normalizeMenuVisibilityMap(raw),
+      items,
+    };
+  }
+
+  public updateMenuVisibilityConfig(
+    actor: ActorContext,
+    input: MenuVisibilityUpdateInput,
+  ): { map: MenuVisibilityMap; items: MenuVisibilityItem[] } {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+    if (!isSysAdmin) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.",
+        403,
+      );
+    }
+
+    const keys = Object.keys(input.updates ?? {}) as MenuKey[];
+    if (keys.length === 0) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "Vui lòng chọn ít nhất một mục menu để cập nhật.",
+        400,
+      );
+    }
+
+    const validKeys = new Set<MenuKey>(MENU_DEFINITIONS.map((d) => d.key));
+    for (const k of keys) {
+      if (!validKeys.has(k)) {
+        throw new InventoryError("VALIDATION_ERROR", `Mã menu không hợp lệ: ${k}.`, 400);
+      }
+      if (LOCKED_MENU_KEYS.has(k) && input.updates[k] === false) {
+        throw new InventoryError(
+          "MENU_LOCKED",
+          "Không thể tắt menu quản trị hệ thống / tài khoản (users).",
+          400,
+        );
+      }
+    }
+
+    const oldValues: Record<string, boolean> = {};
+    const newValues: Record<string, boolean> = {};
+    const nowIso = new Date().toISOString();
+    const updatedBy = actor.sysAdminUsername ?? actor.userId ?? "sysadmin";
+
+    for (const k of keys) {
+      const nextVal = LOCKED_MENU_KEYS.has(k) ? true : Boolean(input.updates[k]);
+      const prev = this.menuVisibility.get(k)?.is_visible ?? true;
+      oldValues[k] = prev;
+      newValues[k] = nextVal;
+      this.menuVisibility.set(k, {
+        is_visible: nextVal,
+        updated_by: updatedBy,
+        updated_at: nowIso,
+      });
+    }
+
+    this.recordAudit({
+      actor,
+      action_type: "MENU_VISIBILITY_UPDATED",
+      entity_table: "menu_visibility_config",
+      entity_id: "menu_visibility_config",
+      old_values: oldValues,
+      new_values: newValues,
+      reason: input.reason?.trim() || "SysAdmin cập nhật cấu hình hiển thị menu trái",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "menu_visibility.updated",
+      entityId: "menu_visibility_config",
+      entityKey: "menu_visibility_config",
+      prefixes: ["menu_visibility", "sys_config"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return this.getMenuVisibilityConfig();
   }
 
   private maskDocumentCost(

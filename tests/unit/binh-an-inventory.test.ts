@@ -198,11 +198,11 @@ describe("Xưởng Kho Bình An — Sprint 1 Dev Unit Tests (11/11 UT)", () => {
       items: [{ product_id: "prod-ba01-1-280", qty: 10, unit_price: 115000, pack_spec: "Cây 50m", unit: "m" }],
     });
 
-    // Owner updates master product price, pack_spec, and unit afterwards
+    // Owner updates non-quantitative fields (sale_price, name) afterwards;
+    // changing unit/pack_spec on a transacted product is blocked with 409 Conflict (FR-PROD)
     svc.updateProduct(OWNER, "prod-ba01-1-280", {
       sale_price: 145000,
-      pack_spec: "Cây 60m (Mới)",
-      unit: "yard",
+      name: "Vải Cotton Lạnh – Trắng Tinh (Đổi tên)",
     });
 
     const reloaded = svc.getOrderById(OWNER, created.id);

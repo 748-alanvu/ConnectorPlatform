@@ -17,7 +17,9 @@ import {
   ReviewRetroactiveRequestSchema,
   RoleKeySchema,
   RunEodJobSchema,
+  UpdateMenuVisibilitySchema,
   UpdateProductSchema,
+  type AvailableStockStatusFilter,
   type PermissionCode,
 } from "@connector-platform/inventory";
 import {
@@ -73,6 +75,32 @@ export async function GET(req: NextRequest, context: RouteContext) {
         to: sp.get("to") ?? undefined,
       });
       return NextResponse.json({ data });
+    }
+
+    if (resource === "available-stock") {
+      const rawStatus = sp.get("stock_status")?.trim().toUpperCase();
+      const stockStatus: AvailableStockStatusFilter =
+        rawStatus === "IN_STOCK" ||
+        rawStatus === "LOW_STOCK" ||
+        rawStatus === "OUT_OF_STOCK" ||
+        rawStatus === "RESERVED"
+          ? rawStatus
+          : "ALL";
+      const page = Number(sp.get("page") ?? 1);
+      const pageSize = Number(sp.get("page_size") ?? 20);
+      const data = await service.listAvailableStock(actor, {
+        q: sp.get("q") ?? undefined,
+        item_type: sp.get("item_type") ?? undefined,
+        location_code: sp.get("location_code") ?? undefined,
+        stock_status: stockStatus,
+        page: Number.isFinite(page) ? page : 1,
+        page_size: Number.isFinite(pageSize) ? pageSize : 20,
+      });
+      return NextResponse.json({ data });
+    }
+
+    if (resource === "menu-visibility") {
+      return NextResponse.json({ data: await service.getMenuVisibilityConfig() });
     }
 
     if (resource === "products" && id === "export.csv") {
@@ -434,6 +462,17 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       new_values: Object.keys(body).length > 0 ? { payload: body } : null,
     });
     const [resource, id, sub] = path;
+
+    if (resource === "menu-visibility") {
+      const parsed = UpdateMenuVisibilitySchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Cấu hình menu không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.updateMenuVisibilityConfig(actor, parsed.data) });
+    }
 
     if (resource === "products" && id) {
       const parsed = UpdateProductSchema.safeParse(body);

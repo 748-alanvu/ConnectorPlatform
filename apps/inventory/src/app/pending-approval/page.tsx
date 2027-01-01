@@ -107,22 +107,7 @@ function PendingApprovalContent() {
         }}
       >
         <div style={{ textAlign: "center" }}>
-          <div
-            style={{
-              width: 96,
-              height: 96,
-              borderRadius: 16,
-              background: "#FFFFFF",
-              border: "1px solid #E5E7EB",
-              boxShadow: "0 8px 20px rgba(122, 28, 36, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05)",
-              padding: 8,
-              margin: "0 auto 16px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              overflow: "hidden",
-            }}
-          >
+          <div className="auth-logo-box">
             <img
               src="/logo-binhan.png"
               alt="Azaria Binh An"

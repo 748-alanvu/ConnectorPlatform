@@ -20,6 +20,7 @@ import {
 
 export const AUDITED_BUSINESS_RESOURCES = new Set([
   "products",
+  "available-stock",
   "orders",
   "nxt",
   "inbound",

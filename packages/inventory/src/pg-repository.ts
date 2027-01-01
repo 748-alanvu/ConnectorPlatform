@@ -23,8 +23,13 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  FR_PROD_DELETE_LOCKED_MESSAGE,
+  FR_PROD_EDIT_LOCKED_MESSAGE,
+  LOCKED_MENU_KEYS,
+  MENU_DEFINITIONS,
   formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
+  normalizeMenuVisibilityMap,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
 } from "./sysadmin.js";
@@ -45,6 +50,9 @@ import {
   type ActorContext,
   type AuditLogEntry,
   type AuditLogFilter,
+  type AvailableStockFilter,
+  type AvailableStockPage,
+  type AvailableStockRow,
   type ChangeSysAdminPasswordInput,
   type CreateRoleInput,
   type DailyInventorySnapshot,
@@ -56,6 +64,10 @@ import {
   type EodJobScheduleConfig,
   type InventoryDocumentRecord,
   type InventoryJobRun,
+  type MenuKey,
+  type MenuVisibilityItem,
+  type MenuVisibilityMap,
+  type MenuVisibilityUpdateInput,
   type NxtRow,
   type NxtRowFull,
   type OddLotDisposalOverview,
@@ -131,7 +143,7 @@ export function mapPgError(error: unknown): never {
     throw new InventoryError("STATE_GUARD_VIOLATION", msg, 403);
   }
   if (msg.includes("PRODUCT_HAS_TRANSACTIONS")) {
-    throw new InventoryError("PRODUCT_HAS_TRANSACTIONS", msg, 409);
+    throw new InventoryError("PRODUCT_HAS_TRANSACTIONS", FR_PROD_DELETE_LOCKED_MESSAGE, 409);
   }
   if (msg.includes("INSUFFICIENT_STOCK")) {
     throw new InventoryError("INSUFFICIENT_STOCK", msg, 409);
@@ -477,22 +489,211 @@ export class PgBinhAnInventoryService {
         `SELECT p.id, p.sku_code, p.width_cm, p.raw_spec_label, p.name, p.item_type,
                 COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
                 p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
+                COALESCE(p.conversion_factor, 1) AS conversion_factor,
                 p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
                 p.sale_price, p.attributes, p.supports_odd_lot_disposal, p.status, p.version, p.updated_at,
                 COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
                 COALESCE(bal.reserved_qty, 0) AS reserved_qty,
-                COALESCE(bal.damaged_qty, 0) AS damaged_qty
+                COALESCE(bal.damaged_qty, 0) AS damaged_qty,
+                (
+                  COALESCE(oi.cnt, 0)
+                  + COALESCE(di.cnt, 0)
+                  + COALESCE(sm.cnt, 0)
+                  + COALESCE(dh.cnt, 0)
+                  + CASE WHEN COALESCE(bal.reserved_qty, 0) > 0 THEN 1 ELSE 0 END
+                )::int AS tx_count
          FROM products p
          LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
          LEFT JOIN (
            SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty, SUM(damaged_qty) AS damaged_qty
            FROM stock_balances GROUP BY product_id
          ) bal ON bal.product_id = p.id
+         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM order_items GROUP BY product_id) oi ON oi.product_id = p.id
+         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM inventory_document_items GROUP BY product_id) di ON di.product_id = p.id
+         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM stock_movements GROUP BY product_id) sm ON sm.product_id = p.id
+         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM disposal_hold_lots GROUP BY product_id) dh ON dh.product_id = p.id
          ${whereSql}
          ORDER BY p.sku_code ASC, COALESCE(p.width_cm, 0) ASC`,
         params,
       );
       return res.rows.map((r) => this.mapProductRow(r, canCost));
+    });
+  }
+
+  public async listAvailableStock(
+    actor: ActorContext,
+    filter: AvailableStockFilter = {},
+  ): Promise<AvailableStockPage> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canProducts = await this.hasDbPerm(client, "products.view");
+      const canNxt = await this.hasDbPerm(client, "nxt.view_qty");
+      if (!canProducts && !canNxt) {
+        throw new InventoryError(
+          "FORBIDDEN",
+          "Không có quyền xem danh sách tồn khả dụng.",
+          403,
+        );
+      }
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+
+      const pageSize = Math.min(Math.max(Math.trunc(Number(filter.page_size ?? 20)) || 20, 1), 100);
+      const requestedPage = Math.max(Math.trunc(Number(filter.page ?? 1)) || 1, 1);
+
+      const locRes = await client.query<{ location_code: string }>(
+        `SELECT DISTINCT COALESCE(sl.location_code, 'DEFAULT') AS location_code
+         FROM products p
+         LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+         WHERE p.status = 'ACTIVE'
+         ORDER BY location_code ASC`,
+      );
+      const locations = locRes.rows.map((r) => r.location_code);
+
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+      if (filter.item_type?.trim()) {
+        params.push(filter.item_type.trim());
+        clauses.push(`base.item_type = $${params.length}`);
+      }
+      if (filter.location_code?.trim()) {
+        params.push(filter.location_code.trim());
+        clauses.push(`base.location_code = $${params.length}`);
+      }
+      if (filter.q?.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(
+          `(base.sku_code ILIKE $${idx} OR base.name ILIKE $${idx} OR COALESCE(base.raw_spec_label, '') ILIKE $${idx})`,
+        );
+      }
+      const stockStatus = filter.stock_status ?? "ALL";
+      if (stockStatus === "IN_STOCK") {
+        clauses.push(`base.available_qty > 0`);
+      } else if (stockStatus === "LOW_STOCK") {
+        clauses.push(`base.available_qty > 0 AND base.available_qty <= base.min_stock_qty`);
+      } else if (stockStatus === "OUT_OF_STOCK") {
+        clauses.push(`base.available_qty <= 0`);
+      } else if (stockStatus === "RESERVED") {
+        clauses.push(`base.reserved_qty > 0`);
+      }
+
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const costSelect = canCost ? `p.default_cost,` : "";
+      const costBase = canCost ? `base.default_cost,` : "";
+
+      const offset = (requestedPage - 1) * pageSize;
+      params.push(pageSize, offset);
+      const limitIdx = params.length - 1;
+      const offsetIdx = params.length;
+
+      const res = await client.query<Record<string, unknown>>(
+        `WITH base AS (
+           SELECT
+             p.id AS product_id,
+             p.sku_code,
+             p.width_cm,
+             p.raw_spec_label,
+             COALESCE(sl.location_code, 'DEFAULT') AS location_code,
+             p.name,
+             p.color_hex,
+             p.item_type,
+             p.pack_spec,
+             p.unit,
+             p.min_stock_qty,
+             ${costSelect}
+             COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+             COALESCE(bal.reserved_qty, 0) AS reserved_qty,
+             GREATEST(0, COALESCE(bal.on_hand_qty, 0) - COALESCE(bal.reserved_qty, 0)) AS available_qty
+           FROM products p
+           LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+           LEFT JOIN (
+             SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty
+             FROM stock_balances
+             GROUP BY product_id
+           ) bal ON bal.product_id = p.id
+           WHERE p.status = 'ACTIVE'
+         )
+         SELECT
+           base.product_id,
+           base.sku_code,
+           base.width_cm,
+           base.raw_spec_label,
+           base.location_code,
+           base.name,
+           base.color_hex,
+           base.item_type,
+           base.pack_spec,
+           base.unit,
+           base.min_stock_qty,
+           ${costBase}
+           base.on_hand_qty,
+           base.reserved_qty,
+           base.available_qty,
+           COUNT(*) OVER()::int AS total_count
+         FROM base
+         ${whereSql}
+         ORDER BY base.sku_code ASC, COALESCE(base.width_cm, 0) ASC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        params,
+      );
+
+      let total = res.rows.length > 0 ? Number(res.rows[0]!.total_count ?? 0) : 0;
+      if (total === 0 && requestedPage > 1) {
+        const countRes = await client.query<{ cnt: number }>(
+          `WITH base AS (
+             SELECT
+               p.id AS product_id,
+               p.sku_code,
+               p.raw_spec_label,
+               COALESCE(sl.location_code, 'DEFAULT') AS location_code,
+               p.name,
+               p.item_type,
+               p.min_stock_qty,
+               COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+               COALESCE(bal.reserved_qty, 0) AS reserved_qty,
+               GREATEST(0, COALESCE(bal.on_hand_qty, 0) - COALESCE(bal.reserved_qty, 0)) AS available_qty
+             FROM products p
+             LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+             LEFT JOIN (
+               SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty
+               FROM stock_balances
+               GROUP BY product_id
+             ) bal ON bal.product_id = p.id
+             WHERE p.status = 'ACTIVE'
+           )
+           SELECT COUNT(*)::int AS cnt FROM base ${whereSql}`,
+          params.slice(0, params.length - 2),
+        );
+        total = Number(countRes.rows[0]?.cnt ?? 0);
+      }
+
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const items: AvailableStockRow[] = res.rows.map((r) => ({
+        product_id: String(r.product_id),
+        sku_code: String(r.sku_code),
+        width_cm: r.width_cm !== null && r.width_cm !== undefined ? Number(r.width_cm) : null,
+        raw_spec_label: (r.raw_spec_label as string | null) ?? null,
+        location_code: (r.location_code as string | null) ?? "DEFAULT",
+        name: String(r.name),
+        color_hex: String(r.color_hex ?? "#64748b"),
+        item_type: (r.item_type as Product["item_type"]) ?? "FABRIC",
+        pack_spec: String(r.pack_spec ?? ""),
+        unit: String(r.unit ?? "m"),
+        on_hand_qty: roundQty(Number(r.on_hand_qty ?? 0)),
+        reserved_qty: roundQty(Number(r.reserved_qty ?? 0)),
+        available_qty: roundQty(Number(r.available_qty ?? 0)),
+        min_stock_qty: roundQty(Number(r.min_stock_qty ?? 0)),
+        ...(canCost ? { default_cost: roundMoney(Number(r.default_cost ?? 0)) } : {}),
+      }));
+
+      return {
+        items,
+        total,
+        page: Math.min(requestedPage, totalPages),
+        page_size: pageSize,
+        total_pages: totalPages,
+        locations,
+        can_view_cost: canCost,
+      };
     });
   }
 
@@ -506,11 +707,19 @@ export class PgBinhAnInventoryService {
         `SELECT p.id, p.sku_code, p.width_cm, p.raw_spec_label, p.name, p.item_type,
                 COALESCE(p.category, '') AS category, p.color_code, p.color_name, p.color_hex,
                 p.composition, COALESCE(p.description, '') AS description, p.pack_spec, p.unit,
+                COALESCE(p.conversion_factor, 1) AS conversion_factor,
                 p.default_location_id, sl.location_code, p.min_stock_qty, ${costCols}
                 p.sale_price, p.attributes, p.supports_odd_lot_disposal, p.status, p.version, p.updated_at,
                 COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
                 COALESCE(bal.reserved_qty, 0) AS reserved_qty,
-                COALESCE(bal.damaged_qty, 0) AS damaged_qty
+                COALESCE(bal.damaged_qty, 0) AS damaged_qty,
+                (
+                  (SELECT COUNT(*)::int FROM order_items WHERE product_id = p.id)
+                  + (SELECT COUNT(*)::int FROM inventory_document_items WHERE product_id = p.id)
+                  + (SELECT COUNT(*)::int FROM stock_movements WHERE product_id = p.id)
+                  + (SELECT COUNT(*)::int FROM disposal_hold_lots WHERE product_id = p.id)
+                  + CASE WHEN COALESCE(bal.reserved_qty, 0) > 0 THEN 1 ELSE 0 END
+                )::int AS tx_count
          FROM products p
          LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
          LEFT JOIN (
@@ -554,9 +763,9 @@ export class PgBinhAnInventoryService {
         `INSERT INTO products (
            tenant_id, sku_code, width_cm, raw_spec_label, name, item_type, category,
            color_code, color_name, color_hex, composition, description, pack_spec, unit,
-           default_location_id, min_stock_qty, default_cost, avg_cost_price, sale_price, attributes,
-           supports_odd_lot_disposal
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17,$18,$19,$20)
+           conversion_factor, default_location_id, min_stock_qty, default_cost, avg_cost_price,
+           sale_price, attributes, supports_odd_lot_disposal
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$18,$19,$20,$21)
          RETURNING *`,
         [
           this.tenantId,
@@ -573,6 +782,7 @@ export class PgBinhAnInventoryService {
           input.description ?? "",
           input.pack_spec ?? "Cây 50m",
           input.unit ?? "m",
+          Number(input.conversion_factor ?? input.unit_conversions?.[0]?.factor ?? 1),
           locId,
           roundQty(input.min_stock_qty ?? 0),
           defaultCost,
@@ -609,7 +819,10 @@ export class PgBinhAnInventoryService {
   public async updateProduct(
     actor: ActorContext,
     productId: string,
-    patch: Partial<CreateProductInput> & { expected_version?: number },
+    patch: Partial<CreateProductInput> & {
+      status?: "ACTIVE" | "ARCHIVED";
+      expected_version?: number;
+    },
   ): Promise<Product> {
     const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       const canCreate = await this.hasDbPerm(client, "products.create");
@@ -619,7 +832,11 @@ export class PgBinhAnInventoryService {
       }
 
       const curRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM products WHERE id = $1::uuid FOR UPDATE`,
+        `SELECT p.*, sl.location_code
+         FROM products p
+         LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+         WHERE p.id = $1::uuid
+         FOR UPDATE OF p`,
         [productId],
       );
       const cur = curRes.rows[0];
@@ -628,48 +845,96 @@ export class PgBinhAnInventoryService {
         throw new InventoryError("STALE_VERSION_CONFLICT", "Phiên bản sản phẩm đã thay đổi, vui lòng tải lại.", 409);
       }
 
-      const txCheck = await client.query<{ has_tx: boolean }>(
+      const txCheck = await client.query<{ tx_count: number }>(
         `SELECT (
-           EXISTS (SELECT 1 FROM order_items WHERE product_id = $1::uuid)
-           OR EXISTS (SELECT 1 FROM inventory_document_items WHERE product_id = $1::uuid)
-           OR EXISTS (SELECT 1 FROM stock_movements WHERE product_id = $1::uuid)
-         ) AS has_tx`,
+           (SELECT COUNT(*)::int FROM order_items WHERE product_id = $1::uuid)
+           + (SELECT COUNT(*)::int FROM inventory_document_items WHERE product_id = $1::uuid)
+           + (SELECT COUNT(*)::int FROM stock_movements WHERE product_id = $1::uuid)
+           + (SELECT COUNT(*)::int FROM disposal_hold_lots WHERE product_id = $1::uuid)
+           + (SELECT COUNT(*)::int FROM stock_balances WHERE product_id = $1::uuid AND reserved_qty > 0)
+         )::int AS tx_count`,
         [productId],
       );
-      const sensitive =
-        (patch.sku_code !== undefined && patch.sku_code !== cur.sku_code) ||
-        (patch.unit !== undefined && patch.unit !== cur.unit) ||
-        (patch.pack_spec !== undefined && patch.pack_spec !== cur.pack_spec) ||
-        (patch.default_cost !== undefined && Number(patch.default_cost) !== Number(cur.default_cost));
-      if (txCheck.rows[0]?.has_tx && sensitive && !canApprove) {
-        throw new InventoryError("FORBIDDEN_SENSITIVE_UPDATE", "Cần quyền products.manage_approve.", 403);
+      const txCount = Number(txCheck.rows[0]?.tx_count ?? 0);
+      const curFactor = Number(cur.conversion_factor ?? 1);
+      const touchingLockedQuantFields =
+        (patch.sku_code !== undefined && patch.sku_code.trim() !== String(cur.sku_code)) ||
+        (patch.unit !== undefined && patch.unit.trim() !== String(cur.unit)) ||
+        (patch.pack_spec !== undefined && patch.pack_spec.trim() !== String(cur.pack_spec)) ||
+        (patch.conversion_factor !== undefined &&
+          Math.abs(Number(patch.conversion_factor) - curFactor) > 1e-6);
+
+      if (txCount > 0 && touchingLockedQuantFields) {
+        throw new InventoryError("PRODUCT_TX_EDIT_LOCKED", FR_PROD_EDIT_LOCKED_MESSAGE, 409);
+      }
+
+      let nextLocationId: string | null = (cur.default_location_id as string | null) ?? null;
+      let nextLocationCode: string | null = (cur.location_code as string | null) ?? "DEFAULT";
+      if (patch.location_code !== undefined) {
+        const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+        const locCode = patch.location_code?.trim();
+        if (!locCode || locCode === "DEFAULT") {
+          nextLocationId = defaultLocationId;
+          nextLocationCode = "DEFAULT";
+        } else {
+          const locRes = await client.query<{ location_id: string }>(
+            `INSERT INTO storage_locations (tenant_id, warehouse_id, location_code, location_type, name)
+             VALUES ($1, $2, $3, 'SKU_LOCATION', $4)
+             ON CONFLICT (warehouse_id, location_code) DO UPDATE SET updated_at = NOW()
+             RETURNING location_id`,
+            [this.tenantId, warehouseId, locCode, `Vị trí tem kho ${locCode}`],
+          );
+          nextLocationId = locRes.rows[0]!.location_id;
+          nextLocationCode = locCode;
+        }
       }
 
       const updRes = await client.query<Record<string, unknown>>(
         `UPDATE products
-         SET name = COALESCE($2, name),
-             width_cm = COALESCE($3, width_cm),
-             raw_spec_label = COALESCE($4, raw_spec_label),
-             pack_spec = COALESCE($5, pack_spec),
-             unit = COALESCE($6, unit),
-             default_cost = COALESCE($7, default_cost),
-             sale_price = COALESCE($8, sale_price),
+         SET sku_code = COALESCE($2, sku_code),
+             name = COALESCE($3, name),
+             item_type = COALESCE($4, item_type),
+             category = COALESCE($5, category),
+             width_cm = CASE WHEN $6::boolean THEN $7::numeric ELSE width_cm END,
+             raw_spec_label = CASE WHEN $8::boolean THEN $9::varchar ELSE raw_spec_label END,
+             description = COALESCE($10, description),
+             pack_spec = COALESCE($11, pack_spec),
+             unit = COALESCE($12, unit),
+             conversion_factor = COALESCE($13, conversion_factor),
+             default_location_id = $14::uuid,
+             status = COALESCE($15, status),
+             default_cost = COALESCE($16, default_cost),
+             sale_price = COALESCE($17, sale_price),
+             min_stock_qty = COALESCE($18, min_stock_qty),
              version = version + 1,
              updated_at = NOW()
          WHERE id = $1::uuid
          RETURNING *`,
         [
           productId,
-          patch.name ?? null,
+          patch.sku_code !== undefined ? patch.sku_code.trim() : null,
+          patch.name !== undefined ? patch.name.trim() : null,
+          patch.item_type ?? null,
+          patch.category ?? null,
+          patch.width_cm !== undefined,
           patch.width_cm ?? null,
-          patch.raw_spec_label ?? null,
-          patch.pack_spec ?? null,
-          patch.unit ?? null,
+          patch.raw_spec_label !== undefined,
+          patch.raw_spec_label?.trim() || null,
+          patch.description ?? null,
+          patch.pack_spec !== undefined ? patch.pack_spec.trim() : null,
+          patch.unit !== undefined ? patch.unit.trim() : null,
+          patch.conversion_factor !== undefined ? Number(patch.conversion_factor) : null,
+          nextLocationId,
+          patch.status ?? null,
           patch.default_cost !== undefined ? roundMoney(patch.default_cost) : null,
           patch.sale_price !== undefined ? roundMoney(patch.sale_price) : null,
+          patch.min_stock_qty !== undefined ? roundQty(patch.min_stock_qty) : null,
         ],
       );
-      return this.mapProductRow(updRes.rows[0]!, true) as Product;
+      return this.mapProductRow(
+        { ...updRes.rows[0]!, location_code: nextLocationCode, tx_count: txCount },
+        true,
+      ) as Product;
     });
 
     this.cache.invalidateOnMutation({
@@ -2583,6 +2848,190 @@ export class PgBinhAnInventoryService {
     return updated;
   }
 
+  public async getMenuVisibilityConfig(): Promise<{
+    map: MenuVisibilityMap;
+    items: MenuVisibilityItem[];
+  }> {
+    const nowIso = new Date().toISOString();
+    try {
+      return await withTenantTransaction(
+        this.pool,
+        this.tenantId,
+        async (client) => {
+          const res = await client.query<{
+            menu_key: string;
+            is_visible: boolean;
+            updated_by: string | null;
+            updated_at: Date | string;
+          }>(
+            `SELECT menu_key, is_visible, updated_by, updated_at
+             FROM menu_visibility_config
+             ORDER BY menu_key ASC`,
+          );
+          const byKey = new Map(res.rows.map((r) => [r.menu_key, r]));
+          const raw: Partial<Record<MenuKey, boolean>> = {};
+          const items: MenuVisibilityItem[] = MENU_DEFINITIONS.map((def) => {
+            const row = byKey.get(def.key);
+            const isVisible = def.locked ? true : (row ? Boolean(row.is_visible) : true);
+            raw[def.key] = isVisible;
+            return {
+              menu_key: def.key,
+              label_vi: def.labelVi,
+              label_en: def.labelEn,
+              is_visible: isVisible,
+              locked: def.locked,
+              updated_by: row?.updated_by ?? null,
+              updated_at: row ? new Date(String(row.updated_at)).toISOString() : nowIso,
+            };
+          });
+          return {
+            map: normalizeMenuVisibilityMap(raw),
+            items,
+          };
+        },
+        { enforceAppRole: this.enforceAppRole },
+      );
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "42P01") {
+        // Fallback if migration 0016 has not been applied yet on DB
+        const raw: Partial<Record<MenuKey, boolean>> = {};
+        const items: MenuVisibilityItem[] = MENU_DEFINITIONS.map((def) => {
+          raw[def.key] = true;
+          return {
+            menu_key: def.key,
+            label_vi: def.labelVi,
+            label_en: def.labelEn,
+            is_visible: true,
+            locked: def.locked,
+            updated_by: null,
+            updated_at: nowIso,
+          };
+        });
+        return { map: normalizeMenuVisibilityMap(raw), items };
+      }
+      mapPgError(err);
+    }
+  }
+
+  public async updateMenuVisibilityConfig(
+    actor: ActorContext,
+    input: MenuVisibilityUpdateInput,
+  ): Promise<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }> {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+    if (!isSysAdmin) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.",
+        403,
+      );
+    }
+
+    const keys = Object.keys(input.updates ?? {}) as MenuKey[];
+    if (keys.length === 0) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "Vui lòng chọn ít nhất một mục menu để cập nhật.",
+        400,
+      );
+    }
+
+    const validKeys = new Set<MenuKey>(MENU_DEFINITIONS.map((d) => d.key));
+    for (const k of keys) {
+      if (!validKeys.has(k)) {
+        throw new InventoryError("VALIDATION_ERROR", `Mã menu không hợp lệ: ${k}.`, 400);
+      }
+      if (LOCKED_MENU_KEYS.has(k) && input.updates[k] === false) {
+        throw new InventoryError(
+          "MENU_LOCKED",
+          "Không thể tắt menu quản trị hệ thống / tài khoản (users).",
+          400,
+        );
+      }
+    }
+
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "users.manage");
+      const curRes = await client.query<{ menu_key: string; is_visible: boolean }>(
+        `SELECT menu_key, is_visible FROM menu_visibility_config`,
+      );
+      const curMap = new Map(curRes.rows.map((r) => [r.menu_key, Boolean(r.is_visible)]));
+
+      const oldValues: Record<string, boolean> = {};
+      const newValues: Record<string, boolean> = {};
+      const updatedBy = actor.sysAdminUsername ?? actor.userId ?? "sysadmin";
+
+      for (const k of keys) {
+        const nextVal = LOCKED_MENU_KEYS.has(k) ? true : Boolean(input.updates[k]);
+        oldValues[k] = curMap.get(k) ?? true;
+        newValues[k] = nextVal;
+        await client.query(
+          `INSERT INTO menu_visibility_config (tenant_id, menu_key, is_visible, updated_by, updated_at)
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (tenant_id, menu_key)
+           DO UPDATE SET is_visible = EXCLUDED.is_visible, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+          [this.tenantId, k, nextVal, updatedBy],
+        );
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1, $2, $3, $4, $5, 'MENU_VISIBILITY_UPDATED', 'menu_visibility_config', $1, $6::jsonb, $7::jsonb, $8)`,
+        [
+          this.tenantId,
+          actorUuid,
+          "SYSADMIN",
+          resolveAuditActorType(actor),
+          actor.ipAddress ?? null,
+          JSON.stringify(oldValues),
+          JSON.stringify(newValues),
+          input.reason?.trim() || "SysAdmin cập nhật cấu hình hiển thị menu trái",
+        ],
+      );
+
+      const finalRes = await client.query<{
+        menu_key: string;
+        is_visible: boolean;
+        updated_by: string | null;
+        updated_at: Date | string;
+      }>(`SELECT menu_key, is_visible, updated_by, updated_at FROM menu_visibility_config`);
+      const byKey = new Map(finalRes.rows.map((r) => [r.menu_key, r]));
+      const nowIso = new Date().toISOString();
+      const raw: Partial<Record<MenuKey, boolean>> = {};
+      const items: MenuVisibilityItem[] = MENU_DEFINITIONS.map((def) => {
+        const row = byKey.get(def.key);
+        const isVisible = def.locked ? true : (row ? Boolean(row.is_visible) : true);
+        raw[def.key] = isVisible;
+        return {
+          menu_key: def.key,
+          label_vi: def.labelVi,
+          label_en: def.labelEn,
+          is_visible: isVisible,
+          locked: def.locked,
+          updated_by: row?.updated_by ?? null,
+          updated_at: row ? new Date(String(row.updated_at)).toISOString() : nowIso,
+        };
+      });
+      return { map: normalizeMenuVisibilityMap(raw), items };
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "menu_visibility.updated",
+      entityId: "menu_visibility_config",
+      entityKey: "menu_visibility_config",
+      prefixes: ["menu_visibility", "sys_config"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+    return updated;
+  }
+
   public async listAuditLogs(
     actor: ActorContext,
     filter: AuditLogFilter = {},
@@ -3224,6 +3673,7 @@ export class PgBinhAnInventoryService {
       description: String(r.description ?? ""),
       pack_spec: String(r.pack_spec ?? ""),
       unit: String(r.unit ?? "m"),
+      conversion_factor: Number(r.conversion_factor ?? 1),
       default_location_id: (r.default_location_id as string | null) ?? null,
       location_code: (r.location_code as string | null) ?? "DEFAULT",
       min_stock_qty: Number(r.min_stock_qty ?? 0),
@@ -3247,6 +3697,7 @@ export class PgBinhAnInventoryService {
           ? Boolean(r.supports_odd_lot_disposal)
           : ((r.item_type as Product["item_type"]) ?? "FABRIC") === "FABRIC",
       status: (r.status as Product["status"]) ?? "ACTIVE",
+      tx_count: r.tx_count !== undefined && r.tx_count !== null ? Number(r.tx_count) : 0,
       version: Number(r.version ?? 1),
       updated_at: new Date(String(r.updated_at ?? new Date().toISOString())).toISOString(),
     };

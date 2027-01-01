@@ -27,12 +27,26 @@ async function createPkcePair(): Promise<{ verifier: string; challenge: string }
 
 function GoogleIcon() {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        fill="#FFFFFF"
-        d="M21.35 11.1h-9.18v2.92h5.27c-.23 1.48-1.71 4.35-5.27 4.35-3.17 0-5.76-2.62-5.76-5.87s2.59-5.87 5.76-5.87c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.1 14.69 3.2 12.17 3.2 7.1 3.2 3 7.3 3 12.5s4.1 9.3 9.17 9.3c5.29 0 8.8-3.72 8.8-8.96 0-.6-.06-1.06-.16-1.74z"
-      />
-    </svg>
+    <span className="google-icon-badge" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true">
+        <path
+          fill="#EA4335"
+          d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+        />
+        <path
+          fill="#4285F4"
+          d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+        />
+        <path
+          fill="#FBBC05"
+          d="M10.53 28.59a14.5 14.5 0 0 1 0-9.18l-7.98-6.19a24.01 24.01 0 0 0 0 21.56l7.98-6.19z"
+        />
+        <path
+          fill="#34A853"
+          d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+        />
+      </svg>
+    </span>
   );
 }
 
@@ -119,7 +133,7 @@ function LoginFormContent() {
         style={{
           maxWidth: 440,
           width: "100%",
-          padding: "36px 32px 28px",
+          padding: "36px 28px 28px",
           borderRadius: 20,
           border: "1px solid #E5E7EB",
           boxShadow: "0 14px 36px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.03)",
@@ -129,22 +143,7 @@ function LoginFormContent() {
         }}
       >
         <div style={{ textAlign: "center" }}>
-          <div
-            style={{
-              width: 96,
-              height: 96,
-              borderRadius: 16,
-              background: "#FFFFFF",
-              border: "1px solid #E5E7EB",
-              boxShadow: "0 8px 20px rgba(122, 28, 36, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05)",
-              padding: 8,
-              margin: "0 auto 18px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              overflow: "hidden",
-            }}
-          >
+          <div className="auth-logo-box">
             <img
               src="/logo-binhan.png"
               alt="Azaria Binh An"
@@ -180,24 +179,14 @@ function LoginFormContent() {
 
         <button
           type="button"
-          className="btn btn-primary"
-          style={{
-            width: "100%",
-            minHeight: 48,
-            borderRadius: 12,
-            fontSize: 14.5,
-            fontWeight: 600,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 10,
-            boxShadow: "0 4px 12px rgba(122, 28, 36, 0.18)",
-          }}
+          className="btn btn-primary google-signin-btn"
           disabled={loading}
           onClick={handleGoogleOAuth}
         >
           <GoogleIcon />
-          <span>{loading ? "Đang chuyển hướng Google..." : "Đăng nhập bằng Google (Gmail )"}</span>
+          <span className="google-signin-label">
+            {loading ? "Đang chuyển hướng Google..." : "Đăng nhập bằng Google (Gmail )"}
+          </span>
         </button>
 
         {error && (

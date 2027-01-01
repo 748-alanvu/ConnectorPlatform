@@ -190,6 +190,7 @@ export interface Product {
   description: string;
   pack_spec: string;
   unit: string;
+  conversion_factor?: number;
   default_location_id: string | null;
   location_code: string | null;
   min_stock_qty: number;
@@ -212,7 +213,79 @@ export type PublicProduct = Omit<Product, "default_cost" | "avg_cost_price"> & {
   avg_cost_price?: number;
   sellable_qty?: number;
   odd_lot_qty?: number;
+  tx_count?: number;
 };
+
+export type AvailableStockStatusFilter =
+  | "ALL"
+  | "IN_STOCK"
+  | "LOW_STOCK"
+  | "OUT_OF_STOCK"
+  | "RESERVED";
+
+export interface AvailableStockFilter {
+  q?: string;
+  item_type?: string;
+  location_code?: string;
+  stock_status?: AvailableStockStatusFilter;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AvailableStockRow {
+  product_id: string;
+  sku_code: string;
+  width_cm: number | null;
+  raw_spec_label: string | null;
+  location_code: string | null;
+  name: string;
+  color_hex: string;
+  item_type: ItemType;
+  pack_spec: string;
+  unit: string;
+  on_hand_qty: number;
+  reserved_qty: number;
+  available_qty: number;
+  min_stock_qty: number;
+  default_cost?: number;
+}
+
+export interface AvailableStockPage {
+  items: AvailableStockRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  locations: string[];
+  can_view_cost: boolean;
+}
+
+export type MenuKey =
+  | "nxt"
+  | "available_stock"
+  | "orders"
+  | "products"
+  | "inbound"
+  | "outbound"
+  | "eod"
+  | "users";
+
+export type MenuVisibilityMap = Record<MenuKey, boolean>;
+
+export interface MenuVisibilityItem {
+  menu_key: MenuKey;
+  label_vi: string;
+  label_en: string;
+  is_visible: boolean;
+  locked: boolean;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface MenuVisibilityUpdateInput {
+  updates: Partial<Record<MenuKey, boolean>>;
+  reason?: string | null;
+}
 
 export interface OddLotDisposalSuggestion {
   product_id: string;
@@ -637,6 +710,7 @@ export type InventoryMutationEventType =
   | "user.status_changed"
   | "user.session_revoked"
   | "sys_config.updated"
+  | "menu_visibility.updated"
   | "sysadmin.password_changed"
   | "sysadmin.readonly_access"
   | "role.created"
