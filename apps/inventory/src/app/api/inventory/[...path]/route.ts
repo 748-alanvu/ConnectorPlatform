@@ -3,6 +3,8 @@ import {
   ApproveUserSchema,
   BatchDisposalHoldSchema,
   BinhAnInventoryService,
+  CancelOrderSchema,
+  ConfirmOrderSchema,
   ConfirmOutboundSchema,
   CreateInboundSchema,
   CreateOddLotDisposalSchema,
@@ -20,6 +22,7 @@ import {
   toProductMasterDto,
   UpdateInboundReceiptSchema,
   UpdateMenuVisibilitySchema,
+  UpdateOrderSchema,
   UpdateOutboundSlipSchema,
   UpdateProductSchema,
   type AvailableStockStatusFilter,
@@ -318,6 +321,32 @@ export async function POST(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: toProductMasterDto(created) }, { status: 201 });
     }
 
+    if (resource === "orders" && id && sub === "confirm") {
+      const parsed = ConfirmOrderSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Tham số xác nhận đơn không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.confirmOrder(id, actor, parsed.data) });
+    }
+
+    if (resource === "orders" && id && sub === "cancel") {
+      const parsed = CancelOrderSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Tham số hủy đơn không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.cancelOrder(id, actor, parsed.data) });
+    }
+
+    if (resource === "orders" && id && sub === "clone") {
+      return NextResponse.json({ data: await service.cloneOrder(actor, id) }, { status: 201 });
+    }
+
     if (resource === "orders" && id && sub === "refund") {
       const parsed = ExecuteRefundSchema.safeParse(body);
       if (!parsed.success) {
@@ -522,7 +551,14 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "orders" && id) {
-      return NextResponse.json({ data: await service.updateOrder(actor, id, body) });
+      const parsed = UpdateOrderSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu cập nhật đơn hàng không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.updateOrder(actor, id, parsed.data) });
     }
 
     if (resource === "inbound" && id) {

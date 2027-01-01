@@ -107,6 +107,7 @@ export const OrderItemInputSchema = z.object({
   sets_qty: z.number().int().min(0).optional().default(0),
   qty: z.number().positive(),
   unit_price: z.number().min(0).optional(),
+  note: z.string().trim().max(500).nullable().optional(),
 });
 
 export const CreateOrderSchema = z.object({
@@ -134,6 +135,47 @@ export const CreateOrderSchema = z.object({
   vat_pct: z.number().min(0).max(100).optional().default(0),
   shipping_fee: z.number().min(0).optional().default(0),
   items: z.array(OrderItemInputSchema).min(1),
+});
+
+export const ConfirmOrderSchema = z.object({
+  allow_overdraft: z.boolean().optional().default(false),
+  override_reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const CancelOrderSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const UpdateOrderSchema = z.object({
+  customer_name: z.string().trim().min(1).max(150).optional(),
+  customer_phone: z.string().trim().min(1).max(32).optional(),
+  customer_email: z.string().trim().max(150).nullable().optional(),
+  delivery_address: z.string().trim().max(500).optional(),
+  salesperson_name: z.string().trim().max(150).optional(),
+  bank_account_info: z.string().trim().max(255).optional(),
+  payment_method: z.enum(["BANK_TRANSFER", "CASH", "COD"]).optional(),
+  discount_pct: z.number().min(0).max(100).optional(),
+  vat_pct: z.number().min(0).max(100).optional(),
+  shipping_fee: z.number().min(0).optional(),
+  order_status: z
+    .enum(["DRAFT", "NEW", "CONFIRMED", "PROCESSING", "SHIPPING", "CANCEL_REQUESTED", "CANCELLED", "COMPLETED"])
+    .optional(),
+  fulfillment_status: z
+    .enum([
+      "NOT_SHIPPED",
+      "UNFULFILLED",
+      "PICKING",
+      "DISPATCHED",
+      "SHIPPING",
+      "DELIVERED",
+      "RETURN_PENDING",
+      "RETURNED",
+      "RETURNED_TO_STOCK",
+    ])
+    .optional(),
+  payment_status: z.enum(["UNPAID", "PARTIAL", "PAID", "REFUND_PENDING", "REFUNDED"]).optional(),
+  cancel_reason: z.string().trim().max(500).nullable().optional(),
+  items: z.array(OrderItemInputSchema).min(1).optional(),
 });
 
 export const ExecuteRefundSchema = z.object({

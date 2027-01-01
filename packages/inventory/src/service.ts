@@ -59,7 +59,10 @@ import {
   type AvailableStockFilter,
   type AvailableStockPage,
   type AvailableStockRow,
+  type CancelOrderResult,
   type ChangeSysAdminPasswordInput,
+  type CloneOrderResult,
+  type ConfirmOrderResult,
   type CreateRoleInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
@@ -80,6 +83,7 @@ import {
   type OddLotDisposalOverview,
   type OddLotDisposalSuggestion,
   type OrderItemSnapshot,
+  type OrderLineAvailability,
   type OrderRecord,
   type OutboundReason,
   type PermissionCode,
@@ -193,6 +197,7 @@ export interface CreateOrderInput {
     sets_qty?: number;
     qty: number;
     unit_price?: number;
+    note?: string | null;
   }>;
 }
 
@@ -1093,6 +1098,89 @@ export class BinhAnInventoryService {
   // ---------------------------------------------------------------------------
   // 3. Orders, Immutable Snapshots (UT-SNAP-01), Provisional Slip & Refunds
   // ---------------------------------------------------------------------------
+  private generateNextOrderNo(): string {
+    const year = new Date().getFullYear();
+    const existing = new Set(this.orders.map((o) => o.order_no));
+    let seq = this.orders.length + 1;
+    while (existing.has(`DH-${year}-${String(seq).padStart(3, "0")}`)) {
+      seq += 1;
+    }
+    return `DH-${year}-${String(seq).padStart(3, "0")}`;
+  }
+
+  private generateNextOutboundNo(isDisposal: boolean): string {
+    const year = new Date().getFullYear();
+    const prefix = isDisposal ? "PXH" : "PX";
+    const existing = new Set(this.documents.map((d) => d.document_no));
+    let seq =
+      this.documents.filter((d) => d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL").length + 1;
+    while (existing.has(`${prefix}-${year}-${String(seq).padStart(3, "0")}`)) {
+      seq += 1;
+    }
+    return `${prefix}-${year}-${String(seq).padStart(3, "0")}`;
+  }
+
+  private findLinkedOutboundForOrder(order: OrderRecord): InventoryDocumentRecord | undefined {
+    const matching = this.documents.filter(
+      (d) =>
+        (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL") &&
+        (d.source_order_id === order.id || (d.ref_order_code && d.ref_order_code === order.order_no)),
+    );
+    return matching.find((d) => d.doc_status !== "CANCELLED") ?? matching[0];
+  }
+
+  private enrichOrder(order: OrderRecord): OrderRecord {
+    const linked = this.findLinkedOutboundForOrder(order);
+    return {
+      ...structuredClone(order),
+      has_outbound: Boolean(linked) || order.has_outbound,
+      linked_outbound_id: linked?.id ?? order.linked_outbound_id ?? null,
+      linked_outbound_no: linked?.document_no ?? order.linked_outbound_no ?? null,
+    };
+  }
+
+  private enrichOutboundDocument(doc: InventoryDocumentRecord): InventoryDocumentRecord {
+    const linkedOrder = this.orders.find(
+      (o) =>
+        (doc.source_order_id && o.id === doc.source_order_id) ||
+        (doc.ref_order_code && o.order_no === doc.ref_order_code),
+    );
+    return {
+      ...structuredClone(doc),
+      source_order_id: doc.source_order_id ?? linkedOrder?.id ?? null,
+      source_order_code: doc.source_order_code ?? linkedOrder?.order_no ?? doc.ref_order_code ?? null,
+      items: doc.items.map((it) => {
+        const prod = this.products.find((p) => p.id === it.product_id);
+        return {
+          ...structuredClone(it),
+          supports_odd_lot_disposal: prod
+            ? prod.supports_odd_lot_disposal
+            : it.supports_odd_lot_disposal ?? false,
+        };
+      }),
+    };
+  }
+
+  public getOrderLineAvailability(order: OrderRecord): OrderLineAvailability[] {
+    return order.items.map((it) => {
+      const prod = this.products.find((p) => p.id === it.product_id || p.sku_code === it.sku_code);
+      const onHand = prod ? roundQty(prod.on_hand_qty) : 0;
+      const reserved = prod ? roundQty(prod.reserved_qty) : 0;
+      const rawAvailable = Math.max(0, roundQty(onHand - reserved));
+      const itemType: ItemType = prod?.item_type ?? "FABRIC";
+      return {
+        product_id: it.product_id,
+        sku_code: it.sku_code,
+        item_type: itemType,
+        unit: prod?.unit ?? it.unit,
+        on_hand_qty: onHand,
+        reserved_qty: reserved,
+        available_qty: rawAvailable,
+        sellable_floor_qty: calcFloorSellableQty(rawAvailable, itemType, this.sellableRoundingMode),
+      };
+    });
+  }
+
   public listOrders(
     actor: ActorContext,
     filter: {
@@ -1125,7 +1213,7 @@ export class BinhAnInventoryService {
           (!filter.to || o.order_date <= filter.to)
         );
       })
-      .map((o) => structuredClone(o));
+      .map((o) => this.enrichOrder(o));
   }
 
   public getOrderById(actor: ActorContext, idOrNo: string): OrderRecord {
@@ -1134,12 +1222,13 @@ export class BinhAnInventoryService {
     if (!ord) {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${idOrNo}.`, 404);
     }
-    return structuredClone(ord);
+    return this.enrichOrder(ord);
   }
 
   /**
-   * UT-SNAP-01: Create order and freeze unit_price, pack_spec, and unit on order_items.
-   * Subsequent updates to products NEVER affect historical order_items.
+   * UT-SNAP-01 & FR-ORD-GIN Step 1:
+   * Create order in DRAFT / UNFULFILLED / UNPAID without reserving stock or creating outbound slip,
+   * freezing unit_price, pack_spec, and unit on order_items.
    */
   public createOrderSnapshot(actor: ActorContext, input: CreateOrderInput): OrderRecord {
     this.assertPerm(actor, "orders.create");
@@ -1175,6 +1264,7 @@ export class BinhAnInventoryService {
         qty,
         unit_price: unitPrice,
         total_price: roundMoney(qty * unitPrice),
+        note: item.note?.trim() || null,
       };
     });
 
@@ -1185,16 +1275,15 @@ export class BinhAnInventoryService {
       input.shipping_fee ?? 0,
     );
 
-    const nextSeq = String(this.orders.length + 1).padStart(3, "0");
     const now = new Date().toISOString();
     const order: OrderRecord = {
       id: randomUUID(),
-      order_no: input.order_no?.trim() || `DH-2026-${nextSeq}`,
+      order_no: input.order_no?.trim() || this.generateNextOrderNo(),
       order_date: input.order_date || now.slice(0, 10),
       delivery_date: null,
       payment_date: null,
-      order_status: "NEW",
-      fulfillment_status: "NOT_SHIPPED",
+      order_status: "DRAFT",
+      fulfillment_status: "UNFULFILLED",
       payment_status: "UNPAID",
       customer_name: input.customer_name.trim(),
       customer_phone: input.customer_phone.trim(),
@@ -1214,6 +1303,8 @@ export class BinhAnInventoryService {
       total_amount: totals.total,
       cancel_reason: null,
       has_outbound: false,
+      linked_outbound_id: null,
+      linked_outbound_no: null,
       items: snapshotItems,
       created_by: actor.userId,
       version: 1,
@@ -1229,13 +1320,470 @@ export class BinhAnInventoryService {
       version: order.version,
       updated_at: order.updated_at,
     });
-    return structuredClone(order);
+    return this.enrichOrder(order);
+  }
+
+  /**
+   * FR-ORD-GIN Step 2: Confirm Order (DRAFT -> CONFIRMED).
+   * - Validates qty <= available_qty using FLOOR_METER rounding for each physical line item.
+   * - Rejects with 409 Conflict listing exact shortage per SKU unless actor has override permission + mandatory reason.
+   * - Atomically sets order_status = CONFIRMED, increments reserved_qty, and idempotently auto-creates
+   *   exactly 1 Outbound Slip (reason = SALE, status = DRAFT) linked via source_order_id.
+   */
+  public async confirmOrder(
+    orderId: string,
+    actor: ActorContext,
+    options: { allow_overdraft?: boolean; override_reason?: string | null } = {},
+  ): Promise<ConfirmOrderResult> {
+    const perms = this.getActorPermissions(actor);
+    if (!hasPermission(perms, "orders.create") && !hasPermission(perms, "orders.cancel_approve")) {
+      throw new InventoryError("FORBIDDEN", "Thiếu quyền xác nhận đơn hàng.", 403);
+    }
+
+    const order = this.orders.find((o) => o.id === orderId || o.order_no === orderId);
+    if (!order) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${orderId}.`, 404);
+    }
+
+    const sortedProductIds = Array.from(new Set(order.items.map((i) => i.product_id))).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+
+    return this.lockManager.withOrderedLocks(sortedProductIds, async () => {
+      // Idempotency: if already CONFIRMED, return existing order + existing active SALE outbound slip without double-reserving
+      if (order.order_status === "CONFIRMED") {
+        const existingSlip = this.documents.find(
+          (d) =>
+            d.doc_type === "OUTBOUND" &&
+            d.outbound_reason === "SALE" &&
+            d.doc_status !== "CANCELLED" &&
+            (d.source_order_id === order.id || d.ref_order_code === order.order_no),
+        );
+        if (existingSlip) {
+          return {
+            order: this.enrichOrder(order),
+            outbound_slip: this.enrichOutboundDocument(existingSlip),
+            idempotent_replay: true,
+          };
+        }
+      }
+
+      if (order.order_status !== "DRAFT" && order.order_status !== "NEW") {
+        throw new InventoryError(
+          "INVALID_ORDER_STATUS",
+          `Không thể xác nhận đơn hàng ${order.order_no} đang ở trạng thái ${order.order_status}.`,
+          409,
+        );
+      }
+
+      // Aggregate required quantities per physical product_id
+      const requiredByProduct = new Map<string, number>();
+      for (const item of order.items) {
+        const prod = this.products.find((p) => p.id === item.product_id);
+        if (!prod) {
+          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy sản phẩm ${item.sku_code}.`, 404);
+        }
+        if (prod.item_type === "SERVICE") continue;
+        requiredByProduct.set(prod.id, roundQty((requiredByProduct.get(prod.id) ?? 0) + item.qty));
+      }
+
+      // Validate qty <= FLOOR_METER available_qty
+      const shortages: string[] = [];
+      for (const [productId, reqQty] of requiredByProduct.entries()) {
+        const prod = this.products.find((p) => p.id === productId)!;
+        const rawAvail = Math.max(0, roundQty(prod.on_hand_qty - prod.reserved_qty));
+        const sellableAvail = calcFloorSellableQty(rawAvail, prod.item_type, this.sellableRoundingMode);
+        if (reqQty > sellableAvail) {
+          const lack = roundQty(reqQty - sellableAvail);
+          shortages.push(
+            `${prod.sku_code}: cần ${reqQty}${prod.unit}, khả dụng (${this.sellableRoundingMode}) ${sellableAvail}${prod.unit} (thiếu ${lack}${prod.unit})`,
+          );
+        }
+      }
+
+      const allowOverdraft = Boolean(options.allow_overdraft);
+      if (shortages.length > 0) {
+        if (!allowOverdraft) {
+          throw new InventoryError(
+            "INSUFFICIENT_STOCK",
+            `Không đủ tồn khả dụng để xác nhận đơn ${order.order_no}: ${shortages.join("; ")}.`,
+            409,
+          );
+        }
+        const canOverride =
+          hasPermission(perms, "orders.cancel_approve") ||
+          hasPermission(perms, "outbound.confirm") ||
+          hasPermission(perms, "users.manage");
+        if (!canOverride) {
+          throw new InventoryError(
+            "FORBIDDEN_OVERDRAFT",
+            "Bạn không có quyền duyệt xác nhận đơn vượt tồn khả dụng.",
+            403,
+          );
+        }
+        if (!options.override_reason || options.override_reason.trim().length < 3) {
+          throw new InventoryError(
+            "OVERRIDE_REASON_REQUIRED",
+            "Bắt buộc nhập lý do tối thiểu 3 ký tự khi duyệt xác nhận đơn vượt tồn khả dụng.",
+            400,
+          );
+        }
+      }
+
+      const now = new Date().toISOString();
+
+      // 1. Increment reserved_qty atomically in product_id ASC order
+      const sortedEntries = Array.from(requiredByProduct.entries()).sort(([a], [b]) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      for (const [productId, reqQty] of sortedEntries) {
+        const prod = this.products.find((p) => p.id === productId)!;
+        prod.reserved_qty = roundQty(prod.reserved_qty + reqQty);
+        prod.version += 1;
+        prod.updated_at = now;
+        this.movements.push({
+          id: randomUUID(),
+          product_id: prod.id,
+          sku_code: prod.sku_code,
+          document_id: null,
+          order_id: order.id,
+          movement_type: "ORDER_CONFIRMED_RESERVE",
+          bucket: "RESERVED",
+          qty_delta: reqQty,
+          unit_cost: prod.avg_cost_price,
+          balance_after: prod.reserved_qty,
+          created_by: actor.userId,
+          created_at: now,
+        });
+      }
+
+      // 2. Auto-create exactly 1 DRAFT Outbound Slip (reason = SALE) linked via source_order_id
+      let outboundSlip = this.documents.find(
+        (d) =>
+          d.doc_type === "OUTBOUND" &&
+          d.outbound_reason === "SALE" &&
+          d.doc_status !== "CANCELLED" &&
+          (d.source_order_id === order.id || d.ref_order_code === order.order_no),
+      );
+      if (!outboundSlip) {
+        const docItems: DocumentItemRecord[] = order.items.map((it) => {
+          const prod = this.products.find((p) => p.id === it.product_id);
+          return {
+            id: randomUUID(),
+            product_id: it.product_id,
+            sku_code: it.sku_code,
+            product_name: it.product_name,
+            color_name: it.color_name,
+            pack_spec: it.pack_spec,
+            unit: it.unit,
+            qty: roundQty(it.qty),
+            unit_cost: null,
+            condition: "GOOD",
+            supports_odd_lot_disposal: prod?.supports_odd_lot_disposal ?? false,
+            note: it.note ?? null,
+          };
+        });
+        outboundSlip = {
+          id: randomUUID(),
+          document_no: this.generateNextOutboundNo(false),
+          doc_type: "OUTBOUND",
+          doc_status: "DRAFT",
+          outbound_reason: "SALE",
+          doc_date: now.slice(0, 10),
+          source_order_id: order.id,
+          source_order_code: order.order_no,
+          ref_order_code: order.order_no,
+          supplier_code: null,
+          supplier_name: null,
+          external_doc_no: null,
+          receiver_name: order.customer_name,
+          pickup_address: order.pickup_address,
+          is_disposal: false,
+          is_leftover_return: false,
+          allow_overdraft: false,
+          override_reason: null,
+          note: `Phiếu xuất bán tự động sinh từ đơn hàng ${order.order_no}`,
+          items: docItems,
+          created_by: actor.userId,
+          approved_by: null,
+          approved_at: null,
+          version: 1,
+          updated_at: now,
+        };
+        this.documents.unshift(outboundSlip);
+      }
+
+      // 3. Transition Order -> CONFIRMED
+      const prevStatus = order.order_status;
+      order.order_status = "CONFIRMED";
+      order.has_outbound = true;
+      order.linked_outbound_id = outboundSlip.id;
+      order.linked_outbound_no = outboundSlip.document_no;
+      order.version += 1;
+      order.updated_at = now;
+
+      this.recordAudit({
+        actor,
+        action_type: shortages.length > 0 && allowOverdraft ? "ORDER_CONFIRM_OVERDRAFT_APPROVED" : "ORDER_CONFIRMED",
+        entity_table: "orders",
+        entity_id: order.id,
+        old_values: { order_status: prevStatus },
+        new_values: {
+          order_status: "CONFIRMED",
+          outbound_slip_id: outboundSlip.id,
+          outbound_slip_no: outboundSlip.document_no,
+          overdraft_override: shortages.length > 0 && allowOverdraft,
+          shortages: shortages.length > 0 ? shortages : undefined,
+        },
+        reason:
+          shortages.length > 0 && allowOverdraft
+            ? options.override_reason!.trim()
+            : `Xác nhận đơn ${order.order_no} và tự động sinh phiếu xuất bán ${outboundSlip.document_no} (DRAFT)`,
+      });
+
+      this.cache.invalidateOnMutation({
+        type: "order.confirmed",
+        entityId: order.id,
+        entityKey: `order:${order.id}`,
+        prefixes: ["orders", "outbound", "products", "availability", "nxt"],
+        version: order.version,
+        updated_at: order.updated_at,
+      });
+
+      return {
+        order: this.enrichOrder(order),
+        outbound_slip: this.enrichOutboundDocument(outboundSlip),
+        idempotent_replay: false,
+      };
+    });
+  }
+
+  /**
+   * FR-ORD-GIN Pre-dispatch Cancellation Sync:
+   * Cancelling an UNFULFILLED / NOT_SHIPPED order atomically releases reserved_qty (if CONFIRMED)
+   * and transitions its linked DRAFT/NEW outbound slip to CANCELLED.
+   */
+  public async cancelOrder(
+    orderId: string,
+    actor: ActorContext,
+    options: { reason?: string | null } = {},
+  ): Promise<CancelOrderResult> {
+    const perms = this.getActorPermissions(actor);
+    const order = this.orders.find((o) => o.id === orderId || o.order_no === orderId);
+    if (!order) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${orderId}.`, 404);
+    }
+
+    const sortedProductIds = Array.from(new Set(order.items.map((i) => i.product_id))).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+
+    return this.lockManager.withOrderedLocks(sortedProductIds, async () => {
+      if (order.order_status === "CANCELLED") {
+        const linked = this.findLinkedOutboundForOrder(order);
+        return {
+          order: this.enrichOrder(order),
+          cancelled_outbound_slip: linked ? this.enrichOutboundDocument(linked) : null,
+          released_reserved: false,
+          idempotent_replay: true,
+        };
+      }
+
+      if (order.order_status === "DRAFT" || order.order_status === "NEW") {
+        if (!hasPermission(perms, "orders.create") && !hasPermission(perms, "orders.cancel_approve")) {
+          throw new InventoryError("FORBIDDEN", "Thiếu quyền hủy đơn hàng ở trạng thái Mới/Nháp.", 403);
+        }
+      } else if (!hasPermission(perms, "orders.cancel_approve")) {
+        throw new InventoryError(
+          "STATE_GUARD_VIOLATION",
+          `Đơn hàng ${order.order_no} đã qua trạng thái Nháp (${order.order_status}) — yêu cầu quyền orders.cancel_approve để hủy.`,
+          403,
+        );
+      }
+
+      if (order.fulfillment_status !== "UNFULFILLED" && order.fulfillment_status !== "NOT_SHIPPED") {
+        throw new InventoryError(
+          "ORDER_ALREADY_DISPATCHED",
+          `Đơn hàng ${order.order_no} đang ở trạng thái vận chuyển ${order.fulfillment_status} — không thể hủy theo luồng trước xuất kho.`,
+          409,
+        );
+      }
+
+      const now = new Date().toISOString();
+      const prevStatus = order.order_status;
+      let releasedReserved = false;
+
+      // 1. Release reserved_qty if the order had been CONFIRMED
+      if (prevStatus === "CONFIRMED") {
+        const reservedByProduct = new Map<string, number>();
+        for (const item of order.items) {
+          const prod = this.products.find((p) => p.id === item.product_id);
+          if (!prod || prod.item_type === "SERVICE") continue;
+          reservedByProduct.set(prod.id, roundQty((reservedByProduct.get(prod.id) ?? 0) + item.qty));
+        }
+        const sortedEntries = Array.from(reservedByProduct.entries()).sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
+        for (const [productId, relQty] of sortedEntries) {
+          const prod = this.products.find((p) => p.id === productId)!;
+          prod.reserved_qty = Math.max(0, roundQty(prod.reserved_qty - relQty));
+          prod.version += 1;
+          prod.updated_at = now;
+          this.movements.push({
+            id: randomUUID(),
+            product_id: prod.id,
+            sku_code: prod.sku_code,
+            document_id: null,
+            order_id: order.id,
+            movement_type: "ORDER_CANCELLED_RELEASE",
+            bucket: "RESERVED",
+            qty_delta: -relQty,
+            unit_cost: prod.avg_cost_price,
+            balance_after: prod.reserved_qty,
+            created_by: actor.userId,
+            created_at: now,
+          });
+          releasedReserved = true;
+        }
+      }
+
+      // 2. Transition linked DRAFT / NEW outbound slip to CANCELLED
+      let cancelledSlip: InventoryDocumentRecord | null = null;
+      for (const doc of this.documents) {
+        const isLinked =
+          doc.doc_type === "OUTBOUND" &&
+          (doc.source_order_id === order.id || doc.ref_order_code === order.order_no);
+        if (isLinked && (doc.doc_status === "DRAFT" || doc.doc_status === "NEW")) {
+          doc.doc_status = "CANCELLED";
+          doc.note = doc.note
+            ? `${doc.note} | Tự động hủy do hủy đơn ${order.order_no}`
+            : `Tự động hủy do hủy đơn ${order.order_no}`;
+          doc.version += 1;
+          doc.updated_at = now;
+          cancelledSlip = doc;
+        }
+      }
+
+      // 3. Cancel order
+      order.order_status = "CANCELLED";
+      order.cancel_reason = options.reason?.trim() || "Hủy đơn hàng trước khi xuất kho";
+      order.version += 1;
+      order.updated_at = now;
+
+      this.recordAudit({
+        actor,
+        action_type: "ORDER_CANCELLED_PRE_DISPATCH",
+        entity_table: "orders",
+        entity_id: order.id,
+        old_values: { order_status: prevStatus, fulfillment_status: order.fulfillment_status },
+        new_values: {
+          order_status: "CANCELLED",
+          released_reserved: releasedReserved,
+          cancelled_outbound_id: cancelledSlip?.id ?? null,
+          cancelled_outbound_no: cancelledSlip?.document_no ?? null,
+        },
+        reason: order.cancel_reason,
+      });
+
+      this.cache.invalidateOnMutation({
+        type: "order.cancelled",
+        entityId: order.id,
+        entityKey: `order:${order.id}`,
+        prefixes: ["orders", "outbound", "products", "availability", "nxt"],
+        version: order.version,
+        updated_at: order.updated_at,
+      });
+
+      return {
+        order: this.enrichOrder(order),
+        cancelled_outbound_slip: cancelledSlip ? this.enrichOutboundDocument(cancelledSlip) : null,
+        released_reserved: releasedReserved,
+        idempotent_replay: false,
+      };
+    });
+  }
+
+  /**
+   * FR-ORD-GIN Order Cloning:
+   * Copies customer info, line items (SKU/color/unit/pack_spec/unit_price), expected qty, and item notes.
+   * Strictly resets order_status = DRAFT, fulfillment_status = UNFULFILLED, payment_status = UNPAID,
+   * fresh order_no & today's order_date, zero payment/refund/outbound links, and returns live real-time available_qty.
+   */
+  public cloneOrder(actor: ActorContext, sourceOrderId: string): CloneOrderResult {
+    this.assertPerm(actor, "orders.create");
+    const source = this.orders.find((o) => o.id === sourceOrderId || o.order_no === sourceOrderId);
+    if (!source) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng nguồn ${sourceOrderId}.`, 404);
+    }
+
+    const cloned = this.createOrderSnapshot(actor, {
+      order_date: getVietnamTodayIso(),
+      customer_name: source.customer_name,
+      customer_phone: source.customer_phone,
+      customer_email: source.customer_email,
+      delivery_address: source.delivery_address,
+      pickup_address: source.pickup_address,
+      salesperson_name: source.salesperson_name,
+      bank_account_info: source.bank_account_info,
+      payment_method: source.payment_method,
+      discount_pct: source.discount_pct,
+      vat_pct: source.vat_pct,
+      shipping_fee: source.shipping_fee,
+      items: source.items.map((it) => ({
+        product_id: it.product_id,
+        sku_code: it.sku_code,
+        pack_spec: it.pack_spec,
+        unit: it.unit,
+        sets_qty: it.sets_qty,
+        qty: it.qty,
+        unit_price: it.unit_price,
+        note: it.note ?? null,
+      })),
+    });
+
+    this.recordAudit({
+      actor,
+      action_type: "ORDER_CLONED",
+      entity_table: "orders",
+      entity_id: cloned.id,
+      new_values: {
+        order_no: cloned.order_no,
+        cloned_from_order_id: source.id,
+        cloned_from_order_no: source.order_no,
+      },
+      reason: `Nhân bản đơn hàng ${source.order_no} -> ${cloned.order_no} (DRAFT)`,
+    });
+
+    return {
+      order: cloned,
+      source_order_id: source.id,
+      source_order_no: source.order_no,
+      line_availability: this.getOrderLineAvailability(cloned),
+    };
   }
 
   public updateOrder(
     actor: ActorContext,
     orderId: string,
-    patch: Partial<Pick<OrderRecord, "customer_name" | "customer_phone" | "delivery_address" | "order_status" | "fulfillment_status" | "payment_status" | "cancel_reason">>,
+    patch: Partial<
+      Pick<
+        OrderRecord,
+        | "customer_name"
+        | "customer_phone"
+        | "customer_email"
+        | "delivery_address"
+        | "salesperson_name"
+        | "bank_account_info"
+        | "payment_method"
+        | "discount_pct"
+        | "vat_pct"
+        | "shipping_fee"
+        | "order_status"
+        | "fulfillment_status"
+        | "payment_status"
+        | "cancel_reason"
+      >
+    > & { items?: CreateOrderInput["items"] },
   ): OrderRecord {
     const perms = this.getActorPermissions(actor);
     const order = this.orders.find((o) => o.id === orderId || o.order_no === orderId);
@@ -1245,13 +1793,71 @@ export class BinhAnInventoryService {
 
     stateTransitionGuard({ kind: "order", status: order.order_status }, perms, "UPDATE");
 
-    if (patch.customer_name !== undefined) order.customer_name = patch.customer_name;
-    if (patch.customer_phone !== undefined) order.customer_phone = patch.customer_phone;
+    if (patch.customer_name !== undefined) order.customer_name = patch.customer_name.trim();
+    if (patch.customer_phone !== undefined) order.customer_phone = patch.customer_phone.trim();
+    if (patch.customer_email !== undefined) order.customer_email = patch.customer_email;
     if (patch.delivery_address !== undefined) order.delivery_address = patch.delivery_address;
+    if (patch.salesperson_name !== undefined) order.salesperson_name = patch.salesperson_name;
+    if (patch.bank_account_info !== undefined) order.bank_account_info = patch.bank_account_info;
+    if (patch.payment_method !== undefined) order.payment_method = patch.payment_method;
+    if (patch.discount_pct !== undefined) order.discount_pct = patch.discount_pct;
+    if (patch.vat_pct !== undefined) order.vat_pct = patch.vat_pct;
+    if (patch.shipping_fee !== undefined) order.shipping_fee = patch.shipping_fee;
     if (patch.order_status !== undefined) order.order_status = patch.order_status;
     if (patch.fulfillment_status !== undefined) order.fulfillment_status = patch.fulfillment_status;
     if (patch.payment_status !== undefined) order.payment_status = patch.payment_status;
     if (patch.cancel_reason !== undefined) order.cancel_reason = patch.cancel_reason;
+
+    if (patch.items && patch.items.length > 0) {
+      order.items = patch.items.map((item) => {
+        const prod = this.products.find(
+          (p) =>
+            (item.product_id && p.id === item.product_id) ||
+            (item.sku_code && p.sku_code === item.sku_code),
+        );
+        if (!prod) {
+          throw new InventoryError(
+            "PRODUCT_NOT_FOUND",
+            `Không tìm thấy sản phẩm ${item.product_id ?? item.sku_code ?? ""}.`,
+            404,
+          );
+        }
+        const qty = roundQty(item.qty);
+        const unitPrice = roundMoney(item.unit_price ?? prod.sale_price);
+        return {
+          id: randomUUID(),
+          product_id: prod.id,
+          sku_code: prod.sku_code,
+          product_name: prod.name,
+          color_name: prod.color_name,
+          pack_spec: item.pack_spec?.trim() || prod.pack_spec,
+          unit: item.unit?.trim() || prod.unit,
+          sets_qty: item.sets_qty ?? 0,
+          qty,
+          unit_price: unitPrice,
+          total_price: roundMoney(qty * unitPrice),
+          note: item.note?.trim() || null,
+        };
+      });
+    }
+
+    if (
+      patch.items !== undefined ||
+      patch.discount_pct !== undefined ||
+      patch.vat_pct !== undefined ||
+      patch.shipping_fee !== undefined
+    ) {
+      const totals = calcOrderTotals(
+        order.items,
+        order.discount_pct,
+        order.vat_pct,
+        order.shipping_fee,
+      );
+      order.subtotal_amount = totals.subtotal;
+      order.discount_amount = totals.discountAmount;
+      order.vat_amount = totals.vatAmount;
+      order.total_amount = totals.total;
+    }
 
     order.version += 1;
     order.updated_at = new Date().toISOString();
@@ -1264,7 +1870,7 @@ export class BinhAnInventoryService {
       version: order.version,
       updated_at: order.updated_at,
     });
-    return structuredClone(order);
+    return this.enrichOrder(order);
   }
 
   public deleteOrder(actor: ActorContext, orderId: string): { deleted: true; order_id: string } {
@@ -1823,6 +2429,7 @@ export class BinhAnInventoryService {
           !q ||
           d.document_no.toLowerCase().includes(q) ||
           (d.ref_order_code ?? "").toLowerCase().includes(q) ||
+          (d.source_order_code ?? "").toLowerCase().includes(q) ||
           (d.receiver_name ?? "").toLowerCase().includes(q) ||
           d.items.some((it) => it.sku_code.toLowerCase().includes(q));
         return (
@@ -1833,16 +2440,7 @@ export class BinhAnInventoryService {
           (!filter.to || d.doc_date <= filter.to)
         );
       })
-      .map((d) => ({
-        ...structuredClone(d),
-        items: d.items.map((it) => {
-          const prod = this.products.find((p) => p.id === it.product_id);
-          return {
-            ...structuredClone(it),
-            supports_odd_lot_disposal: prod ? prod.supports_odd_lot_disposal : it.supports_odd_lot_disposal ?? false,
-          };
-        }),
-      }));
+      .map((d) => this.enrichOutboundDocument(d));
   }
 
   public createOutboundSlip(
@@ -1880,18 +2478,23 @@ export class BinhAnInventoryService {
     });
 
     const isDisposal = Boolean(input.is_disposal || input.outbound_reason === "DISPOSAL");
-    const outCount = this.documents.filter((d) => d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL").length;
     const now = new Date().toISOString();
+
+    const linkedOrder = input.ref_order_code
+      ? this.orders.find((o) => o.order_no === input.ref_order_code)
+      : undefined;
 
     const doc: InventoryDocumentRecord = {
       id: randomUUID(),
       document_no:
         input.document_no?.trim() ||
-        `${isDisposal ? "PXH" : "PX"}-2026-${String(outCount + 1).padStart(3, "0")}`,
+        this.generateNextOutboundNo(isDisposal),
       doc_type: "OUTBOUND",
       doc_status: "NEW",
       outbound_reason: isDisposal ? "DISPOSAL" : (input.outbound_reason ?? "SALE"),
       doc_date: input.doc_date || now.slice(0, 10),
+      source_order_id: linkedOrder?.id ?? null,
+      source_order_code: linkedOrder?.order_no ?? input.ref_order_code ?? null,
       ref_order_code: input.ref_order_code ?? null,
       supplier_code: null,
       supplier_name: null,
@@ -1963,15 +2566,22 @@ export class BinhAnInventoryService {
 
     return this.lockManager.withOrderedLocks(sortedProductIds, async () => {
       if (doc.doc_status === "CONFIRMED") {
-        return { document: structuredClone(doc), idempotent_replay: true, disposal_holds_created: [] };
+        return { document: this.enrichOutboundDocument(doc), idempotent_replay: true, disposal_holds_created: [] };
+      }
+      if (doc.doc_status === "CANCELLED") {
+        throw new InventoryError(
+          "INVALID_STATUS",
+          `Không thể xác nhận phiếu xuất ${doc.document_no} đã bị hủy (CANCELLED).`,
+          409,
+        );
       }
 
       const allowOverdraft = Boolean(options.allow_overdraft);
       if (allowOverdraft) {
-        if (actor.role !== "OWNER" && actor.role !== "WAREHOUSE_MANAGER") {
+        if (actor.role !== "OWNER" && actor.role !== "ADMIN" && actor.role !== "WAREHOUSE_MANAGER" && !actor.isSysAdmin) {
           throw new InventoryError(
             "FORBIDDEN_OVERDRAFT",
-            "Chỉ Quản lý kho hoặc Chủ doanh nghiệp mới được duyệt xuất vượt tồn.",
+            "Chỉ Quản lý kho, Quản trị viên hoặc Chủ doanh nghiệp mới được duyệt xuất vượt tồn.",
             403,
           );
         }
@@ -2194,6 +2804,26 @@ export class BinhAnInventoryService {
       doc.version += 1;
       doc.updated_at = now;
 
+      // FR-ORD-GIN Step 3: Atomically sync linked Order fulfillment_status -> DISPATCHED
+      if (doc.outbound_reason === "SALE") {
+        const linkedOrder = this.orders.find(
+          (o) =>
+            (doc.source_order_id && o.id === doc.source_order_id) ||
+            (doc.ref_order_code && o.order_no === doc.ref_order_code),
+        );
+        if (linkedOrder && linkedOrder.order_status !== "CANCELLED") {
+          doc.source_order_id = linkedOrder.id;
+          doc.source_order_code = linkedOrder.order_no;
+          linkedOrder.fulfillment_status = "DISPATCHED";
+          linkedOrder.delivery_date = linkedOrder.delivery_date ?? now.slice(0, 10);
+          linkedOrder.has_outbound = true;
+          linkedOrder.linked_outbound_id = doc.id;
+          linkedOrder.linked_outbound_no = doc.document_no;
+          linkedOrder.version += 1;
+          linkedOrder.updated_at = now;
+        }
+      }
+
       if (allowOverdraft) {
         this.recordAudit({
           actor,
@@ -2209,14 +2839,14 @@ export class BinhAnInventoryService {
         type: "outbound.confirmed",
         entityId: doc.id,
         entityKey: `doc:${doc.id}`,
-        prefixes: ["outbound", "products", "nxt", "availability", "disposals"],
+        prefixes: ["outbound", "orders", "products", "nxt", "availability", "disposals"],
         version: doc.version,
         updated_at: doc.updated_at,
       });
 
       const canCost = hasPermission(perms, "nxt.view_cost");
       return {
-        document: structuredClone(doc),
+        document: this.enrichOutboundDocument(doc),
         idempotent_replay: false,
         disposal_holds_created: createdHolds.map((h) => {
           if (canCost) return h;
@@ -2237,7 +2867,7 @@ export class BinhAnInventoryService {
     if (!doc) {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
     }
-    return this.maskDocumentCost(doc, hasPermission(perms, "nxt.view_cost"));
+    return this.maskDocumentCost(this.enrichOutboundDocument(doc), hasPermission(perms, "nxt.view_cost"));
   }
 
   public updateOutboundSlip(

@@ -59,6 +59,7 @@ export type OutboundReason =
   | "PRODUCTION";
 
 export type OrderStatus =
+  | "DRAFT"
   | "NEW"
   | "CONFIRMED"
   | "PROCESSING"
@@ -355,6 +356,18 @@ export interface OrderItemSnapshot {
   qty: number;
   unit_price: number;
   total_price: number;
+  note?: string | null;
+}
+
+export interface OrderLineAvailability {
+  product_id: string;
+  sku_code: string;
+  item_type: ItemType;
+  unit: string;
+  on_hand_qty: number;
+  reserved_qty: number;
+  available_qty: number;
+  sellable_floor_qty: number;
 }
 
 export interface OrderRecord {
@@ -383,10 +396,32 @@ export interface OrderRecord {
   total_amount: number;
   cancel_reason: string | null;
   has_outbound: boolean;
+  linked_outbound_id?: string | null;
+  linked_outbound_no?: string | null;
   items: OrderItemSnapshot[];
   created_by: string | null;
   version: number;
   updated_at: string;
+}
+
+export interface ConfirmOrderResult {
+  order: OrderRecord;
+  outbound_slip: InventoryDocumentRecord;
+  idempotent_replay: boolean;
+}
+
+export interface CancelOrderResult {
+  order: OrderRecord;
+  cancelled_outbound_slip: InventoryDocumentRecord | null;
+  released_reserved: boolean;
+  idempotent_replay: boolean;
+}
+
+export interface CloneOrderResult {
+  order: OrderRecord;
+  source_order_id: string;
+  source_order_no: string;
+  line_availability: OrderLineAvailability[];
 }
 
 export interface InboundRollInput {
@@ -417,6 +452,8 @@ export interface InventoryDocumentRecord {
   doc_status: DocStatus;
   outbound_reason: OutboundReason | null;
   doc_date: string;
+  source_order_id?: string | null;
+  source_order_code?: string | null;
   ref_order_code: string | null;
   supplier_code: string | null;
   supplier_name: string | null;
@@ -715,6 +752,7 @@ export type InventoryMutationEventType =
   | "outbound.deleted"
   | "outbound.confirmed"
   | "order.created"
+  | "order.confirmed"
   | "order.updated"
   | "order.deleted"
   | "order.cancelled"

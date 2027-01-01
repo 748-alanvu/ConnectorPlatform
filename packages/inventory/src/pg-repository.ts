@@ -19,6 +19,7 @@ import {
   dispatchRetroactiveApprovalEmail,
   EOD_JOB_SCHEDULE,
   generateOneTimeApprovalToken,
+  getVietnamTodayIso,
   hashApprovalToken,
 } from "./retroactive.js";
 import {
@@ -53,7 +54,10 @@ import {
   type AvailableStockFilter,
   type AvailableStockPage,
   type AvailableStockRow,
+  type CancelOrderResult,
   type ChangeSysAdminPasswordInput,
+  type CloneOrderResult,
+  type ConfirmOrderResult,
   type CreateRoleInput,
   type DailyInventorySnapshot,
   type DisposalHoldInput,
@@ -64,6 +68,7 @@ import {
   type EodJobScheduleConfig,
   type InventoryDocumentRecord,
   type InventoryJobRun,
+  type ItemType,
   type MenuKey,
   type MenuVisibilityItem,
   type MenuVisibilityMap,
@@ -73,6 +78,7 @@ import {
   type OddLotDisposalOverview,
   type OddLotDisposalSuggestion,
   type OrderItemSnapshot,
+  type OrderLineAvailability,
   type OrderRecord,
   type PermissionCode,
   type Product,
@@ -1163,8 +1169,18 @@ export class PgBinhAnInventoryService {
       const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const ordRes = await client.query<Record<string, unknown>>(
         `SELECT o.*,
-                EXISTS (SELECT 1 FROM inventory_documents d WHERE d.ref_order_code = o.order_no AND d.doc_type = 'OUTBOUND') AS has_outbound
+                lo.id AS linked_outbound_id,
+                lo.document_no AS linked_outbound_no,
+                (lo.id IS NOT NULL) AS has_outbound
          FROM orders o
+         LEFT JOIN LATERAL (
+           SELECT d.id, d.document_no
+           FROM inventory_documents d
+           WHERE d.doc_type IN ('OUTBOUND', 'DISPOSAL')
+             AND (d.source_order_id = o.id OR d.ref_order_code = o.order_no)
+           ORDER BY (d.doc_status <> 'CANCELLED') DESC, d.created_at DESC
+           LIMIT 1
+         ) lo ON TRUE
          ${whereSql}
          ORDER BY o.order_date DESC, o.created_at DESC`,
         params,
@@ -1191,6 +1207,7 @@ export class PgBinhAnInventoryService {
           qty: Number(it.qty),
           unit_price: Number(it.unit_price),
           total_price: Number(it.total_price),
+          note: (it.note as string | null) ?? null,
         });
         byOrder.set(oid, list);
       }
@@ -1204,8 +1221,18 @@ export class PgBinhAnInventoryService {
       const isUuid = UUID_RE.test(idOrNo);
       const ordRes = await client.query<Record<string, unknown>>(
         `SELECT o.*,
-                EXISTS (SELECT 1 FROM inventory_documents d WHERE d.ref_order_code = o.order_no AND d.doc_type = 'OUTBOUND') AS has_outbound
+                lo.id AS linked_outbound_id,
+                lo.document_no AS linked_outbound_no,
+                (lo.id IS NOT NULL) AS has_outbound
          FROM orders o
+         LEFT JOIN LATERAL (
+           SELECT d.id, d.document_no
+           FROM inventory_documents d
+           WHERE d.doc_type IN ('OUTBOUND', 'DISPOSAL')
+             AND (d.source_order_id = o.id OR d.ref_order_code = o.order_no)
+           ORDER BY (d.doc_status <> 'CANCELLED') DESC, d.created_at DESC
+           LIMIT 1
+         ) lo ON TRUE
          WHERE ${isUuid ? "o.id = $1::uuid" : "o.order_no = $1"}
          LIMIT 1`,
         [idOrNo],
@@ -1230,6 +1257,7 @@ export class PgBinhAnInventoryService {
         qty: Number(it.qty),
         unit_price: Number(it.unit_price),
         total_price: Number(it.total_price),
+        note: (it.note as string | null) ?? null,
       }));
       return this.mapOrderRow(ord, items);
     });
@@ -1263,6 +1291,7 @@ export class PgBinhAnInventoryService {
           qty,
           unit_price: unitPrice,
           total_price: roundMoney(qty * unitPrice),
+          note: item.note?.trim() || null,
         });
       }
 
@@ -1274,14 +1303,15 @@ export class PgBinhAnInventoryService {
       );
       const orderNo =
         input.order_no?.trim() ||
-        `DH-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+        `DH-${new Date().getFullYear()}-${String(Math.floor(10000 + Math.random() * 90000))}`;
       const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
       const ordRes = await client.query<Record<string, unknown>>(
         `INSERT INTO orders (
-           tenant_id, order_no, order_date, customer_name, customer_phone, customer_email,
+           tenant_id, order_no, order_date, order_status, fulfillment_status, payment_status,
+           customer_name, customer_phone, customer_email,
            delivery_address, pickup_address, salesperson_name, bank_account_info, payment_method,
            discount_pct, vat_pct, shipping_fee, subtotal_amount, discount_amount, vat_amount, total_amount, created_by
-         ) VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         ) VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),'DRAFT','UNFULFILLED','UNPAID',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
          RETURNING *`,
         [
           this.tenantId,
@@ -1310,8 +1340,8 @@ export class PgBinhAnInventoryService {
       for (const s of snapItems) {
         const itRes = await client.query<Record<string, unknown>>(
           `INSERT INTO order_items (
-             tenant_id, order_id, product_id, sku_code, product_name, color_name, pack_spec, unit, sets_qty, qty, unit_price
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+             tenant_id, order_id, product_id, sku_code, product_name, color_name, pack_spec, unit, sets_qty, qty, unit_price, note
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
           [
             this.tenantId,
             ord.id,
@@ -1324,11 +1354,12 @@ export class PgBinhAnInventoryService {
             s.sets_qty,
             s.qty,
             s.unit_price,
+            s.note ?? null,
           ],
         );
         savedItems.push({ ...s, id: String(itRes.rows[0]!.id) });
       }
-      return this.mapOrderRow({ ...ord, has_outbound: false }, savedItems);
+      return this.mapOrderRow({ ...ord, has_outbound: false, linked_outbound_id: null, linked_outbound_no: null }, savedItems);
     });
 
     this.cache.invalidateOnMutation({
@@ -1342,42 +1373,830 @@ export class PgBinhAnInventoryService {
     return created;
   }
 
+  /**
+   * FR-ORD-GIN Step 2 (PostgreSQL): Atomic Order Confirmation (DRAFT -> CONFIRMED),
+   * FLOOR_METER availability validation, reserved_qty increment, and idempotent auto-creation
+   * of 1 DRAFT SALE outbound slip linked via source_order_id.
+   */
+  public async confirmOrder(
+    orderId: string,
+    actor: ActorContext,
+    options: { allow_overdraft?: boolean; override_reason?: string | null } = {},
+  ): Promise<ConfirmOrderResult> {
+    const result = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canCreate = await this.hasDbPerm(client, "orders.create");
+      const canApprove = await this.hasDbPerm(client, "orders.cancel_approve");
+      if (!canCreate && !canApprove) {
+        throw new InventoryError("FORBIDDEN", "Thiếu quyền xác nhận đơn hàng.", 403);
+      }
+
+      const isUuid = UUID_RE.test(orderId);
+      const ordRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM orders WHERE ${isUuid ? "id = $1::uuid" : "order_no = $1"} FOR UPDATE`,
+        [orderId],
+      );
+      const ord = ordRes.rows[0];
+      if (!ord) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${orderId}.`, 404);
+      }
+      const ordId = String(ord.id);
+      const ordNo = String(ord.order_no);
+
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM order_items WHERE order_id = $1::uuid ORDER BY product_id ASC, id ASC`,
+        [ordId],
+      );
+      const orderItems: OrderItemSnapshot[] = itemsRes.rows.map((it) => ({
+        id: String(it.id),
+        product_id: String(it.product_id),
+        sku_code: String(it.sku_code),
+        product_name: String(it.product_name),
+        color_name: String(it.color_name ?? ""),
+        pack_spec: String(it.pack_spec),
+        unit: String(it.unit),
+        sets_qty: Number(it.sets_qty ?? 0),
+        qty: Number(it.qty),
+        unit_price: Number(it.unit_price),
+        total_price: Number(it.total_price),
+        note: (it.note as string | null) ?? null,
+      }));
+
+      // Idempotency: if already CONFIRMED, return existing order & active SALE outbound slip
+      if (String(ord.order_status) === "CONFIRMED") {
+        const existingSlipRes = await client.query<{ id: string }>(
+          `SELECT id FROM inventory_documents
+           WHERE doc_type = 'OUTBOUND'
+             AND outbound_reason = 'SALE'
+             AND doc_status <> 'CANCELLED'
+             AND (source_order_id = $1::uuid OR ref_order_code = $2)
+           ORDER BY created_at DESC LIMIT 1`,
+          [ordId, ordNo],
+        );
+        if (existingSlipRes.rows[0]) {
+          const slip = (await this.loadDocumentWithItems(client, existingSlipRes.rows[0].id, false))!;
+          return {
+            order: this.mapOrderRow(
+              { ...ord, has_outbound: true, linked_outbound_id: slip.id, linked_outbound_no: slip.document_no },
+              orderItems,
+            ),
+            outbound_slip: slip,
+            idempotent_replay: true,
+          };
+        }
+      }
+
+      if (String(ord.order_status) !== "DRAFT" && String(ord.order_status) !== "NEW") {
+        throw new InventoryError(
+          "INVALID_ORDER_STATUS",
+          `Không thể xác nhận đơn hàng ${ordNo} đang ở trạng thái ${String(ord.order_status)}.`,
+          409,
+        );
+      }
+
+      const cfgRes = await client.query<{ config_value: string }>(
+        `SELECT config_value FROM sys_config WHERE config_key = 'sellable_rounding_mode' LIMIT 1`,
+      );
+      const roundingMode = cfgRes.rows[0]?.config_value === "EXACT" ? "EXACT" : "FLOOR_METER";
+      const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+
+      // Lock products & stock_balances in product_id ASC order
+      const requiredByProduct = new Map<string, number>();
+      for (const it of orderItems) {
+        requiredByProduct.set(it.product_id, roundQty((requiredByProduct.get(it.product_id) ?? 0) + it.qty));
+      }
+      const sortedProductIds = Array.from(requiredByProduct.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      const prodMeta = new Map<
+        string,
+        { sku_code: string; item_type: ItemType; unit: string; default_location_id: string; avg_cost_price: number }
+      >();
+      const shortages: string[] = [];
+
+      for (const pid of sortedProductIds) {
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT id, sku_code, item_type, unit, default_location_id, avg_cost_price
+           FROM products WHERE id = $1::uuid FOR UPDATE`,
+          [pid],
+        );
+        const prod = pRes.rows[0];
+        if (!prod) {
+          throw new InventoryError("PRODUCT_NOT_FOUND", `Không tìm thấy sản phẩm ${pid}.`, 404);
+        }
+        const itemType = (prod.item_type as ItemType) ?? "FABRIC";
+        const locId = String(prod.default_location_id ?? defaultLocationId);
+        prodMeta.set(pid, {
+          sku_code: String(prod.sku_code),
+          item_type: itemType,
+          unit: String(prod.unit ?? "m"),
+          default_location_id: locId,
+          avg_cost_price: Number(prod.avg_cost_price ?? 0),
+        });
+        if (itemType === "SERVICE") continue;
+
+        const balRes = await client.query<{ on_hand: number; reserved: number }>(
+          `SELECT COALESCE(SUM(on_hand_qty), 0)::numeric AS on_hand,
+                  COALESCE(SUM(reserved_qty), 0)::numeric AS reserved
+           FROM stock_balances
+           WHERE warehouse_id = $1::uuid AND product_id = $2::uuid`,
+          [warehouseId, pid],
+        );
+        const onHand = Number(balRes.rows[0]?.on_hand ?? 0);
+        const reserved = Number(balRes.rows[0]?.reserved ?? 0);
+        const rawAvail = Math.max(0, roundQty(onHand - reserved));
+        const sellableAvail = calcFloorSellableQty(rawAvail, itemType, roundingMode);
+        const reqQty = requiredByProduct.get(pid)!;
+        if (reqQty > sellableAvail) {
+          const lack = roundQty(reqQty - sellableAvail);
+          shortages.push(
+            `${String(prod.sku_code)}: cần ${reqQty}${String(prod.unit)}, khả dụng (${roundingMode}) ${sellableAvail}${String(prod.unit)} (thiếu ${lack}${String(prod.unit)})`,
+          );
+        }
+      }
+
+      const allowOverdraft = Boolean(options.allow_overdraft);
+      if (shortages.length > 0) {
+        if (!allowOverdraft) {
+          throw new InventoryError(
+            "INSUFFICIENT_STOCK",
+            `Không đủ tồn khả dụng để xác nhận đơn ${ordNo}: ${shortages.join("; ")}.`,
+            409,
+          );
+        }
+        const canOverride =
+          canApprove ||
+          (await this.hasDbPerm(client, "outbound.confirm")) ||
+          (await this.hasDbPerm(client, "users.manage"));
+        if (!canOverride) {
+          throw new InventoryError(
+            "FORBIDDEN_OVERDRAFT",
+            "Bạn không có quyền duyệt xác nhận đơn vượt tồn khả dụng.",
+            403,
+          );
+        }
+        if (!options.override_reason || options.override_reason.trim().length < 3) {
+          throw new InventoryError(
+            "OVERRIDE_REASON_REQUIRED",
+            "Bắt buộc nhập lý do tối thiểu 3 ký tự khi duyệt xác nhận đơn vượt tồn khả dụng.",
+            400,
+          );
+        }
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+
+      // 1. Increment reserved_qty atomically
+      for (const pid of sortedProductIds) {
+        const meta = prodMeta.get(pid)!;
+        if (meta.item_type === "SERVICE") continue;
+        const reqQty = requiredByProduct.get(pid)!;
+        await client.query(
+          `INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, location_id, on_hand_qty, reserved_qty, damaged_qty)
+           VALUES ($1, $2, $3, $4, 0, 0, 0)
+           ON CONFLICT (warehouse_id, product_id, location_id) DO NOTHING`,
+          [this.tenantId, warehouseId, pid, meta.default_location_id],
+        );
+        const balUpd = await client.query<{ reserved_qty: number }>(
+          `UPDATE stock_balances
+           SET reserved_qty = ROUND(reserved_qty + $4, 2),
+               version = version + 1,
+               updated_at = NOW()
+           WHERE warehouse_id = $1::uuid AND product_id = $2::uuid AND location_id = $3::uuid
+           RETURNING reserved_qty`,
+          [warehouseId, pid, meta.default_location_id, reqQty],
+        );
+        await client.query(
+          `INSERT INTO stock_movements (
+             tenant_id, warehouse_id, location_id, product_id, order_id,
+             movement_type, bucket, qty_delta, unit_cost, balance_after, created_by
+           ) VALUES ($1,$2,$3,$4,$5,'ORDER_CONFIRMED_RESERVE','RESERVED',$6,$7,$8,$9)`,
+          [
+            this.tenantId,
+            warehouseId,
+            meta.default_location_id,
+            pid,
+            ordId,
+            reqQty,
+            meta.avg_cost_price,
+            Number(balUpd.rows[0]?.reserved_qty ?? reqQty),
+            actorUuid,
+          ],
+        );
+      }
+
+      // 2. Auto-create exactly 1 DRAFT SALE outbound slip linked via source_order_id
+      let slipId: string;
+      const existingSlipRes = await client.query<{ id: string }>(
+        `SELECT id FROM inventory_documents
+         WHERE doc_type = 'OUTBOUND'
+           AND outbound_reason = 'SALE'
+           AND doc_status <> 'CANCELLED'
+           AND (source_order_id = $1::uuid OR ref_order_code = $2)
+         LIMIT 1`,
+        [ordId, ordNo],
+      );
+      if (existingSlipRes.rows[0]) {
+        slipId = existingSlipRes.rows[0].id;
+      } else {
+        const docNo = `PX-${new Date().getFullYear()}-${String(Math.floor(10000 + Math.random() * 90000))}`;
+        const docIns = await client.query<{ id: string }>(
+          `INSERT INTO inventory_documents (
+             tenant_id, document_no, doc_type, doc_status, outbound_reason, warehouse_id,
+             source_order_id, ref_order_code, receiver_name, pickup_address, doc_date, is_disposal, note, created_by
+           ) VALUES ($1,$2,'OUTBOUND','DRAFT','SALE',$3,$4,$5,$6,$7,CURRENT_DATE,FALSE,$8,$9)
+           RETURNING id`,
+          [
+            this.tenantId,
+            docNo,
+            warehouseId,
+            ordId,
+            ordNo,
+            String(ord.customer_name),
+            String(ord.pickup_address ?? "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM"),
+            `Phiếu xuất bán tự động sinh từ đơn hàng ${ordNo}`,
+            actorUuid,
+          ],
+        );
+        slipId = docIns.rows[0]!.id;
+        for (const it of orderItems) {
+          const meta = prodMeta.get(it.product_id)!;
+          await client.query(
+            `INSERT INTO inventory_document_items (
+               tenant_id, document_id, product_id, location_id, qty, pack_spec, unit, note
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [
+              this.tenantId,
+              slipId,
+              it.product_id,
+              meta.default_location_id,
+              roundQty(it.qty),
+              it.pack_spec,
+              it.unit,
+              it.note ?? null,
+            ],
+          );
+        }
+      }
+
+      // 3. Set order_status = CONFIRMED
+      await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
+      const updOrdRes = await client.query<Record<string, unknown>>(
+        `UPDATE orders SET order_status = 'CONFIRMED' WHERE id = $1::uuid RETURNING *`,
+        [ordId],
+      );
+      await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'false', true)");
+
+      const slip = (await this.loadDocumentWithItems(client, slipId, false))!;
+      const actorType = resolveAuditActorType(actor);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1,$2,$3,$4,$5,$6,'orders',$7::uuid,$8::jsonb,$9::jsonb,$10)`,
+        [
+          this.tenantId,
+          actorType === "SYSADMIN" ? null : actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          shortages.length > 0 && allowOverdraft ? "ORDER_CONFIRM_OVERDRAFT_APPROVED" : "ORDER_CONFIRMED",
+          ordId,
+          JSON.stringify({ order_status: ord.order_status }),
+          JSON.stringify({
+            order_status: "CONFIRMED",
+            outbound_slip_id: slip.id,
+            outbound_slip_no: slip.document_no,
+            overdraft_override: shortages.length > 0 && allowOverdraft,
+            shortages: shortages.length > 0 ? shortages : undefined,
+          }),
+          shortages.length > 0 && allowOverdraft
+            ? options.override_reason!.trim()
+            : `Xác nhận đơn ${ordNo} và tự động sinh phiếu xuất bán ${slip.document_no} (DRAFT)`,
+        ],
+      );
+
+      return {
+        order: this.mapOrderRow(
+          { ...updOrdRes.rows[0]!, has_outbound: true, linked_outbound_id: slip.id, linked_outbound_no: slip.document_no },
+          orderItems,
+        ),
+        outbound_slip: slip,
+        idempotent_replay: false,
+      };
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "order.confirmed",
+      entityId: result.order.id,
+      entityKey: `order:${result.order.id}`,
+      prefixes: ["orders", "outbound", "products", "availability", "nxt"],
+      version: result.order.version,
+      updated_at: result.order.updated_at,
+    });
+    return result;
+  }
+
+  /**
+   * FR-ORD-GIN Pre-dispatch Cancellation Sync (PostgreSQL):
+   * Atomically releases reserved_qty (if CONFIRMED) and cancels linked DRAFT/NEW outbound slip.
+   */
+  public async cancelOrder(
+    orderId: string,
+    actor: ActorContext,
+    options: { reason?: string | null } = {},
+  ): Promise<CancelOrderResult> {
+    const result = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canCreate = await this.hasDbPerm(client, "orders.create");
+      const canApprove = await this.hasDbPerm(client, "orders.cancel_approve");
+
+      const isUuid = UUID_RE.test(orderId);
+      const ordRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM orders WHERE ${isUuid ? "id = $1::uuid" : "order_no = $1"} FOR UPDATE`,
+        [orderId],
+      );
+      const ord = ordRes.rows[0];
+      if (!ord) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn hàng ${orderId}.`, 404);
+      }
+      const ordId = String(ord.id);
+      const ordNo = String(ord.order_no);
+      const prevStatus = String(ord.order_status);
+      const fulfillment = String(ord.fulfillment_status);
+
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM order_items WHERE order_id = $1::uuid ORDER BY product_id ASC, id ASC`,
+        [ordId],
+      );
+      const orderItems: OrderItemSnapshot[] = itemsRes.rows.map((it) => ({
+        id: String(it.id),
+        product_id: String(it.product_id),
+        sku_code: String(it.sku_code),
+        product_name: String(it.product_name),
+        color_name: String(it.color_name ?? ""),
+        pack_spec: String(it.pack_spec),
+        unit: String(it.unit),
+        sets_qty: Number(it.sets_qty ?? 0),
+        qty: Number(it.qty),
+        unit_price: Number(it.unit_price),
+        total_price: Number(it.total_price),
+        note: (it.note as string | null) ?? null,
+      }));
+
+      if (prevStatus === "CANCELLED") {
+        const linkedRes = await client.query<{ id: string }>(
+          `SELECT id FROM inventory_documents
+           WHERE doc_type = 'OUTBOUND' AND (source_order_id = $1::uuid OR ref_order_code = $2)
+           ORDER BY created_at DESC LIMIT 1`,
+          [ordId, ordNo],
+        );
+        const linkedSlip = linkedRes.rows[0]
+          ? await this.loadDocumentWithItems(client, linkedRes.rows[0].id, false)
+          : null;
+        return {
+          order: this.mapOrderRow(
+            {
+              ...ord,
+              has_outbound: Boolean(linkedSlip),
+              linked_outbound_id: linkedSlip?.id ?? null,
+              linked_outbound_no: linkedSlip?.document_no ?? null,
+            },
+            orderItems,
+          ),
+          cancelled_outbound_slip: linkedSlip,
+          released_reserved: false,
+          idempotent_replay: true,
+        };
+      }
+
+      if (prevStatus === "DRAFT" || prevStatus === "NEW") {
+        if (!canCreate && !canApprove) {
+          throw new InventoryError("FORBIDDEN", "Thiếu quyền hủy đơn hàng ở trạng thái Mới/Nháp.", 403);
+        }
+      } else if (!canApprove) {
+        throw new InventoryError(
+          "STATE_GUARD_VIOLATION",
+          `Đơn hàng ${ordNo} đã qua trạng thái Nháp (${prevStatus}) — yêu cầu quyền orders.cancel_approve để hủy.`,
+          403,
+        );
+      }
+
+      if (fulfillment !== "UNFULFILLED" && fulfillment !== "NOT_SHIPPED") {
+        throw new InventoryError(
+          "ORDER_ALREADY_DISPATCHED",
+          `Đơn hàng ${ordNo} đang ở trạng thái vận chuyển ${fulfillment} — không thể hủy theo luồng trước xuất kho.`,
+          409,
+        );
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      const { warehouseId, defaultLocationId } = await this.resolveDefaultWarehouseAndLocation(client);
+      let releasedReserved = false;
+
+      if (prevStatus === "CONFIRMED") {
+        const reservedByProduct = new Map<string, number>();
+        for (const it of orderItems) {
+          reservedByProduct.set(it.product_id, roundQty((reservedByProduct.get(it.product_id) ?? 0) + it.qty));
+        }
+        const sortedPids = Array.from(reservedByProduct.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const pid of sortedPids) {
+          const pRes = await client.query<{ item_type: ItemType; default_location_id: string | null; avg_cost_price: number }>(
+            `SELECT item_type, default_location_id, avg_cost_price FROM products WHERE id = $1::uuid FOR UPDATE`,
+            [pid],
+          );
+          const prod = pRes.rows[0];
+          if (!prod || prod.item_type === "SERVICE") continue;
+          const relQty = reservedByProduct.get(pid)!;
+          const locId = prod.default_location_id ?? defaultLocationId;
+          const balUpd = await client.query<{ reserved_qty: number }>(
+            `UPDATE stock_balances
+             SET reserved_qty = GREATEST(0, ROUND(reserved_qty - $4, 2)),
+                 version = version + 1,
+                 updated_at = NOW()
+             WHERE warehouse_id = $1::uuid AND product_id = $2::uuid AND location_id = $3::uuid
+             RETURNING reserved_qty`,
+            [warehouseId, pid, locId, relQty],
+          );
+          if (balUpd.rows[0]) {
+            await client.query(
+              `INSERT INTO stock_movements (
+                 tenant_id, warehouse_id, location_id, product_id, order_id,
+                 movement_type, bucket, qty_delta, unit_cost, balance_after, created_by
+               ) VALUES ($1,$2,$3,$4,$5,'ORDER_CANCELLED_RELEASE','RESERVED',$6,$7,$8,$9)`,
+              [
+                this.tenantId,
+                warehouseId,
+                locId,
+                pid,
+                ordId,
+                -relQty,
+                Number(prod.avg_cost_price ?? 0),
+                Number(balUpd.rows[0].reserved_qty),
+                actorUuid,
+              ],
+            );
+            releasedReserved = true;
+          }
+        }
+      }
+
+      // Cancel linked DRAFT / NEW outbound slips
+      await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
+      const cancelSlipRes = await client.query<{ id: string }>(
+        `UPDATE inventory_documents
+         SET doc_status = 'CANCELLED',
+             note = CASE WHEN note IS NULL OR btrim(note) = '' THEN $3 ELSE note || ' | ' || $3 END
+         WHERE doc_type = 'OUTBOUND'
+           AND (source_order_id = $1::uuid OR ref_order_code = $2)
+           AND doc_status::text IN ('DRAFT', 'NEW')
+         RETURNING id`,
+        [ordId, ordNo, `Tự động hủy do hủy đơn ${ordNo}`],
+      );
+      const cancelReason = options.reason?.trim() || "Hủy đơn hàng trước khi xuất kho";
+      const updOrdRes = await client.query<Record<string, unknown>>(
+        `UPDATE orders
+         SET order_status = 'CANCELLED',
+             cancel_reason = $2,
+             cancelled_by = $3
+         WHERE id = $1::uuid
+         RETURNING *`,
+        [ordId, cancelReason, actorUuid],
+      );
+      await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'false', true)");
+
+      const cancelledSlip = cancelSlipRes.rows[0]
+        ? await this.loadDocumentWithItems(client, cancelSlipRes.rows[0].id, false)
+        : null;
+
+      const actorType = resolveAuditActorType(actor);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1,$2,$3,$4,$5,'ORDER_CANCELLED_PRE_DISPATCH','orders',$6::uuid,$7::jsonb,$8::jsonb,$9)`,
+        [
+          this.tenantId,
+          actorType === "SYSADMIN" ? null : actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          ordId,
+          JSON.stringify({ order_status: prevStatus, fulfillment_status: fulfillment }),
+          JSON.stringify({
+            order_status: "CANCELLED",
+            released_reserved: releasedReserved,
+            cancelled_outbound_id: cancelledSlip?.id ?? null,
+            cancelled_outbound_no: cancelledSlip?.document_no ?? null,
+          }),
+          cancelReason,
+        ],
+      );
+
+      return {
+        order: this.mapOrderRow(
+          {
+            ...updOrdRes.rows[0]!,
+            has_outbound: Boolean(cancelledSlip),
+            linked_outbound_id: cancelledSlip?.id ?? null,
+            linked_outbound_no: cancelledSlip?.document_no ?? null,
+          },
+          orderItems,
+        ),
+        cancelled_outbound_slip: cancelledSlip,
+        released_reserved: releasedReserved,
+        idempotent_replay: false,
+      };
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "order.cancelled",
+      entityId: result.order.id,
+      entityKey: `order:${result.order.id}`,
+      prefixes: ["orders", "outbound", "products", "availability", "nxt"],
+      version: result.order.version,
+      updated_at: result.order.updated_at,
+    });
+    return result;
+  }
+
+  /**
+   * FR-ORD-GIN Order Cloning (PostgreSQL):
+   * Copies customer info, items, expected qty, and notes into a fresh DRAFT / UNFULFILLED / UNPAID order
+   * and returns live real-time available_qty for each line.
+   */
+  public async cloneOrder(actor: ActorContext, sourceOrderId: string): Promise<CloneOrderResult> {
+    const source = await this.getOrderById(actor, sourceOrderId);
+    const cloned = await this.createOrderSnapshot(actor, {
+      order_date: getVietnamTodayIso(),
+      customer_name: source.customer_name,
+      customer_phone: source.customer_phone,
+      customer_email: source.customer_email,
+      delivery_address: source.delivery_address,
+      pickup_address: source.pickup_address,
+      salesperson_name: source.salesperson_name,
+      bank_account_info: source.bank_account_info,
+      payment_method: source.payment_method,
+      discount_pct: source.discount_pct,
+      vat_pct: source.vat_pct,
+      shipping_fee: source.shipping_fee,
+      items: source.items.map((it) => ({
+        product_id: it.product_id,
+        sku_code: it.sku_code,
+        pack_spec: it.pack_spec,
+        unit: it.unit,
+        sets_qty: it.sets_qty,
+        qty: it.qty,
+        unit_price: it.unit_price,
+        note: it.note ?? null,
+      })),
+    });
+
+    const lineAvailability = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const cfgRes = await client.query<{ config_value: string }>(
+        `SELECT config_value FROM sys_config WHERE config_key = 'sellable_rounding_mode' LIMIT 1`,
+      );
+      const roundingMode = cfgRes.rows[0]?.config_value === "EXACT" ? "EXACT" : "FLOOR_METER";
+      const { warehouseId } = await this.resolveDefaultWarehouseAndLocation(client);
+      const pids = Array.from(new Set(cloned.items.map((i) => i.product_id)));
+      const stockRes = await client.query<{
+        id: string;
+        sku_code: string;
+        item_type: ItemType;
+        unit: string;
+        on_hand: number;
+        reserved: number;
+      }>(
+        `SELECT p.id, p.sku_code, p.item_type, p.unit,
+                COALESCE(SUM(sb.on_hand_qty), 0)::numeric AS on_hand,
+                COALESCE(SUM(sb.reserved_qty), 0)::numeric AS reserved
+         FROM products p
+         LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.warehouse_id = $2::uuid
+         WHERE p.id = ANY($1::uuid[])
+         GROUP BY p.id`,
+        [pids, warehouseId],
+      );
+      const byPid = new Map(stockRes.rows.map((r) => [String(r.id), r]));
+
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, new_values, reason
+         ) VALUES ($1,$2,$3,$4,$5,'ORDER_CLONED','orders',$6::uuid,$7::jsonb,$8)`,
+        [
+          this.tenantId,
+          actorType === "SYSADMIN" ? null : actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          cloned.id,
+          JSON.stringify({
+            order_no: cloned.order_no,
+            cloned_from_order_id: source.id,
+            cloned_from_order_no: source.order_no,
+          }),
+          `Nhân bản đơn hàng ${source.order_no} -> ${cloned.order_no} (DRAFT)`,
+        ],
+      );
+
+      return cloned.items.map((it): OrderLineAvailability => {
+        const st = byPid.get(it.product_id);
+        const onHand = Number(st?.on_hand ?? 0);
+        const reserved = Number(st?.reserved ?? 0);
+        const rawAvail = Math.max(0, roundQty(onHand - reserved));
+        const itemType = st?.item_type ?? "FABRIC";
+        return {
+          product_id: it.product_id,
+          sku_code: it.sku_code,
+          item_type: itemType,
+          unit: st?.unit ?? it.unit,
+          on_hand_qty: onHand,
+          reserved_qty: reserved,
+          available_qty: rawAvail,
+          sellable_floor_qty: calcFloorSellableQty(rawAvail, itemType, roundingMode),
+        };
+      });
+    });
+
+    return {
+      order: cloned,
+      source_order_id: source.id,
+      source_order_no: source.order_no,
+      line_availability: lineAvailability,
+    };
+  }
+
   public async updateOrder(
     actor: ActorContext,
     orderId: string,
     patch: Record<string, unknown>,
   ): Promise<OrderRecord> {
     const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const curRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM orders WHERE id = $1::uuid FOR UPDATE`,
+        [orderId],
+      );
+      const cur = curRes.rows[0];
+      if (!cur) throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn ${orderId}.`, 404);
+
+      let nextSubtotal = Number(cur.subtotal_amount ?? 0);
+      let nextDiscountPct =
+        typeof patch.discount_pct === "number" ? patch.discount_pct : Number(cur.discount_pct ?? 0);
+      let nextVatPct = typeof patch.vat_pct === "number" ? patch.vat_pct : Number(cur.vat_pct ?? 0);
+      let nextShippingFee =
+        typeof patch.shipping_fee === "number" ? patch.shipping_fee : Number(cur.shipping_fee ?? 0);
+      let nextDiscountAmt = Number(cur.discount_amount ?? 0);
+      let nextVatAmt = Number(cur.vat_amount ?? 0);
+      let nextTotal = Number(cur.total_amount ?? 0);
+
+      const rawItems = Array.isArray(patch.items) ? (patch.items as CreateOrderInput["items"]) : null;
+      if (rawItems && rawItems.length > 0) {
+        const snapItems: Array<Omit<OrderItemSnapshot, "id">> = [];
+        for (const item of rawItems) {
+          const byUuid = item.product_id && UUID_RE.test(item.product_id);
+          const pRes = await client.query<Record<string, unknown>>(
+            `SELECT id, sku_code, name, color_name, pack_spec, unit, sale_price
+             FROM products WHERE ${byUuid ? "id = $1::uuid" : "sku_code = $1"} LIMIT 1`,
+            [byUuid ? item.product_id : (item.sku_code ?? item.product_id)],
+          );
+          const prod = pRes.rows[0];
+          if (!prod) {
+            throw new InventoryError("PRODUCT_NOT_FOUND", "Không tìm thấy sản phẩm trong đơn hàng.", 404);
+          }
+          const qty = roundQty(item.qty);
+          const unitPrice = roundMoney(item.unit_price ?? Number(prod.sale_price ?? 0));
+          snapItems.push({
+            product_id: String(prod.id),
+            sku_code: String(prod.sku_code),
+            product_name: String(prod.name),
+            color_name: String(prod.color_name ?? ""),
+            pack_spec: item.pack_spec?.trim() || String(prod.pack_spec),
+            unit: item.unit?.trim() || String(prod.unit),
+            sets_qty: item.sets_qty ?? 0,
+            qty,
+            unit_price: unitPrice,
+            total_price: roundMoney(qty * unitPrice),
+            note: item.note?.trim() || null,
+          });
+        }
+
+        await client.query(`DELETE FROM order_items WHERE order_id = $1::uuid`, [orderId]);
+        for (const s of snapItems) {
+          await client.query(
+            `INSERT INTO order_items (
+               tenant_id, order_id, product_id, sku_code, product_name, color_name, pack_spec, unit, sets_qty, qty, unit_price, note
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+            [
+              this.tenantId,
+              orderId,
+              s.product_id,
+              s.sku_code,
+              s.product_name,
+              s.color_name,
+              s.pack_spec,
+              s.unit,
+              s.sets_qty,
+              s.qty,
+              s.unit_price,
+              s.note ?? null,
+            ],
+          );
+        }
+        const totals = calcOrderTotals(snapItems, nextDiscountPct, nextVatPct, nextShippingFee);
+        nextSubtotal = totals.subtotal;
+        nextDiscountAmt = totals.discountAmount;
+        nextVatAmt = totals.vatAmount;
+        nextTotal = totals.total;
+      } else if (
+        patch.discount_pct !== undefined ||
+        patch.vat_pct !== undefined ||
+        patch.shipping_fee !== undefined
+      ) {
+        const curItems = await client.query<{ qty: number; unit_price: number }>(
+          `SELECT qty, unit_price FROM order_items WHERE order_id = $1::uuid`,
+          [orderId],
+        );
+        const totals = calcOrderTotals(
+          curItems.rows.map((r) => ({ qty: Number(r.qty), unit_price: Number(r.unit_price) })),
+          nextDiscountPct,
+          nextVatPct,
+          nextShippingFee,
+        );
+        nextSubtotal = totals.subtotal;
+        nextDiscountAmt = totals.discountAmount;
+        nextVatAmt = totals.vatAmount;
+        nextTotal = totals.total;
+      }
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE orders
          SET customer_name = COALESCE($2, customer_name),
              customer_phone = COALESCE($3, customer_phone),
-             delivery_address = COALESCE($4, delivery_address),
-             order_status = COALESCE($5::inv_order_status, order_status),
-             fulfillment_status = COALESCE($6::inv_fulfillment_status, fulfillment_status),
-             payment_status = COALESCE($7::inv_payment_status, payment_status),
-             cancel_reason = COALESCE($8, cancel_reason)
+             customer_email = COALESCE($4, customer_email),
+             delivery_address = COALESCE($5, delivery_address),
+             salesperson_name = COALESCE($6, salesperson_name),
+             bank_account_info = COALESCE($7, bank_account_info),
+             payment_method = COALESCE($8, payment_method),
+             order_status = COALESCE($9::inv_order_status, order_status),
+             fulfillment_status = COALESCE($10::inv_fulfillment_status, fulfillment_status),
+             payment_status = COALESCE($11::inv_payment_status, payment_status),
+             cancel_reason = COALESCE($12, cancel_reason),
+             discount_pct = $13,
+             vat_pct = $14,
+             shipping_fee = $15,
+             subtotal_amount = $16,
+             discount_amount = $17,
+             vat_amount = $18,
+             total_amount = $19
          WHERE id = $1::uuid
          RETURNING *`,
         [
           orderId,
           patch.customer_name ?? null,
           patch.customer_phone ?? null,
+          patch.customer_email ?? null,
           patch.delivery_address ?? null,
+          patch.salesperson_name ?? null,
+          patch.bank_account_info ?? null,
+          patch.payment_method ?? null,
           patch.order_status ?? null,
           patch.fulfillment_status ?? null,
           patch.payment_status ?? null,
           patch.cancel_reason ?? null,
+          nextDiscountPct,
+          nextVatPct,
+          nextShippingFee,
+          nextSubtotal,
+          nextDiscountAmt,
+          nextVatAmt,
+          nextTotal,
         ],
       );
       if (res.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy đơn ${orderId}.`, 404);
-      return this.mapOrderRow(res.rows[0]!, []);
+      const itemsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM order_items WHERE order_id = $1::uuid`,
+        [orderId],
+      );
+      const items: OrderItemSnapshot[] = itemsRes.rows.map((it) => ({
+        id: String(it.id),
+        product_id: String(it.product_id),
+        sku_code: String(it.sku_code),
+        product_name: String(it.product_name),
+        color_name: String(it.color_name ?? ""),
+        pack_spec: String(it.pack_spec),
+        unit: String(it.unit),
+        sets_qty: Number(it.sets_qty ?? 0),
+        qty: Number(it.qty),
+        unit_price: Number(it.unit_price),
+        total_price: Number(it.total_price),
+        note: (it.note as string | null) ?? null,
+      }));
+      return this.mapOrderRow(res.rows[0]!, items);
     });
     this.cache.invalidateOnMutation({
       type: "order.updated",
       entityId: updated.id,
       entityKey: `order:${updated.id}`,
-      prefixes: ["orders", "nxt"],
+      prefixes: ["orders", "nxt", "availability"],
       version: updated.version,
       updated_at: updated.updated_at,
     });
@@ -1500,12 +2319,16 @@ export class PgBinhAnInventoryService {
         params.push(`%${filter.q.trim()}%`);
         const idx = params.length;
         clauses.push(
-          `(d.document_no ILIKE $${idx} OR COALESCE(d.supplier_code,'') ILIKE $${idx} OR COALESCE(d.supplier_name,'') ILIKE $${idx} OR COALESCE(d.ref_order_code,'') ILIKE $${idx} OR COALESCE(d.receiver_name,'') ILIKE $${idx})`,
+          `(d.document_no ILIKE $${idx} OR COALESCE(d.supplier_code,'') ILIKE $${idx} OR COALESCE(d.supplier_name,'') ILIKE $${idx} OR COALESCE(so.order_no, d.ref_order_code, '') ILIKE $${idx} OR COALESCE(d.receiver_name,'') ILIKE $${idx} OR EXISTS (SELECT 1 FROM inventory_document_items di2 JOIN products p2 ON p2.id = di2.product_id WHERE di2.document_id = d.id AND p2.sku_code ILIKE $${idx}))`,
         );
       }
 
       const docsRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM inventory_documents d WHERE ${clauses.join(" AND ")} ORDER BY d.doc_date DESC, d.created_at DESC`,
+        `SELECT d.*, COALESCE(so.order_no, d.ref_order_code) AS source_order_code
+         FROM inventory_documents d
+         LEFT JOIN orders so ON so.id = d.source_order_id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY d.doc_date DESC, d.created_at DESC`,
         params,
       );
       if (docsRes.rows.length === 0) return [];
@@ -1644,9 +2467,9 @@ export class PgBinhAnInventoryService {
   ): Promise<InventoryDocumentRecord | null> {
     const isUuid = UUID_RE.test(docId);
     const docRes = await client.query<Record<string, unknown>>(
-      `SELECT d.*, s.code AS supplier_code, s.name AS supplier_name
+      `SELECT d.*, COALESCE(so.order_no, d.ref_order_code) AS source_order_code
        FROM inventory_documents d
-       LEFT JOIN suppliers s ON s.id = d.supplier_id
+       LEFT JOIN orders so ON so.id = d.source_order_id
        WHERE ${isUuid ? "d.id = $1::uuid" : "d.document_no = $1"}
        LIMIT 1`,
       [docId],
@@ -1654,11 +2477,14 @@ export class PgBinhAnInventoryService {
     const row = docRes.rows[0];
     if (!row) return null;
     const itemsRes = await client.query<Record<string, unknown>>(
-      `SELECT i.*, p.sku_code, p.name AS product_name, p.color_name, p.pack_spec, p.unit, p.supports_odd_lot_disposal
+      `SELECT i.*, p.sku_code, p.name AS product_name, p.color_name,
+              COALESCE(i.pack_spec, p.pack_spec) AS eff_pack_spec,
+              COALESCE(i.unit, p.unit) AS eff_unit,
+              p.supports_odd_lot_disposal
        FROM inventory_document_items i
        JOIN products p ON p.id = i.product_id
        WHERE i.document_id = $1::uuid
-       ORDER BY i.created_at ASC`,
+       ORDER BY i.id ASC`,
       [row.id],
     );
     const items = itemsRes.rows.map((it) => ({
@@ -1667,8 +2493,8 @@ export class PgBinhAnInventoryService {
       sku_code: String(it.sku_code),
       product_name: String(it.product_name),
       color_name: String(it.color_name ?? ""),
-      pack_spec: String(it.pack_spec ?? ""),
-      unit: String(it.unit ?? "m"),
+      pack_spec: String(it.eff_pack_spec ?? ""),
+      unit: String(it.eff_unit ?? "m"),
       qty: Number(it.qty),
       ...(canCost && it.unit_cost !== null && it.unit_cost !== undefined
         ? { unit_cost: Number(it.unit_cost) }
@@ -1979,7 +2805,7 @@ export class PgBinhAnInventoryService {
       type: "outbound.confirmed",
       entityId: slipId,
       entityKey: `doc:${slipId}`,
-      prefixes: ["outbound", "products", "nxt", "availability", "disposals"],
+      prefixes: ["outbound", "orders", "products", "nxt", "availability", "disposals"],
       version: Date.now(),
       updated_at: new Date().toISOString(),
     });
@@ -4100,6 +4926,8 @@ export class PgBinhAnInventoryService {
       total_amount: Number(o.total_amount ?? 0),
       cancel_reason: (o.cancel_reason as string | null) ?? null,
       has_outbound: Boolean(o.has_outbound),
+      linked_outbound_id: (o.linked_outbound_id as string | null) ?? null,
+      linked_outbound_no: (o.linked_outbound_no as string | null) ?? null,
       items,
       created_by: (o.created_by as string | null) ?? null,
       version: Number(o.version ?? 1),
@@ -4118,6 +4946,8 @@ export class PgBinhAnInventoryService {
       doc_status: d.doc_status as InventoryDocumentRecord["doc_status"],
       outbound_reason: (d.outbound_reason as InventoryDocumentRecord["outbound_reason"]) ?? null,
       doc_date: d.doc_date ? formatPgDate(d.doc_date) : "",
+      source_order_id: (d.source_order_id as string | null) ?? null,
+      source_order_code: (d.source_order_code as string | null) ?? (d.ref_order_code as string | null) ?? null,
       ref_order_code: (d.ref_order_code as string | null) ?? null,
       supplier_code: (d.supplier_code as string | null) ?? null,
       supplier_name: (d.supplier_name as string | null) ?? null,
