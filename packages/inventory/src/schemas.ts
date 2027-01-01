@@ -301,6 +301,22 @@ export const RevokeUserSessionSchema = z.object({
   reason: z.string().trim().max(500).nullable().optional(),
 });
 
+export const UpdateInboundReceiptSchema = z.object({
+  doc_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  note: z.string().trim().max(1000).nullable().optional(),
+  supplier_name: z.string().trim().max(200).nullable().optional(),
+  qty: z.number().positive().optional(),
+  unit_cost: z.number().min(0).optional(),
+});
+
+export const UpdateOutboundSlipSchema = z.object({
+  doc_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  receiver_name: z.string().trim().min(1).max(150).optional(),
+  ref_order_code: z.string().trim().max(64).nullable().optional(),
+  note: z.string().trim().max(1000).nullable().optional(),
+  qty: z.number().positive().optional(),
+});
+
 export const MenuKeySchema = z.enum([
   "nxt",
   "available_stock",

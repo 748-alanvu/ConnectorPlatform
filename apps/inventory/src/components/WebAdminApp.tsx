@@ -18,7 +18,7 @@ import type {
   OddLotDisposalOverview,
   OrderRecord,
   PermissionCode,
-  PublicProduct,
+  ProductMasterDto,
   RetroactiveActionType,
   RetroactiveApprovalRequest,
   RetroactiveEntityType,
@@ -95,6 +95,31 @@ function fmtMoney(v: number | undefined | null, lang: Lang): string {
   return v.toLocaleString(lang === "vi" ? "vi-VN" : "en-US") + (lang === "vi" ? " đ" : " VND");
 }
 
+function isWithinOneMonthClient(docDateIso: string): boolean {
+  const vnMs = Date.now() + 7 * 60 * 60 * 1000;
+  const todayIso = new Date(vnMs).toISOString().slice(0, 10);
+  const [yStr, mStr, dStr] = todayIso.split("-");
+  let ty = Number(yStr);
+  let tm = Number(mStr) - 1;
+  if (tm < 1) {
+    tm = 12;
+    ty -= 1;
+  }
+  const maxDay = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+  const cutoff = `${String(ty).padStart(4, "0")}-${String(tm).padStart(2, "0")}-${String(Math.min(Number(dStr), maxDay)).padStart(2, "0")}`;
+  return docDateIso >= cutoff;
+}
+
+function formatDocStatusBadge(status: InventoryDocumentRecord["doc_status"]): {
+  label: string;
+  cls: string;
+} {
+  if (status === "CONFIRMED") return { label: "Đã xác nhận (CONFIRMED)", cls: "badge-emerald" };
+  if (status === "PENDING") return { label: "Chờ duyệt (PENDING)", cls: "badge-amber" };
+  if (status === "CANCELLED") return { label: "Đã hủy (CANCELLED)", cls: "badge-rose" };
+  return { label: status === "DRAFT" ? "Nháp (DRAFT)" : "Mới / Nháp (NEW)", cls: "badge-sky" };
+}
+
 function useDebouncedValue<T>(value: T, delayMs = 250): T {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
@@ -137,7 +162,7 @@ export function WebAdminApp({
 
   // Data states
   const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
-  const [products, setProducts] = useState<PublicProduct[]>([]);
+  const [products, setProducts] = useState<ProductMasterDto[]>([]);
   const [availableStockPage, setAvailableStockPage] = useState<AvailableStockPage | null>(null);
   const [availableStockLoading, setAvailableStockLoading] = useState(false);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -226,23 +251,37 @@ export function WebAdminApp({
   });
 
   const [showProductModal, setShowProductModal] = useState(false);
-  const [editingProduct, setEditingProduct] = useState<PublicProduct | null>(null);
+  const [editingProduct, setEditingProduct] = useState<ProductMasterDto | null>(null);
   const [productForm, setProductForm] = useState({
     sku_code: "",
     width_cm: "320",
-    raw_spec_label: "",
     name: "",
     item_type: "FABRIC" as "FABRIC" | "ACCESSORY" | "SERVICE",
     pack_spec: "Cây 50m",
     unit: "m",
     conversion_factor: "1",
-    location_code: "",
     description: "",
     status: "ACTIVE" as "ACTIVE" | "ARCHIVED",
     default_cost: 95000,
     sale_price: 130000,
     on_hand_qty: 0,
   });
+
+  // FR-GRN & FR-GIN Detail & Edit modals
+  const [detailDoc, setDetailDoc] = useState<{
+    kind: "INBOUND" | "OUTBOUND";
+    doc: InventoryDocumentRecord;
+  } | null>(null);
+  const [editingDoc, setEditingDoc] = useState<{
+    kind: "INBOUND" | "OUTBOUND";
+    doc: InventoryDocumentRecord;
+    doc_date: string;
+    receiver_name: string;
+    ref_order_code: string;
+    note: string;
+    qty: string;
+    unit_cost: string;
+  } | null>(null);
 
   const [showInboundModal, setShowInboundModal] = useState(false);
   const [inboundForm, setInboundForm] = useState({
@@ -381,7 +420,7 @@ export function WebAdminApp({
             qs.set("include_archived", "true");
             if (productFilter.q) qs.set("q", productFilter.q);
             if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
-            setProducts(await apiFetch<PublicProduct[]>(`/api/inventory/products?${qs.toString()}`));
+            setProducts(await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`));
           } else {
             setProducts([]);
           }
@@ -692,13 +731,11 @@ export function WebAdminApp({
     setProductForm({
       sku_code: "",
       width_cm: "320",
-      raw_spec_label: "",
       name: "",
       item_type: "FABRIC",
       pack_spec: "Cây 50m",
       unit: "m",
       conversion_factor: "1",
-      location_code: "",
       description: "",
       status: "ACTIVE",
       default_cost: 95000,
@@ -708,18 +745,16 @@ export function WebAdminApp({
     setShowProductModal(true);
   };
 
-  const openEditProductModal = (prod: PublicProduct) => {
+  const openEditProductModal = (prod: ProductMasterDto) => {
     setEditingProduct(prod);
     setProductForm({
       sku_code: prod.sku_code,
       width_cm: prod.width_cm !== null && prod.width_cm !== undefined ? String(prod.width_cm) : "",
-      raw_spec_label: prod.raw_spec_label ?? "",
       name: prod.name,
       item_type: prod.item_type,
       pack_spec: prod.pack_spec,
       unit: prod.unit,
       conversion_factor: String(prod.conversion_factor ?? prod.unit_conversions?.[0]?.factor ?? 1),
-      location_code: prod.location_code ?? "",
       description: prod.description ?? "",
       status: prod.status,
       default_cost: prod.default_cost ?? 0,
@@ -737,8 +772,6 @@ export function WebAdminApp({
           name: productForm.name,
           item_type: productForm.item_type,
           width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
-          raw_spec_label: productForm.raw_spec_label || null,
-          location_code: productForm.location_code || null,
           description: productForm.description,
           status: productForm.status,
           expected_version: editingProduct.version,
@@ -762,13 +795,11 @@ export function WebAdminApp({
           body: JSON.stringify({
             sku_code: productForm.sku_code,
             width_cm: productForm.item_type === "FABRIC" && productForm.width_cm ? Number(productForm.width_cm) : null,
-            raw_spec_label: productForm.raw_spec_label || null,
             name: productForm.name,
             item_type: productForm.item_type,
             pack_spec: productForm.pack_spec,
             unit: productForm.unit,
             conversion_factor: Number(productForm.conversion_factor || 1),
-            location_code: productForm.location_code || null,
             description: productForm.description,
             default_cost: Number(productForm.default_cost || 0),
             sale_price: Number(productForm.sale_price || 0),
@@ -784,7 +815,7 @@ export function WebAdminApp({
     }
   };
 
-  const handleToggleProductStatus = async (prod: PublicProduct) => {
+  const handleToggleProductStatus = async (prod: ProductMasterDto) => {
     const nextStatus = prod.status === "ACTIVE" ? "ARCHIVED" : "ACTIVE";
     try {
       await apiFetch(`/api/inventory/products/${prod.id}`, {
@@ -802,7 +833,7 @@ export function WebAdminApp({
     }
   };
 
-  const handleDeleteProduct = async (prod: PublicProduct) => {
+  const handleDeleteProduct = async (prod: ProductMasterDto) => {
     if ((prod.tx_count ?? 0) > 0) {
       showToast(FR_PROD_DELETE_LOCKED_MESSAGE);
       return;
@@ -814,6 +845,129 @@ export function WebAdminApp({
     } catch (err) {
       showToast(err instanceof Error ? err.message : FR_PROD_DELETE_LOCKED_MESSAGE);
     }
+  };
+
+  const handleExportAvailableStockCsv = async () => {
+    const qs = new URLSearchParams();
+    if (debouncedAvailQ.trim()) qs.set("q", debouncedAvailQ.trim());
+    if (availFilter.item_type) qs.set("item_type", availFilter.item_type);
+    if (availFilter.location_code) qs.set("location_code", availFilter.location_code);
+    if (availFilter.stock_status && availFilter.stock_status !== "ALL") {
+      qs.set("stock_status", availFilter.stock_status);
+    }
+    const exportHeaders: Record<string, string> = { "x-inventory-role": role };
+    if (isPreviewHeadersEnabled) {
+      exportHeaders["x-inventory-preview-mode"] = "1";
+    }
+    const res = await fetch(`/api/inventory/available-stock/export.csv?${qs.toString()}`, {
+      cache: "no-store",
+      headers: exportHeaders,
+    });
+    if (!res.ok) {
+      showToast("Không thể xuất dữ liệu tồn khả dụng.");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ton_kha_dung_kho_xuong_binh_an.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Đã xuất dữ liệu Tồn khả dụng (CSV kèm dòng TỔNG CỘNG).");
+  };
+
+  const openDocDetail = async (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
+    setDetailDoc({ kind, doc });
+    try {
+      const fresh = await apiFetch<InventoryDocumentRecord>(
+        `/api/inventory/${kind === "INBOUND" ? "inbound" : "outbound"}/${doc.id}`,
+      );
+      setDetailDoc({ kind, doc: fresh });
+    } catch {
+      // Keep list row snapshot if detail reload fails
+    }
+  };
+
+  const openDocEditModal = (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
+    setEditingDoc({
+      kind,
+      doc,
+      doc_date: doc.doc_date,
+      receiver_name: doc.receiver_name ?? "",
+      ref_order_code: doc.ref_order_code ?? "",
+      note: doc.note ?? "",
+      qty: doc.items[0] ? String(doc.items[0].qty) : "",
+      unit_cost: doc.items[0]?.unit_cost !== undefined ? String(doc.items[0].unit_cost) : "",
+    });
+  };
+
+  const handleSaveDocEdit = async () => {
+    if (!editingDoc) return;
+    try {
+      const endpoint =
+        editingDoc.kind === "INBOUND"
+          ? `/api/inventory/inbound/${editingDoc.doc.id}`
+          : `/api/inventory/outbound/${editingDoc.doc.id}`;
+      const payload: Record<string, unknown> = {
+        doc_date: editingDoc.doc_date,
+        note: editingDoc.note,
+      };
+      if (editingDoc.qty.trim()) {
+        payload.qty = Number(editingDoc.qty);
+      }
+      if (editingDoc.kind === "INBOUND") {
+        if (editingDoc.unit_cost.trim() && canSeeCost) {
+          payload.unit_cost = Number(editingDoc.unit_cost);
+        }
+      } else {
+        if (editingDoc.receiver_name.trim()) payload.receiver_name = editingDoc.receiver_name.trim();
+        payload.ref_order_code = editingDoc.ref_order_code.trim() || null;
+      }
+      const updated = await apiFetch<InventoryDocumentRecord>(endpoint, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setEditingDoc(null);
+      if (detailDoc && detailDoc.doc.id === updated.id) {
+        setDetailDoc({ kind: editingDoc.kind, doc: updated });
+      }
+      showToast(`Đã cập nhật phiếu ${updated.document_no}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể cập nhật phiếu.");
+    }
+  };
+
+  const handleDeleteDoc = async (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
+    try {
+      const endpoint =
+        kind === "INBOUND"
+          ? `/api/inventory/inbound/${doc.id}`
+          : `/api/inventory/outbound/${doc.id}`;
+      await apiFetch(endpoint, { method: "DELETE" });
+      if (detailDoc?.doc.id === doc.id) {
+        setDetailDoc(null);
+      }
+      showToast(`Đã xóa phiếu ${doc.document_no}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể xóa phiếu.");
+    }
+  };
+
+  const openRetroactiveForDoc = (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
+    setDetailDoc(null);
+    setRetroForm((f) => ({
+      ...f,
+      entity_type: kind,
+      entity_id: doc.document_no,
+      action_type: "EDIT",
+      new_qty: doc.items[0] ? String(doc.items[0].qty) : "",
+      new_unit_cost: doc.items[0]?.unit_cost !== undefined ? String(doc.items[0].unit_cost) : "",
+    }));
+    setSection("eod");
+    showToast(`Đã mở biểu mẫu duyệt hồi tố (<= 1 tháng) cho ${doc.document_no}.`);
   };
 
   const handleCreateInbound = async () => {
@@ -1353,6 +1507,13 @@ export function WebAdminApp({
                   <button className="btn btn-outline" onClick={() => void loadAvailableStock()}>
                     Làm mới
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleExportAvailableStockCsv()}
+                  >
+                    Xuất dữ liệu
+                  </button>
                 </div>
               </div>
 
@@ -1515,6 +1676,35 @@ export function WebAdminApp({
                         ))
                       )}
                     </tbody>
+                    {availableStockPage && availableStockPage.items.length > 0 && (
+                      <tfoot>
+                        <tr style={{ background: "#EEF2F7", fontWeight: 800, borderTop: "2px solid var(--border-strong)" }}>
+                          <td colSpan={7} style={{ color: "var(--navy)" }}>
+                            TỔNG CỘNG ({availableStockPage.total} sản phẩm theo bộ lọc)
+                          </td>
+                          <td className="num tabular">{availableStockPage.totals.on_hand_qty}</td>
+                          <td className="num tabular" style={{ color: "#b45309" }}>
+                            {availableStockPage.totals.reserved_qty}
+                          </td>
+                          <td className="num tabular" style={{ color: "#047857" }}>
+                            {availableStockPage.totals.available_qty}
+                          </td>
+                          <td className="num tabular">
+                            {availableStockPage.can_view_cost &&
+                            typeof availableStockPage.totals.available_value === "number" ? (
+                              <span title="Tổng giá trị tồn khả dụng (SUM)">
+                                {fmtMoney(availableStockPage.totals.available_value, lang)}
+                              </span>
+                            ) : (
+                              <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5, fontWeight: 400 }}>
+                                Ẩn theo vai trò
+                              </span>
+                            )}
+                          </td>
+                          <td className="num">—</td>
+                        </tr>
+                      </tfoot>
+                    )}
                   </table>
                 </div>
 
@@ -1899,7 +2089,7 @@ export function WebAdminApp({
 
               <div className="card">
                 <div className="filter-grid">
-                  <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm Mã SP, tên, tem gốc, vị trí..." />
+                  <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm Mã SP, tên sản phẩm..." />
                   <select className="select" value={productFilter.itemType} onChange={(e) => setProductFilter((f) => ({ ...f, itemType: e.target.value }))}>
                     <option value="">Loại sản phẩm: Tất cả</option>
                     <option value="FABRIC">Vải (FABRIC)</option>
@@ -1927,10 +2117,8 @@ export function WebAdminApp({
                         <th>Tên sản phẩm</th>
                         <th>Loại</th>
                         <th>Khổ (cm)</th>
-                        <th>Tem gốc</th>
                         <th>Quy cách / ĐVT</th>
                         <th className="num">Hệ số</th>
-                        <th>Vị trí kho mặc định</th>
                         <th>Trạng thái</th>
                         <th className="num">Thao tác</th>
                       </tr>
@@ -1956,10 +2144,8 @@ export function WebAdminApp({
                               </td>
                               <td><span className="badge">{p.item_type}</span></td>
                               <td className="tabular">{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
-                              <td style={{ fontFamily: "monospace", fontSize: 12 }}>{p.raw_spec_label ?? "—"}</td>
                               <td>{p.pack_spec} / {p.unit}</td>
                               <td className="num tabular">{factor}</td>
-                              <td><span className="badge badge-sky">{p.location_code ?? "DEFAULT"}</span></td>
                               <td>
                                 <span className={`badge ${p.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`}>
                                   {p.status === "ACTIVE" ? "Đang kinh doanh" : "Ngừng kinh doanh"}
@@ -2017,7 +2203,7 @@ export function WebAdminApp({
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
                 <div style={{ fontSize: 13, color: "#4B5563" }}>
-                  Loại: <strong>{selectedProduct.item_type}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "N/A"}</strong> • Tem gốc: <code>{selectedProduct.raw_spec_label ?? "—"}</code> • Vị trí kho: <code>{selectedProduct.location_code ?? "DEFAULT"}</code>
+                  Loại: <strong>{selectedProduct.item_type}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "N/A"}</strong> • Quy cách: <strong>{selectedProduct.pack_spec}</strong> • ĐVT: <strong>{selectedProduct.unit}</strong> • Hệ số: <strong>{selectedProduct.conversion_factor ?? 1}</strong>
                 </div>
                 <div className="kpi-grid">
                   <div className="kpi-card">
@@ -2075,26 +2261,95 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {inboundList.map((doc) => (
-                        <tr key={doc.id}>
-                          <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
-                          <td><span className="badge">{doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"}</span></td>
-                          <td>{doc.supplier_name ?? doc.supplier_code ?? "—"}</td>
-                          <td>{doc.doc_date}</td>
-                          <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
-                          <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
-                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            {doc.doc_status !== "CONFIRMED" && perms.has("inbound.confirm") && (
-                              <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmInbound(doc.id)}>Xác nhận nhập</button>
-                            )}
-                            {perms.has("inbound.slip_export") && (
-                              <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
-                                In / Zalo
+                      {inboundList.map((doc) => {
+                        const badge = formatDocStatusBadge(doc.doc_status);
+                        const isDraft = doc.doc_status === "NEW" || doc.doc_status === "DRAFT";
+                        const isPending = doc.doc_status === "PENDING";
+                        const isConfirmed = doc.doc_status === "CONFIRMED";
+                        const isCancelled = doc.doc_status === "CANCELLED";
+                        const canEditOrDelete =
+                          (isDraft && (perms.has("inbound.create") || perms.has("inbound.cancel_approve"))) ||
+                          (isPending && perms.has("inbound.cancel_approve"));
+                        const within1Month = isWithinOneMonthClient(doc.doc_date);
+                        const lockHint = isCancelled
+                          ? "Chứng từ đã hủy (CANCELLED) chỉ được xem chi tiết."
+                          : isConfirmed
+                            ? within1Month
+                              ? "Phiếu đã xác nhận không thể sửa/xóa trực tiếp — hãy gửi yêu cầu hồi tố (<= 1 tháng)."
+                              : "Chứng từ đã quá 1 tháng — bị khóa sửa/hủy hồi tố."
+                            : isPending
+                              ? "Phiếu chờ duyệt yêu cầu quyền inbound.cancel_approve."
+                              : "Thiếu quyền thao tác phiếu nhập.";
+                        return (
+                          <tr key={doc.id}>
+                            <td style={{ fontWeight: 700, fontFamily: "monospace" }}>
+                              <button className="code-link" onClick={() => void openDocDetail("INBOUND", doc)}>
+                                {doc.document_no}
                               </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                            </td>
+                            <td><span className="badge">{doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"}</span></td>
+                            <td>{doc.supplier_name ?? doc.supplier_code ?? "—"}</td>
+                            <td className="tabular">{doc.doc_date}</td>
+                            <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
+                            <td><span className={`badge ${badge.cls}`}>{badge.label}</span></td>
+                            <td className="num">
+                              <div style={{ display: "inline-flex", justifyContent: "flex-end", gap: 6, flexWrap: "nowrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-sm"
+                                  onClick={() => void openDocDetail("INBOUND", doc)}
+                                >
+                                  Xem chi tiết
+                                </button>
+                                {(isDraft || isPending) && perms.has("inbound.confirm") && (
+                                  <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmInbound(doc.id)}>
+                                    Xác nhận nhập
+                                  </button>
+                                )}
+                                {canEditOrDelete && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline btn-sm"
+                                      onClick={() => openDocEditModal("INBOUND", doc)}
+                                    >
+                                      Sửa
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger-outline btn-sm"
+                                      onClick={() => void handleDeleteDoc("INBOUND", doc)}
+                                    >
+                                      Xóa
+                                    </button>
+                                  </>
+                                )}
+                                {isConfirmed && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-outline btn-sm"
+                                    disabled={!within1Month}
+                                    title={lockHint}
+                                    onClick={() => openRetroactiveForDoc("INBOUND", doc)}
+                                  >
+                                    Sửa/Hủy hồi tố
+                                  </button>
+                                )}
+                                {!canEditOrDelete && !isConfirmed && (
+                                  <button type="button" className="btn btn-outline btn-sm" disabled title={lockHint}>
+                                    Sửa
+                                  </button>
+                                )}
+                                {perms.has("inbound.slip_export") && (
+                                  <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
+                                    In / Zalo
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2438,9 +2693,31 @@ export function WebAdminApp({
                     <tbody>
                       {outboundList.map((doc) => {
                         const isDisp = Boolean(doc.is_disposal) || doc.outbound_reason === "DISPOSAL";
+                        const badge = formatDocStatusBadge(doc.doc_status);
+                        const isDraft = doc.doc_status === "NEW" || doc.doc_status === "DRAFT";
+                        const isPending = doc.doc_status === "PENDING";
+                        const isConfirmed = doc.doc_status === "CONFIRMED";
+                        const isCancelled = doc.doc_status === "CANCELLED";
+                        const canEditOrDelete =
+                          (isDraft && (perms.has("outbound.create") || perms.has("outbound.cancel_approve"))) ||
+                          (isPending && perms.has("outbound.cancel_approve"));
+                        const within1Month = isWithinOneMonthClient(doc.doc_date);
+                        const lockHint = isCancelled
+                          ? "Chứng từ đã hủy (CANCELLED) chỉ được xem chi tiết."
+                          : isConfirmed
+                            ? within1Month
+                              ? "Phiếu đã xác nhận không thể sửa/xóa trực tiếp — hãy gửi yêu cầu hồi tố (<= 1 tháng)."
+                              : "Chứng từ đã quá 1 tháng — bị khóa sửa/hủy hồi tố."
+                            : isPending
+                              ? "Phiếu chờ duyệt yêu cầu quyền outbound.cancel_approve."
+                              : "Thiếu quyền thao tác phiếu xuất.";
                         return (
                           <tr key={doc.id}>
-                            <td style={{ fontWeight: 700, fontFamily: "monospace" }}>{doc.document_no}</td>
+                            <td style={{ fontWeight: 700, fontFamily: "monospace" }}>
+                              <button className="code-link" onClick={() => void openDocDetail("OUTBOUND", doc)}>
+                                {doc.document_no}
+                              </button>
+                            </td>
                             <td>
                               <span className={`badge ${isDisp ? "badge-rose" : ""}`}>
                                 {isDisp ? "XUẤT HỦY (IS_DISPOSAL)" : (doc.outbound_reason ?? "SALE")}
@@ -2450,18 +2727,61 @@ export function WebAdminApp({
                             <td>{doc.receiver_name ?? "—"}</td>
                             <td className="tabular">{doc.doc_date}</td>
                             <td className="tabular">{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
-                            <td><span className={`badge ${doc.doc_status === "CONFIRMED" ? "badge-emerald" : doc.doc_status === "PENDING" ? "badge-amber" : "badge-sky"}`}>{doc.doc_status}</span></td>
-                            <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                              {doc.doc_status !== "CONFIRMED" && perms.has("outbound.confirm") && (
-                                <button className="btn btn-primary btn-sm" onClick={() => openConfirmOutboundFlow(doc)}>
-                                  {isDisp ? "Xác nhận hủy (B2)" : "Xác nhận xuất"}
+                            <td><span className={`badge ${badge.cls}`}>{badge.label}</span></td>
+                            <td className="num">
+                              <div style={{ display: "inline-flex", justifyContent: "flex-end", gap: 6, flexWrap: "nowrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-sm"
+                                  onClick={() => void openDocDetail("OUTBOUND", doc)}
+                                >
+                                  Xem chi tiết
                                 </button>
-                              )}
-                              {perms.has("outbound.slip_export") && (
-                                <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
-                                  In / Zalo
-                                </button>
-                              )}
+                                {(isDraft || isPending) && perms.has("outbound.confirm") && (
+                                  <button className="btn btn-primary btn-sm" onClick={() => openConfirmOutboundFlow(doc)}>
+                                    {isDisp ? "Xác nhận hủy (B2)" : "Xác nhận xuất"}
+                                  </button>
+                                )}
+                                {canEditOrDelete && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-outline btn-sm"
+                                      onClick={() => openDocEditModal("OUTBOUND", doc)}
+                                    >
+                                      Sửa
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger-outline btn-sm"
+                                      onClick={() => void handleDeleteDoc("OUTBOUND", doc)}
+                                    >
+                                      Xóa
+                                    </button>
+                                  </>
+                                )}
+                                {isConfirmed && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-outline btn-sm"
+                                    disabled={!within1Month}
+                                    title={lockHint}
+                                    onClick={() => openRetroactiveForDoc("OUTBOUND", doc)}
+                                  >
+                                    Sửa/Hủy hồi tố
+                                  </button>
+                                )}
+                                {!canEditOrDelete && !isConfirmed && (
+                                  <button type="button" className="btn btn-outline btn-sm" disabled title={lockHint}>
+                                    Sửa
+                                  </button>
+                                )}
+                                {perms.has("outbound.slip_export") && (
+                                  <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
+                                    In / Zalo
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -3093,7 +3413,7 @@ export function WebAdminApp({
                     lineHeight: 1.5,
                   }}
                 >
-                  <strong>Khóa chỉnh sửa định lượng:</strong> {FR_PROD_EDIT_LOCKED_MESSAGE} Bạn vẫn có thể cập nhật tên sản phẩm, tem gốc, vị trí kho mặc định, ghi chú và trạng thái kinh doanh.
+                  <strong>Khóa chỉnh sửa định lượng:</strong> {FR_PROD_EDIT_LOCKED_MESSAGE} Bạn vẫn có thể cập nhật tên sản phẩm, ghi chú và trạng thái kinh doanh.
                 </div>
               )}
               <div className="filter-grid">
@@ -3128,30 +3448,12 @@ export function WebAdminApp({
                     placeholder="280 hoặc 320"
                   />
                 </div>
-                <div>
-                  <label style={{ fontSize: 11.5 }}>Tem gốc (raw_spec_label)</label>
-                  <input
-                    className="input"
-                    value={productForm.raw_spec_label}
-                    onChange={(e) => setProductForm((f) => ({ ...f, raw_spec_label: e.target.value }))}
-                    placeholder="BA02-12-320+-5cm"
-                  />
-                </div>
                 <div style={{ gridColumn: "1 / -1" }}>
                   <label style={{ fontSize: 11.5 }}>Tên sản phẩm</label>
                   <input
                     className="input"
                     value={productForm.name}
                     onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11.5 }}>Vị trí kho mặc định</label>
-                  <input
-                    className="input"
-                    value={productForm.location_code}
-                    onChange={(e) => setProductForm((f) => ({ ...f, location_code: e.target.value }))}
-                    placeholder="BA02-12-320-5"
                   />
                 </div>
                 <div>
@@ -3239,6 +3541,250 @@ export function WebAdminApp({
           </div>
         );
       })()}
+
+      {/* FR-GRN & FR-GIN DETAIL MODAL */}
+      {detailDoc && (() => {
+        const { kind, doc } = detailDoc;
+        const badge = formatDocStatusBadge(doc.doc_status);
+        const isDraft = doc.doc_status === "NEW" || doc.doc_status === "DRAFT";
+        const isPending = doc.doc_status === "PENDING";
+        const isConfirmed = doc.doc_status === "CONFIRMED";
+        const isCancelled = doc.doc_status === "CANCELLED";
+        const createPerm: PermissionCode = kind === "INBOUND" ? "inbound.create" : "outbound.create";
+        const approvePerm: PermissionCode = kind === "INBOUND" ? "inbound.cancel_approve" : "outbound.cancel_approve";
+        const canEditOrDelete =
+          (isDraft && (perms.has(createPerm) || perms.has(approvePerm))) ||
+          (isPending && perms.has(approvePerm));
+        const within1Month = isWithinOneMonthClient(doc.doc_date);
+        return (
+          <div className="modal-backdrop">
+            <div className="modal-box" style={{ maxWidth: 760, display: "flex", flexDirection: "column", gap: 14 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    {kind === "INBOUND" ? "Chi tiết Phiếu nhập hàng" : "Chi tiết Phiếu xuất hàng"} —{" "}
+                    <span style={{ fontFamily: "monospace", color: "var(--navy)" }}>{doc.document_no}</span>
+                  </h3>
+                  <div style={{ marginTop: 4, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <span className={`badge ${badge.cls}`}>{badge.label}</span>
+                    <span style={{ fontSize: 12, color: "#4B5563" }}>
+                      Ngày chứng từ: <strong className="tabular">{doc.doc_date}</strong> · Phiên bản: <code>v{doc.version}</code>
+                    </span>
+                  </div>
+                </div>
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => setDetailDoc(null)}>
+                  Đóng
+                </button>
+              </div>
+
+              <div
+                style={{
+                  background: "#F8FAFC",
+                  border: "1px solid var(--border)",
+                  borderRadius: 10,
+                  padding: 12,
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                  gap: 8,
+                  fontSize: 12.5,
+                }}
+              >
+                {kind === "INBOUND" ? (
+                  <>
+                    <div><strong>Loại nhập:</strong> {doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"}</div>
+                    <div><strong>Nhà cung cấp:</strong> {doc.supplier_name ?? doc.supplier_code ?? "—"}</div>
+                  </>
+                ) : (
+                  <>
+                    <div><strong>Lý do xuất:</strong> {doc.is_disposal ? "XUẤT HỦY (IS_DISPOSAL)" : (doc.outbound_reason ?? "SALE")}</div>
+                    <div><strong>Người nhận:</strong> {doc.receiver_name ?? "—"}</div>
+                    <div><strong>Đơn tham chiếu:</strong> {doc.ref_order_code ?? "—"}</div>
+                  </>
+                )}
+                <div style={{ gridColumn: "1 / -1" }}><strong>Ghi chú:</strong> {doc.note || "—"}</div>
+              </div>
+
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Mã SP</th>
+                      <th>Tên sản phẩm</th>
+                      <th className="num">Số lượng</th>
+                      <th>ĐVT</th>
+                      {canSeeCost && <th className="num">Đơn giá</th>}
+                      {canSeeCost && <th className="num">Thành tiền</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {doc.items.map((it) => (
+                      <tr key={it.id}>
+                        <td style={{ fontFamily: "monospace", fontWeight: 700 }}>{it.sku_code}</td>
+                        <td>{it.product_name}</td>
+                        <td className="num tabular" style={{ fontWeight: 700 }}>{it.qty}</td>
+                        <td>{it.unit}</td>
+                        {canSeeCost && (
+                          <td className="num tabular">
+                            {typeof it.unit_cost === "number" ? fmtMoney(it.unit_cost, lang) : "—"}
+                          </td>
+                        )}
+                        {canSeeCost && (
+                          <td className="num tabular" style={{ fontWeight: 700 }}>
+                            {typeof it.unit_cost === "number" ? fmtMoney(it.qty * it.unit_cost, lang) : "—"}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {isConfirmed && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: within1Month ? "#fffbeb" : "#fff1f2",
+                    border: `1px solid ${within1Month ? "#fcd34d" : "#fecdd3"}`,
+                    color: within1Month ? "#92400e" : "#be123c",
+                    fontSize: 12.5,
+                  }}
+                >
+                  {within1Month
+                    ? "Phiếu đã xác nhận (CONFIRMED) không thể sửa/xóa trực tiếp. Trong hạn <= 1 tháng, bạn có thể gửi yêu cầu sửa/hủy hồi tố để phê duyệt và ghi audit log."
+                    : "Chứng từ đã xác nhận quá 1 tháng — bị khóa cứng sửa/hủy hồi tố theo chính sách kế toán kho."}
+                </div>
+              )}
+              {isCancelled && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: "#F8FAFC",
+                    border: "1px solid var(--border)",
+                    color: "#4B5563",
+                    fontSize: 12.5,
+                  }}
+                >
+                  Chứng từ đã hủy (CANCELLED) chỉ được phép xem chi tiết để bảo toàn dấu vết kiểm toán.
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                {canEditOrDelete && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => openDocEditModal(kind, doc)}
+                    >
+                      Sửa phiếu
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger-outline"
+                      onClick={() => void handleDeleteDoc(kind, doc)}
+                    >
+                      Xóa phiếu
+                    </button>
+                  </>
+                )}
+                {isConfirmed && within1Month && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => openRetroactiveForDoc(kind, doc)}
+                  >
+                    Gửi yêu cầu sửa/hủy hồi tố (≤ 1 tháng)
+                  </button>
+                )}
+                <button type="button" className="btn btn-outline" onClick={() => setDetailDoc(null)}>
+                  Đóng
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* FR-GRN & FR-GIN EDIT MODAL (DRAFT/NEW or PENDING with *_cancel_approve) */}
+      {editingDoc && (
+        <div className="modal-backdrop">
+          <div className="modal-box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>
+              Chỉnh sửa {editingDoc.kind === "INBOUND" ? "Phiếu nhập" : "Phiếu xuất"} — {editingDoc.doc.document_no}
+            </h3>
+            <div className="filter-grid">
+              <div>
+                <label style={{ fontSize: 11.5 }}>Ngày chứng từ</label>
+                <input
+                  type="date"
+                  className="input"
+                  value={editingDoc.doc_date}
+                  onChange={(e) => setEditingDoc((d) => (d ? { ...d, doc_date: e.target.value } : d))}
+                />
+              </div>
+              {editingDoc.kind === "OUTBOUND" && (
+                <>
+                  <div>
+                    <label style={{ fontSize: 11.5 }}>Người nhận</label>
+                    <input
+                      className="input"
+                      value={editingDoc.receiver_name}
+                      onChange={(e) => setEditingDoc((d) => (d ? { ...d, receiver_name: e.target.value } : d))}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11.5 }}>Đơn tham chiếu</label>
+                    <input
+                      className="input"
+                      value={editingDoc.ref_order_code}
+                      onChange={(e) => setEditingDoc((d) => (d ? { ...d, ref_order_code: e.target.value } : d))}
+                    />
+                  </div>
+                </>
+              )}
+              <div>
+                <label style={{ fontSize: 11.5 }}>Số lượng dòng chính</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  className="input"
+                  value={editingDoc.qty}
+                  onChange={(e) => setEditingDoc((d) => (d ? { ...d, qty: e.target.value } : d))}
+                />
+              </div>
+              {editingDoc.kind === "INBOUND" && canSeeCost && (
+                <div>
+                  <label style={{ fontSize: 11.5 }}>Đơn giá nhập</label>
+                  <input
+                    type="number"
+                    className="input"
+                    value={editingDoc.unit_cost}
+                    onChange={(e) => setEditingDoc((d) => (d ? { ...d, unit_cost: e.target.value } : d))}
+                  />
+                </div>
+              )}
+              <div style={{ gridColumn: "1 / -1" }}>
+                <label style={{ fontSize: 11.5 }}>Ghi chú</label>
+                <input
+                  className="input"
+                  value={editingDoc.note}
+                  onChange={(e) => setEditingDoc((d) => (d ? { ...d, note: e.target.value } : d))}
+                />
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn btn-outline" onClick={() => setEditingDoc(null)}>
+                Hủy
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void handleSaveDocEdit()}>
+                Lưu thay đổi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* CREATE INBOUND MODAL */}
       {showInboundModal && (

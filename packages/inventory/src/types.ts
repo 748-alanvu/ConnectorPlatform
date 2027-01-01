@@ -40,7 +40,7 @@ export type PermissionCode =
 
 export type ItemType = "FABRIC" | "ACCESSORY" | "SERVICE";
 export type ProductStatus = "ACTIVE" | "ARCHIVED";
-export type DocStatus = "NEW" | "PENDING" | "CONFIRMED" | "CANCELLED";
+export type DocStatus = "DRAFT" | "NEW" | "PENDING" | "CONFIRMED" | "CANCELLED";
 export type DocType =
   | "INBOUND"
   | "OUTBOUND"
@@ -216,6 +216,15 @@ export type PublicProduct = Omit<Product, "default_cost" | "avg_cost_price"> & {
   tx_count?: number;
 };
 
+/**
+ * FR-PROD Master Data DTO for Products endpoints/UI:
+ * intentionally omits `raw_spec_label` (Tem gốc), `location_code`, and `default_location_id` (Vị trí kho).
+ */
+export type ProductMasterDto = Omit<
+  PublicProduct,
+  "raw_spec_label" | "location_code" | "default_location_id"
+>;
+
 export type AvailableStockStatusFilter =
   | "ALL"
   | "IN_STOCK"
@@ -250,6 +259,13 @@ export interface AvailableStockRow {
   default_cost?: number;
 }
 
+export interface AvailableStockTotals {
+  on_hand_qty: number;
+  reserved_qty: number;
+  available_qty: number;
+  available_value?: number;
+}
+
 export interface AvailableStockPage {
   items: AvailableStockRow[];
   total: number;
@@ -258,6 +274,7 @@ export interface AvailableStockPage {
   total_pages: number;
   locations: string[];
   can_view_cost: boolean;
+  totals: AvailableStockTotals;
 }
 
 export type MenuKey =

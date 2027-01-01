@@ -14,7 +14,7 @@ import {
   roundMoney,
   roundQty,
 } from "./costing.js";
-import { RBAC_PERMISSIONS, type RoleDefinition } from "./rbac.js";
+import { assertGrnGinMutationGuard, RBAC_PERMISSIONS, type RoleDefinition } from "./rbac.js";
 import {
   dispatchRetroactiveApprovalEmail,
   EOD_JOB_SCHEDULE,
@@ -628,7 +628,11 @@ export class PgBinhAnInventoryService {
            base.on_hand_qty,
            base.reserved_qty,
            base.available_qty,
-           COUNT(*) OVER()::int AS total_count
+           COUNT(*) OVER()::int AS total_count,
+           COALESCE(SUM(base.on_hand_qty) OVER(), 0) AS sum_on_hand_qty,
+           COALESCE(SUM(base.reserved_qty) OVER(), 0) AS sum_reserved_qty,
+           COALESCE(SUM(base.available_qty) OVER(), 0) AS sum_available_qty
+           ${canCost ? ", COALESCE(SUM(base.available_qty * base.default_cost) OVER(), 0) AS sum_available_value" : ""}
          FROM base
          ${whereSql}
          ORDER BY base.sku_code ASC, COALESCE(base.width_cm, 0) ASC
@@ -637,8 +641,21 @@ export class PgBinhAnInventoryService {
       );
 
       let total = res.rows.length > 0 ? Number(res.rows[0]!.total_count ?? 0) : 0;
+      let sumOnHand = res.rows.length > 0 ? roundQty(Number(res.rows[0]!.sum_on_hand_qty ?? 0)) : 0;
+      let sumReserved = res.rows.length > 0 ? roundQty(Number(res.rows[0]!.sum_reserved_qty ?? 0)) : 0;
+      let sumAvailable = res.rows.length > 0 ? roundQty(Number(res.rows[0]!.sum_available_qty ?? 0)) : 0;
+      let sumAvailableValue = canCost && res.rows.length > 0
+        ? roundMoney(Number(res.rows[0]!.sum_available_value ?? 0))
+        : 0;
+
       if (total === 0 && requestedPage > 1) {
-        const countRes = await client.query<{ cnt: number }>(
+        const countRes = await client.query<{
+          cnt: number;
+          sum_on_hand_qty: number;
+          sum_reserved_qty: number;
+          sum_available_qty: number;
+          sum_available_value?: number;
+        }>(
           `WITH base AS (
              SELECT
                p.id AS product_id,
@@ -648,6 +665,7 @@ export class PgBinhAnInventoryService {
                p.name,
                p.item_type,
                p.min_stock_qty,
+               ${costSelect}
                COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
                COALESCE(bal.reserved_qty, 0) AS reserved_qty,
                GREATEST(0, COALESCE(bal.on_hand_qty, 0) - COALESCE(bal.reserved_qty, 0)) AS available_qty
@@ -660,10 +678,21 @@ export class PgBinhAnInventoryService {
              ) bal ON bal.product_id = p.id
              WHERE p.status = 'ACTIVE'
            )
-           SELECT COUNT(*)::int AS cnt FROM base ${whereSql}`,
+           SELECT COUNT(*)::int AS cnt,
+                  COALESCE(SUM(base.on_hand_qty), 0) AS sum_on_hand_qty,
+                  COALESCE(SUM(base.reserved_qty), 0) AS sum_reserved_qty,
+                  COALESCE(SUM(base.available_qty), 0) AS sum_available_qty
+                  ${canCost ? ", COALESCE(SUM(base.available_qty * base.default_cost), 0) AS sum_available_value" : ""}
+           FROM base ${whereSql}`,
           params.slice(0, params.length - 2),
         );
         total = Number(countRes.rows[0]?.cnt ?? 0);
+        sumOnHand = roundQty(Number(countRes.rows[0]?.sum_on_hand_qty ?? 0));
+        sumReserved = roundQty(Number(countRes.rows[0]?.sum_reserved_qty ?? 0));
+        sumAvailable = roundQty(Number(countRes.rows[0]?.sum_available_qty ?? 0));
+        if (canCost) {
+          sumAvailableValue = roundMoney(Number(countRes.rows[0]?.sum_available_value ?? 0));
+        }
       }
 
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -693,8 +722,105 @@ export class PgBinhAnInventoryService {
         total_pages: totalPages,
         locations,
         can_view_cost: canCost,
+        totals: {
+          on_hand_qty: sumOnHand,
+          reserved_qty: sumReserved,
+          available_qty: sumAvailable,
+          ...(canCost ? { available_value: sumAvailableValue } : {}),
+        },
       };
     });
+  }
+
+  public async exportAvailableStockCsv(
+    actor: ActorContext,
+    filter: Omit<AvailableStockFilter, "page" | "page_size"> = {},
+  ): Promise<string> {
+    const first = await this.listAvailableStock(actor, { ...filter, page: 1, page_size: 100 });
+    const allItems = [...first.items];
+    for (let p = 2; p <= first.total_pages; p++) {
+      const next = await this.listAvailableStock(actor, { ...filter, page: p, page_size: 100 });
+      allItems.push(...next.items);
+    }
+
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = first.can_view_cost
+      ? [
+          "Mã SP",
+          "Khổ (cm)",
+          "Tem gốc",
+          "Vị trí kho",
+          "Tên sản phẩm",
+          "Loại",
+          "Quy cách / ĐVT",
+          "Tồn thực tế",
+          "Tồn tạm giữ",
+          "Khả dụng bán",
+          "Giá vốn mặc định",
+          "Giá trị tồn khả dụng",
+        ]
+      : [
+          "Mã SP",
+          "Khổ (cm)",
+          "Tem gốc",
+          "Vị trí kho",
+          "Tên sản phẩm",
+          "Loại",
+          "Quy cách / ĐVT",
+          "Tồn thực tế",
+          "Tồn tạm giữ",
+          "Khả dụng bán",
+        ];
+
+    const rows = allItems.map((r) => {
+      const base = [
+        r.sku_code,
+        r.width_cm ?? "",
+        r.raw_spec_label ?? "",
+        r.location_code ?? "DEFAULT",
+        r.name,
+        r.item_type,
+        `${r.pack_spec} / ${r.unit}`,
+        r.on_hand_qty,
+        r.reserved_qty,
+        r.available_qty,
+      ];
+      if (first.can_view_cost) {
+        const cost = r.default_cost ?? 0;
+        base.push(cost, roundMoney(r.available_qty * cost));
+      }
+      return base.map(esc).join(",");
+    });
+
+    const sumRow = first.can_view_cost
+      ? [
+          "TỔNG CỘNG",
+          "",
+          "",
+          "",
+          `${allItems.length} sản phẩm`,
+          "",
+          "",
+          first.totals.on_hand_qty,
+          first.totals.reserved_qty,
+          first.totals.available_qty,
+          "",
+          first.totals.available_value ?? 0,
+        ]
+      : [
+          "TỔNG CỘNG",
+          "",
+          "",
+          "",
+          `${allItems.length} sản phẩm`,
+          "",
+          "",
+          first.totals.on_hand_qty,
+          first.totals.reserved_qty,
+          first.totals.available_qty,
+        ];
+
+    return "\uFEFF" + [headers.map(esc).join(","), ...rows, sumRow.map(esc).join(",")].join("\n");
   }
 
   public async getProductById(actor: ActorContext, idOrSku: string): Promise<PublicProduct> {
@@ -1511,22 +1637,136 @@ export class PgBinhAnInventoryService {
     return created;
   }
 
+  private async loadDocumentWithItems(
+    client: PoolClient,
+    docId: string,
+    canCost: boolean,
+  ): Promise<InventoryDocumentRecord | null> {
+    const isUuid = UUID_RE.test(docId);
+    const docRes = await client.query<Record<string, unknown>>(
+      `SELECT d.*, s.code AS supplier_code, s.name AS supplier_name
+       FROM inventory_documents d
+       LEFT JOIN suppliers s ON s.id = d.supplier_id
+       WHERE ${isUuid ? "d.id = $1::uuid" : "d.document_no = $1"}
+       LIMIT 1`,
+      [docId],
+    );
+    const row = docRes.rows[0];
+    if (!row) return null;
+    const itemsRes = await client.query<Record<string, unknown>>(
+      `SELECT i.*, p.sku_code, p.name AS product_name, p.color_name, p.pack_spec, p.unit, p.supports_odd_lot_disposal
+       FROM inventory_document_items i
+       JOIN products p ON p.id = i.product_id
+       WHERE i.document_id = $1::uuid
+       ORDER BY i.created_at ASC`,
+      [row.id],
+    );
+    const items = itemsRes.rows.map((it) => ({
+      id: String(it.id),
+      product_id: String(it.product_id),
+      sku_code: String(it.sku_code),
+      product_name: String(it.product_name),
+      color_name: String(it.color_name ?? ""),
+      pack_spec: String(it.pack_spec ?? ""),
+      unit: String(it.unit ?? "m"),
+      qty: Number(it.qty),
+      ...(canCost && it.unit_cost !== null && it.unit_cost !== undefined
+        ? { unit_cost: Number(it.unit_cost) }
+        : {}),
+      condition: (it.condition as "GOOD" | "DAMAGED") ?? "GOOD",
+      supports_odd_lot_disposal: Boolean(it.supports_odd_lot_disposal),
+      note: (it.note as string | null) ?? null,
+    }));
+    return this.mapDocRow(row, items);
+  }
+
+  public async getInboundReceiptById(actor: ActorContext, receiptId: string): Promise<InventoryDocumentRecord> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "inbound.view");
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const doc = await this.loadDocumentWithItems(client, receiptId, canCost);
+      if (!doc || (doc.doc_type !== "INBOUND" && doc.doc_type !== "RETURN_IN")) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu nhập ${receiptId}.`, 404);
+      }
+      return doc;
+    });
+  }
+
+  public async getOutboundSlipById(actor: ActorContext, slipId: string): Promise<InventoryDocumentRecord> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "outbound.view");
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const doc = await this.loadDocumentWithItems(client, slipId, canCost);
+      if (!doc || (doc.doc_type !== "OUTBOUND" && doc.doc_type !== "DISPOSAL" && doc.doc_type !== "DISPOSAL_REQ")) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
+      }
+      return doc;
+    });
+  }
+
   public async updateInboundReceipt(
     actor: ActorContext,
     receiptId: string,
-    patch: { note?: string | null; doc_date?: string },
+    patch: { note?: string | null; doc_date?: string; qty?: number; unit_cost?: number },
   ): Promise<InventoryDocumentRecord> {
     const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
-      const res = await client.query<Record<string, unknown>>(
+      const permsRes = await client.query<{ code: PermissionCode }>(
+        `SELECT p.code FROM permissions p WHERE inv_has_permission(p.code) = TRUE`,
+      );
+      const perms = new Set<PermissionCode>(permsRes.rows.map((r) => r.code));
+      const cur = await this.loadDocumentWithItems(client, receiptId, perms.has("nxt.view_cost"));
+      if (!cur || (cur.doc_type !== "INBOUND" && cur.doc_type !== "RETURN_IN")) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu nhập ${receiptId}.`, 404);
+      }
+      assertGrnGinMutationGuard(
+        { kind: "inbound", status: cur.doc_status, doc_date: cur.doc_date },
+        perms,
+        "UPDATE",
+      );
+
+      await client.query(
         `UPDATE inventory_documents
          SET note = COALESCE($2, note),
-             doc_date = COALESCE($3::date, doc_date)
-         WHERE id = $1::uuid
-         RETURNING *`,
-        [receiptId, patch.note ?? null, patch.doc_date ?? null],
+             doc_date = COALESCE($3::date, doc_date),
+             version = version + 1,
+             updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [cur.id, patch.note ?? null, patch.doc_date ?? null],
       );
-      if (res.rows.length === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu ${receiptId}.`, 404);
-      return this.mapDocRow(res.rows[0]!, []);
+      if (cur.items[0] && (patch.qty !== undefined || patch.unit_cost !== undefined)) {
+        await client.query(
+          `UPDATE inventory_document_items
+           SET qty = COALESCE($2, qty),
+               unit_cost = COALESCE($3, unit_cost)
+           WHERE id = $1::uuid`,
+          [
+            cur.items[0].id,
+            patch.qty !== undefined ? roundQty(patch.qty) : null,
+            patch.unit_cost !== undefined ? roundMoney(patch.unit_cost) : null,
+          ],
+        );
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1, $2, $3, $4, $5, 'INBOUND_UPDATED', 'inventory_documents', $6::uuid, $7::jsonb, $8::jsonb, $9)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actor.isSysAdmin ? "SYSADMIN" : actor.role,
+          resolveAuditActorType(actor),
+          actor.ipAddress ?? null,
+          cur.id,
+          JSON.stringify({ doc_date: cur.doc_date, note: cur.note, qty: cur.items[0]?.qty }),
+          JSON.stringify(patch),
+          `Cập nhật phiếu nhập ${cur.document_no} (${cur.doc_status})`,
+        ],
+      );
+
+      return (await this.loadDocumentWithItems(client, cur.id, perms.has("nxt.view_cost")))!;
     });
     this.cache.invalidateOnMutation({
       type: "inbound.updated",
@@ -1540,19 +1780,51 @@ export class PgBinhAnInventoryService {
   }
 
   public async deleteInboundReceipt(actor: ActorContext, receiptId: string): Promise<{ deleted: true; document_id: string }> {
-    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
-      const res = await client.query(`DELETE FROM inventory_documents WHERE id = $1::uuid`, [receiptId]);
-      if ((res.rowCount ?? 0) === 0) throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu ${receiptId}.`, 404);
+    const deletedId = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const permsRes = await client.query<{ code: PermissionCode }>(
+        `SELECT p.code FROM permissions p WHERE inv_has_permission(p.code) = TRUE`,
+      );
+      const perms = new Set<PermissionCode>(permsRes.rows.map((r) => r.code));
+      const cur = await this.loadDocumentWithItems(client, receiptId, false);
+      if (!cur) throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu ${receiptId}.`, 404);
+      const kind = cur.doc_type === "INBOUND" || cur.doc_type === "RETURN_IN" ? "inbound" : "outbound";
+      assertGrnGinMutationGuard(
+        { kind, status: cur.doc_status, doc_date: cur.doc_date },
+        perms,
+        "DELETE",
+      );
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, reason
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'inventory_documents', $7::uuid, $8::jsonb, $9)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actor.isSysAdmin ? "SYSADMIN" : actor.role,
+          resolveAuditActorType(actor),
+          actor.ipAddress ?? null,
+          kind === "inbound" ? "INBOUND_DELETED" : "OUTBOUND_DELETED",
+          cur.id,
+          JSON.stringify({ document_no: cur.document_no, doc_status: cur.doc_status, doc_date: cur.doc_date }),
+          `Xóa phiếu ${cur.document_no} (${cur.doc_status})`,
+        ],
+      );
+
+      await client.query(`DELETE FROM inventory_documents WHERE id = $1::uuid`, [cur.id]);
+      return cur.id;
     });
     this.cache.invalidateOnMutation({
       type: "inbound.deleted",
-      entityId: receiptId,
-      entityKey: `doc:${receiptId}`,
-      prefixes: ["inbound", "nxt"],
+      entityId: deletedId,
+      entityKey: `doc:${deletedId}`,
+      prefixes: ["inbound", "outbound", "nxt"],
       version: Date.now(),
       updated_at: new Date().toISOString(),
     });
-    return { deleted: true, document_id: receiptId };
+    return { deleted: true, document_id: deletedId };
   }
 
   public async confirmInboundReceipt(
@@ -1712,6 +1984,90 @@ export class PgBinhAnInventoryService {
       updated_at: new Date().toISOString(),
     });
     return res;
+  }
+
+  public async updateOutboundSlip(
+    actor: ActorContext,
+    slipId: string,
+    patch: {
+      doc_date?: string;
+      receiver_name?: string;
+      ref_order_code?: string | null;
+      note?: string | null;
+      qty?: number;
+    },
+  ): Promise<InventoryDocumentRecord> {
+    const updated = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const permsRes = await client.query<{ code: PermissionCode }>(
+        `SELECT p.code FROM permissions p WHERE inv_has_permission(p.code) = TRUE`,
+      );
+      const perms = new Set<PermissionCode>(permsRes.rows.map((r) => r.code));
+      const cur = await this.loadDocumentWithItems(client, slipId, perms.has("nxt.view_cost"));
+      if (!cur || (cur.doc_type !== "OUTBOUND" && cur.doc_type !== "DISPOSAL" && cur.doc_type !== "DISPOSAL_REQ")) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
+      }
+      assertGrnGinMutationGuard(
+        { kind: "outbound", status: cur.doc_status, doc_date: cur.doc_date },
+        perms,
+        "UPDATE",
+      );
+
+      await client.query(
+        `UPDATE inventory_documents
+         SET doc_date = COALESCE($2::date, doc_date),
+             receiver_name = COALESCE($3, receiver_name),
+             ref_order_code = CASE WHEN $4::boolean THEN $5::varchar ELSE ref_order_code END,
+             note = COALESCE($6, note),
+             version = version + 1,
+             updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [
+          cur.id,
+          patch.doc_date ?? null,
+          patch.receiver_name !== undefined ? patch.receiver_name.trim() : null,
+          patch.ref_order_code !== undefined,
+          patch.ref_order_code ?? null,
+          patch.note ?? null,
+        ],
+      );
+      if (cur.items[0] && patch.qty !== undefined) {
+        await client.query(
+          `UPDATE inventory_document_items SET qty = $2 WHERE id = $1::uuid`,
+          [cur.items[0].id, roundQty(patch.qty)],
+        );
+      }
+
+      const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1, $2, $3, $4, $5, 'OUTBOUND_UPDATED', 'inventory_documents', $6::uuid, $7::jsonb, $8::jsonb, $9)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actor.isSysAdmin ? "SYSADMIN" : actor.role,
+          resolveAuditActorType(actor),
+          actor.ipAddress ?? null,
+          cur.id,
+          JSON.stringify({ doc_date: cur.doc_date, receiver_name: cur.receiver_name, note: cur.note, qty: cur.items[0]?.qty }),
+          JSON.stringify(patch),
+          `Cập nhật phiếu xuất ${cur.document_no} (${cur.doc_status})`,
+        ],
+      );
+
+      return (await this.loadDocumentWithItems(client, cur.id, perms.has("nxt.view_cost")))!;
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "outbound.updated",
+      entityId: updated.id,
+      entityKey: `doc:${updated.id}`,
+      prefixes: ["outbound", "nxt"],
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
   }
 
   public async deleteOutboundSlip(actor: ActorContext, slipId: string): Promise<{ deleted: true; document_id: string }> {
@@ -2941,6 +3297,13 @@ export class PgBinhAnInventoryService {
 
     const validKeys = new Set<MenuKey>(MENU_DEFINITIONS.map((d) => d.key));
     for (const k of keys) {
+      if (String(k).toLowerCase() === "sysadmin" && input.updates[k] === false) {
+        throw new InventoryError(
+          "MENU_LOCKED",
+          "Không thể tắt cổng quản trị /sysadmin.",
+          400,
+        );
+      }
       if (!validKeys.has(k)) {
         throw new InventoryError("VALIDATION_ERROR", `Mã menu không hợp lệ: ${k}.`, 400);
       }

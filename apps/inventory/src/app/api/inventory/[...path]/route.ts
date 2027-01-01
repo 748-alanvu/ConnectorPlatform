@@ -17,7 +17,10 @@ import {
   ReviewRetroactiveRequestSchema,
   RoleKeySchema,
   RunEodJobSchema,
+  toProductMasterDto,
+  UpdateInboundReceiptSchema,
   UpdateMenuVisibilitySchema,
+  UpdateOutboundSlipSchema,
   UpdateProductSchema,
   type AvailableStockStatusFilter,
   type PermissionCode,
@@ -77,6 +80,30 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data });
     }
 
+    if (resource === "available-stock" && id === "export.csv") {
+      const rawStatus = sp.get("stock_status")?.trim().toUpperCase();
+      const stockStatus: AvailableStockStatusFilter =
+        rawStatus === "IN_STOCK" ||
+        rawStatus === "LOW_STOCK" ||
+        rawStatus === "OUT_OF_STOCK" ||
+        rawStatus === "RESERVED"
+          ? rawStatus
+          : "ALL";
+      const csv = await service.exportAvailableStockCsv(actor, {
+        q: sp.get("q") ?? undefined,
+        item_type: sp.get("item_type") ?? undefined,
+        location_code: sp.get("location_code") ?? undefined,
+        stock_status: stockStatus,
+      });
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="ton_kha_dung_kho_xuong_binh_an.csv"',
+        },
+      });
+    }
+
     if (resource === "available-stock") {
       const rawStatus = sp.get("stock_status")?.trim().toUpperCase();
       const stockStatus: AvailableStockStatusFilter =
@@ -119,14 +146,15 @@ export async function GET(req: NextRequest, context: RouteContext) {
 
     if (resource === "products") {
       if (id) {
-        return NextResponse.json({ data: await service.getProductById(actor, id) });
+        const prod = await service.getProductById(actor, id);
+        return NextResponse.json({ data: toProductMasterDto(prod) });
       }
       const data = await service.listProducts(actor, {
         q: sp.get("q") ?? undefined,
         item_type: sp.get("item_type") ?? undefined,
         include_archived: sp.get("include_archived") === "true",
       });
-      return NextResponse.json({ data });
+      return NextResponse.json({ data: data.map((p) => toProductMasterDto(p)) });
     }
 
     if (resource === "locations") {
@@ -160,6 +188,9 @@ export async function GET(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "inbound") {
+      if (id) {
+        return NextResponse.json({ data: await service.getInboundReceiptById(actor, id) });
+      }
       const data = await service.listInboundReceipts(actor, {
         q: sp.get("q") ?? undefined,
         status: sp.get("status") ?? undefined,
@@ -170,6 +201,9 @@ export async function GET(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "outbound") {
+      if (id) {
+        return NextResponse.json({ data: await service.getOutboundSlipById(actor, id) });
+      }
       const data = await service.listOutboundSlips(actor, {
         q: sp.get("q") ?? undefined,
         reason: sp.get("reason") ?? undefined,
@@ -280,7 +314,8 @@ export async function POST(req: NextRequest, context: RouteContext) {
           { status: 400 },
         );
       }
-      return NextResponse.json({ data: await service.createProduct(actor, parsed.data) }, { status: 201 });
+      const created = await service.createProduct(actor, parsed.data);
+      return NextResponse.json({ data: toProductMasterDto(created) }, { status: 201 });
     }
 
     if (resource === "orders" && id && sub === "refund") {
@@ -482,7 +517,8 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           { status: 400 },
         );
       }
-      return NextResponse.json({ data: await service.updateProduct(actor, id, parsed.data) });
+      const updated = await service.updateProduct(actor, id, parsed.data);
+      return NextResponse.json({ data: toProductMasterDto(updated) });
     }
 
     if (resource === "orders" && id) {
@@ -490,7 +526,25 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "inbound" && id) {
-      return NextResponse.json({ data: await service.updateInboundReceipt(actor, id, body) });
+      const parsed = UpdateInboundReceiptSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu cập nhật phiếu nhập không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.updateInboundReceipt(actor, id, parsed.data) });
+    }
+
+    if (resource === "outbound" && id) {
+      const parsed = UpdateOutboundSlipSchema.safeParse(body);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { error: { code: "VALIDATION_ERROR", message: parsed.error.issues[0]?.message ?? "Dữ liệu cập nhật phiếu xuất không hợp lệ." } },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({ data: await service.updateOutboundSlip(actor, id, parsed.data) });
     }
 
     if (resource === "users" && id && sub === "role") {

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  assertGrnGinMutationGuard,
   BinhAnInventoryService,
   DEFAULT_ROLE_PERMISSIONS,
   evaluateVisibleMenus,
@@ -9,6 +10,7 @@ import {
   FR_PROD_EDIT_LOCKED_MESSAGE,
   InventoryError,
   isMenuAccessible,
+  toProductMasterDto,
   type ActorContext,
 } from "@connector-platform/inventory";
 import { handleSysAdminApi } from "../../apps/inventory/src/lib/sysadmin-handler";
@@ -101,6 +103,120 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
 
     const deleted = svc.deleteProductGuard(OWNER, fresh.id);
     expect(deleted.deleted).toBe(true);
+
+    // 5. ProductMasterDto strictly omits raw_spec_label, location_code, and default_location_id
+    const dto = toProductMasterDto(svc.getProductById(OWNER, "prod-ba01-1-280"));
+    expect("raw_spec_label" in dto).toBe(false);
+    expect("location_code" in dto).toBe(false);
+    expect("default_location_id" in dto).toBe(false);
+    expect(dto.sku_code).toBe("BA01-1");
+  });
+
+  it("FR-GRN & FR-GIN: enforces DRAFT/NEW, PENDING, CONFIRMED (<= 1 month retro-approval / > 1 month blocked), and CANCELLED edit/delete rules with audit logs", async () => {
+    const svc = new BinhAnInventoryService({ seed: true });
+    const staffPerms = DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_STAFF;
+    const managerPerms = DEFAULT_ROLE_PERMISSIONS.WAREHOUSE_MANAGER;
+    const todayIso = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    // 1. DRAFT / NEW: creator (WAREHOUSE_STAFF) can edit & delete directly
+    const draftInb = svc.createInboundReceipt(WAREHOUSE_STAFF, {
+      doc_date: todayIso,
+      supplier_code: "NCC-01",
+      items: [{ product_id: "prod-ba01-1-280", qty: 10, unit_cost: 85000 }],
+    });
+    const detailInb = svc.getInboundReceiptById(WAREHOUSE_STAFF, draftInb.id);
+    expect(detailInb.id).toBe(draftInb.id);
+    expect(detailInb.items[0]?.unit_cost).toBeUndefined(); // masked for WAREHOUSE_STAFF
+
+    const editedInb = svc.updateInboundReceipt(WAREHOUSE_STAFF, draftInb.id, {
+      note: "Sửa phiếu nháp",
+      qty: 12,
+    });
+    expect(editedInb.note).toBe("Sửa phiếu nháp");
+    expect(editedInb.items[0]?.qty).toBe(12);
+    expect(svc.deleteInboundReceipt(WAREHOUSE_STAFF, draftInb.id).deleted).toBe(true);
+
+    // Same for Outbound (GIN)
+    const draftOut = svc.createOutboundSlip(WAREHOUSE_STAFF, {
+      doc_date: todayIso,
+      receiver_name: "Khách Test GIN",
+      items: [{ product_id: "prod-ba01-1-280", qty: 5 }],
+    });
+    const editedOut = svc.updateOutboundSlip(WAREHOUSE_STAFF, draftOut.id, {
+      receiver_name: "Khách Test GIN Cập Nhật",
+      qty: 6,
+    });
+    expect(editedOut.receiver_name).toBe("Khách Test GIN Cập Nhật");
+    expect(editedOut.items[0]?.qty).toBe(6);
+    expect(svc.deleteOutboundSlip(WAREHOUSE_STAFF, draftOut.id).deleted).toBe(true);
+
+    // 2. PENDING: blocked for WAREHOUSE_STAFF (403 STATE_GUARD_VIOLATION), allowed for WAREHOUSE_MANAGER (*_cancel_approve)
+    expect(() =>
+      assertGrnGinMutationGuard({ kind: "inbound", status: "PENDING", doc_date: todayIso }, staffPerms, "UPDATE", todayIso),
+    ).toThrow(/STATE_GUARD_VIOLATION|chờ|PENDING/i);
+    expect(
+      assertGrnGinMutationGuard({ kind: "inbound", status: "PENDING", doc_date: todayIso }, managerPerms, "UPDATE", todayIso).allowed,
+    ).toBe(true);
+    expect(
+      assertGrnGinMutationGuard({ kind: "outbound", status: "PENDING", doc_date: todayIso }, managerPerms, "DELETE", todayIso).allowed,
+    ).toBe(true);
+
+    // 3. CONFIRMED within <= 1 month: direct edit/delete blocked with 409 RETROACTIVE_APPROVAL_REQUIRED
+    const recentInb = svc.createInboundReceipt(OWNER, {
+      doc_date: todayIso,
+      supplier_code: "NCC-01",
+      items: [{ product_id: "prod-ba01-1-280", qty: 8, unit_cost: 85000 }],
+    });
+    await svc.confirmInboundReceipt(recentInb.id, OWNER);
+    let confErr: unknown;
+    try {
+      svc.updateInboundReceipt(OWNER, recentInb.id, { note: "Sửa trực tiếp phiếu đã xác nhận" });
+    } catch (err) {
+      confErr = err;
+    }
+    expect(confErr).toBeInstanceOf(InventoryError);
+    expect((confErr as InventoryError).statusCode).toBe(409);
+    expect((confErr as InventoryError).code).toBe("RETROACTIVE_APPROVAL_REQUIRED");
+
+    // 4. CONFIRMED older than > 1 month: blocked with 400 RETROACTIVE_PERIOD_EXCEEDED
+    let oldErr: unknown;
+    try {
+      assertGrnGinMutationGuard(
+        { kind: "inbound", status: "CONFIRMED", doc_date: "2025-01-01" },
+        managerPerms,
+        "UPDATE",
+        todayIso,
+      );
+    } catch (err) {
+      oldErr = err;
+    }
+    expect(oldErr).toBeInstanceOf(InventoryError);
+    expect((oldErr as InventoryError).statusCode).toBe(400);
+    expect((oldErr as InventoryError).code).toBe("RETROACTIVE_PERIOD_EXCEEDED");
+
+    // 5. CANCELLED: blocked completely with 409 CANCELLED_DOC_IMMUTABLE
+    let cancelErr: unknown;
+    try {
+      assertGrnGinMutationGuard(
+        { kind: "outbound", status: "CANCELLED", doc_date: todayIso },
+        managerPerms,
+        "DELETE",
+        todayIso,
+      );
+    } catch (err) {
+      cancelErr = err;
+    }
+    expect(cancelErr).toBeInstanceOf(InventoryError);
+    expect((cancelErr as InventoryError).statusCode).toBe(409);
+    expect((cancelErr as InventoryError).code).toBe("CANCELLED_DOC_IMMUTABLE");
+
+    // 6. Verify audit logs recorded for GRN/GIN mutations
+    const logs = svc.listAuditLogs(OWNER);
+    const actions = new Set(logs.map((l) => l.action_type));
+    expect(actions.has("INBOUND_UPDATED")).toBe(true);
+    expect(actions.has("INBOUND_DELETED")).toBe(true);
+    expect(actions.has("OUTBOUND_UPDATED")).toBe(true);
+    expect(actions.has("OUTBOUND_DELETED")).toBe(true);
   });
 
   it("FR-AVAIL: paginates and filters available stock accurately and masks default_cost for SALES/WAREHOUSE_STAFF", () => {
@@ -129,6 +245,21 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
     const staffView = svc.listAvailableStock(WAREHOUSE_STAFF, { page: 1, page_size: 5 });
     expect(staffView.can_view_cost).toBe(false);
     expect(staffView.items.every((r) => !("default_cost" in r))).toBe(true);
+    expect(staffView.totals.available_value).toBeUndefined();
+
+    // FR-AVAIL CSV export with TỔNG CỘNG (SUM) row respecting cost visibility
+    const ownerCsv = svc.exportAvailableStockCsv(OWNER, {});
+    expect(ownerCsv).toContain("Giá vốn mặc định");
+    expect(ownerCsv).toContain("Giá trị tồn khả dụng");
+    expect(ownerCsv).toContain('"TỔNG CỘNG"');
+    expect(ownerCsv).toContain(`"${page1.totals.on_hand_qty}"`);
+    expect(ownerCsv).toContain(`"${page1.totals.available_qty}"`);
+
+    const salesCsv = svc.exportAvailableStockCsv(SALES, {});
+    expect(salesCsv).not.toContain("Giá vốn mặc định");
+    expect(salesCsv).not.toContain("Giá trị tồn khả dụng");
+    expect(salesCsv).toContain('"TỔNG CỘNG"');
+    expect(salesCsv).toContain(`"${salesView.totals.available_qty}"`);
   });
 
   it("FR-SYS-MENU: allows ONLY sysadmin to toggle left-sidebar visibility, protects users menu, and intersects visibility with RBAC", async () => {
@@ -221,9 +352,25 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
       "utf8",
     );
 
-    // FR-AVAIL exact 12 column headers & Phase 2 disabled Lịch sử tooltip
+    // FR-AVAIL exact 12 column headers, TỔNG CỘNG footer, Xuất dữ liệu button & Phase 2 disabled Lịch sử tooltip
     expect(webAdminUi).toContain("Tồn khả dụng");
+    expect(webAdminUi).toContain("Xuất dữ liệu");
+    expect(webAdminUi).toContain("TỔNG CỘNG");
     expect(webAdminUi).toContain('title="Sẽ mở ở Phase 2"');
+
+    // FR-GRN & FR-GIN: Xem chi tiết on both Inbound and Outbound rows
+    expect(webAdminUi).toContain('openDocDetail("INBOUND", doc)');
+    expect(webAdminUi).toContain('openDocDetail("OUTBOUND", doc)');
+    expect(webAdminUi).toContain("Xem chi tiết");
+
+    // FR-PROD UI: Products section omits Tem gốc and Vị trí kho mặc định columns/inputs
+    const prodSectionStart = webAdminUi.indexOf('{section === "products" && !selectedProduct');
+    const inboundSectionStart = webAdminUi.indexOf('{section === "inbound" && (');
+    const prodSectionSlice = webAdminUi.slice(prodSectionStart, inboundSectionStart);
+    expect(prodSectionSlice).not.toContain("<th>Tem gốc</th>");
+    expect(prodSectionSlice).not.toContain("<th>Vị trí kho");
+    expect(prodSectionSlice).not.toContain("raw_spec_label");
+    expect(prodSectionSlice).not.toContain("location_code");
     const expectedAvailCols = [
       "<th>Mã SP</th>",
       "<th>Khổ (cm)</th>",

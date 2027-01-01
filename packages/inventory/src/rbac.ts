@@ -8,9 +8,11 @@ import {
   type PaymentStatus,
   type PermissionCode,
   type Product,
+  type ProductMasterDto,
   type PublicProduct,
   type RoleKey,
 } from "./types.js";
+import { isWithinOneMonthRetroactiveWindow } from "./retroactive.js";
 
 export interface RoleDefinition {
   key: RoleKey;
@@ -250,6 +252,20 @@ export function maskProductCostForRole(
   return publicPart;
 }
 
+/**
+ * FR-PROD: Strips Tem gốc (`raw_spec_label`) and Vị trí kho (`location_code`, `default_location_id`)
+ * from Product Master Data DTOs returned to the Products API/UI.
+ */
+export function toProductMasterDto(product: PublicProduct): ProductMasterDto {
+  const {
+    raw_spec_label: _raw,
+    location_code: _loc,
+    default_location_id: _locId,
+    ...master
+  } = product;
+  return master;
+}
+
 export interface GuardableDocument {
   kind: "order" | "inbound" | "outbound";
   status: DocStatus | OrderStatus;
@@ -303,11 +319,11 @@ export function stateTransitionGuard(
     return { allowed: true };
   }
 
-  if (doc.status === "NEW") {
+  if (doc.status === "NEW" || doc.status === "DRAFT") {
     if (!hasPermission(userPerms, createPerm) && !hasPermission(userPerms, approvePerm)) {
       throw new InventoryError(
         "FORBIDDEN_CREATE",
-        `Thiếu quyền ${createPerm} để thao tác chứng từ ở trạng thái Mới.`,
+        `Thiếu quyền ${createPerm} để thao tác chứng từ ở trạng thái Nháp/Mới.`,
         403,
       );
     }
@@ -324,6 +340,56 @@ export function stateTransitionGuard(
   }
 
   return { allowed: true };
+}
+
+/**
+ * FR-GRN & FR-GIN lifecycle edit/delete guard across DRAFT/NEW, PENDING, CONFIRMED, CANCELLED:
+ * - DRAFT / NEW: direct edit/delete allowed with *.create (or *.cancel_approve).
+ * - PENDING: direct edit/delete requires *.cancel_approve (403 STATE_GUARD_VIOLATION otherwise).
+ * - CONFIRMED:
+ *     - If doc_date > 1 month ago -> 400 RETROACTIVE_PERIOD_EXCEEDED.
+ *     - If doc_date <= 1 month -> 409 RETROACTIVE_APPROVAL_REQUIRED (must use retroactive approval + audit log).
+ * - CANCELLED: read-only, blocks edit/delete completely (409 CANCELLED_DOC_IMMUTABLE).
+ */
+export function assertGrnGinMutationGuard(
+  doc: {
+    kind: "inbound" | "outbound";
+    status: DocStatus;
+    doc_date: string;
+  },
+  userPerms: ReadonlySet<PermissionCode> | readonly PermissionCode[],
+  operation: "UPDATE" | "DELETE",
+  referenceDateIso?: string,
+): { allowed: true } {
+  if (doc.status === "CANCELLED") {
+    throw new InventoryError(
+      "CANCELLED_DOC_IMMUTABLE",
+      "Chứng từ đã hủy (CANCELLED) chỉ được phép xem chi tiết, không thể chỉnh sửa hoặc xóa.",
+      409,
+    );
+  }
+
+  if (doc.status === "CONFIRMED") {
+    const windowCheck = isWithinOneMonthRetroactiveWindow(doc.doc_date, referenceDateIso);
+    if (!windowCheck.allowed) {
+      throw new InventoryError(
+        "RETROACTIVE_PERIOD_EXCEEDED",
+        `Không thể sửa/hủy chứng từ đã xác nhận quá 1 tháng (ngày chứng từ ${doc.doc_date} < mốc ${windowCheck.cutoffDate}).`,
+        400,
+      );
+    }
+    throw new InventoryError(
+      "RETROACTIVE_APPROVAL_REQUIRED",
+      "Chứng từ đã xác nhận (CONFIRMED) không thể sửa/xóa trực tiếp. Vui lòng gửi yêu cầu sửa/hủy hồi tố (<= 1 tháng) để phê duyệt và ghi audit log.",
+      409,
+    );
+  }
+
+  return stateTransitionGuard(
+    { kind: doc.kind, status: doc.status },
+    userPerms,
+    operation,
+  );
 }
 
 /**

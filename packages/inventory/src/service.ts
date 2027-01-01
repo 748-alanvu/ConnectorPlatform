@@ -11,6 +11,7 @@ import {
   type SellableRoundingMode,
 } from "./costing.js";
 import {
+  assertGrnGinMutationGuard,
   canRefundOrder,
   createDefaultRolePermMap,
   hasPermission,
@@ -572,6 +573,13 @@ export class BinhAnInventoryService {
     const page = Math.min(Math.max(Math.trunc(Number(filter.page ?? 1)) || 1, 1), totalPages);
     const start = (page - 1) * pageSize;
 
+    const totalOnHand = roundQty(filtered.reduce((s, r) => s + r.on_hand_qty, 0));
+    const totalReserved = roundQty(filtered.reduce((s, r) => s + r.reserved_qty, 0));
+    const totalAvailable = roundQty(filtered.reduce((s, r) => s + r.available_qty, 0));
+    const totalAvailableValue = canCost
+      ? roundMoney(filtered.reduce((s, r) => s + r.available_qty * (r.default_cost ?? 0), 0))
+      : undefined;
+
     return {
       items: filtered.slice(start, start + pageSize),
       total,
@@ -580,7 +588,104 @@ export class BinhAnInventoryService {
       total_pages: totalPages,
       locations,
       can_view_cost: canCost,
+      totals: {
+        on_hand_qty: totalOnHand,
+        reserved_qty: totalReserved,
+        available_qty: totalAvailable,
+        ...(canCost ? { available_value: totalAvailableValue } : {}),
+      },
     };
+  }
+
+  public exportAvailableStockCsv(
+    actor: ActorContext,
+    filter: Omit<AvailableStockFilter, "page" | "page_size"> = {},
+  ): string {
+    const first = this.listAvailableStock(actor, { ...filter, page: 1, page_size: 100 });
+    const allItems = [...first.items];
+    for (let p = 2; p <= first.total_pages; p++) {
+      const next = this.listAvailableStock(actor, { ...filter, page: p, page_size: 100 });
+      allItems.push(...next.items);
+    }
+
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = first.can_view_cost
+      ? [
+          "Mã SP",
+          "Khổ (cm)",
+          "Tem gốc",
+          "Vị trí kho",
+          "Tên sản phẩm",
+          "Loại",
+          "Quy cách / ĐVT",
+          "Tồn thực tế",
+          "Tồn tạm giữ",
+          "Khả dụng bán",
+          "Giá vốn mặc định",
+          "Giá trị tồn khả dụng",
+        ]
+      : [
+          "Mã SP",
+          "Khổ (cm)",
+          "Tem gốc",
+          "Vị trí kho",
+          "Tên sản phẩm",
+          "Loại",
+          "Quy cách / ĐVT",
+          "Tồn thực tế",
+          "Tồn tạm giữ",
+          "Khả dụng bán",
+        ];
+
+    const rows = allItems.map((r) => {
+      const base = [
+        r.sku_code,
+        r.width_cm ?? "",
+        r.raw_spec_label ?? "",
+        r.location_code ?? "DEFAULT",
+        r.name,
+        r.item_type,
+        `${r.pack_spec} / ${r.unit}`,
+        r.on_hand_qty,
+        r.reserved_qty,
+        r.available_qty,
+      ];
+      if (first.can_view_cost) {
+        const cost = r.default_cost ?? 0;
+        base.push(cost, roundMoney(r.available_qty * cost));
+      }
+      return base.map(esc).join(",");
+    });
+
+    const sumRow = first.can_view_cost
+      ? [
+          "TỔNG CỘNG",
+          "",
+          "",
+          "",
+          `${allItems.length} sản phẩm`,
+          "",
+          "",
+          first.totals.on_hand_qty,
+          first.totals.reserved_qty,
+          first.totals.available_qty,
+          "",
+          first.totals.available_value ?? 0,
+        ]
+      : [
+          "TỔNG CỘNG",
+          "",
+          "",
+          "",
+          `${allItems.length} sản phẩm`,
+          "",
+          "",
+          first.totals.on_hand_qty,
+          first.totals.reserved_qty,
+          first.totals.available_qty,
+        ];
+
+    return "\uFEFF" + [headers.map(esc).join(","), ...rows, sumRow.map(esc).join(",")].join("\n");
   }
 
   public listProducts(
@@ -1383,10 +1488,23 @@ export class BinhAnInventoryService {
     return this.maskDocumentCost(doc, canCost);
   }
 
+  public getInboundReceiptById(actor: ActorContext, receiptId: string): InventoryDocumentRecord {
+    const perms = this.assertPerm(actor, "inbound.view");
+    const doc = this.documents.find(
+      (d) =>
+        (d.id === receiptId || d.document_no === receiptId) &&
+        (d.doc_type === "INBOUND" || d.doc_type === "RETURN_IN"),
+    );
+    if (!doc) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu nhập ${receiptId}.`, 404);
+    }
+    return this.maskDocumentCost(doc, hasPermission(perms, "nxt.view_cost"));
+  }
+
   public updateInboundReceipt(
     actor: ActorContext,
     receiptId: string,
-    patch: { note?: string | null; doc_date?: string; qty?: number; unit_cost?: number },
+    patch: { note?: string | null; doc_date?: string; supplier_name?: string | null; qty?: number; unit_cost?: number },
   ): InventoryDocumentRecord {
     const perms = this.getActorPermissions(actor);
     const doc = this.documents.find(
@@ -1398,10 +1516,23 @@ export class BinhAnInventoryService {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu nhập ${receiptId}.`, 404);
     }
 
-    stateTransitionGuard({ kind: "inbound", status: doc.doc_status }, perms, "UPDATE");
+    assertGrnGinMutationGuard(
+      { kind: "inbound", status: doc.doc_status, doc_date: doc.doc_date },
+      perms,
+      "UPDATE",
+    );
+
+    const oldSnapshot = {
+      doc_date: doc.doc_date,
+      note: doc.note,
+      supplier_name: doc.supplier_name,
+      qty: doc.items[0]?.qty,
+      unit_cost: doc.items[0]?.unit_cost,
+    };
 
     if (patch.note !== undefined) doc.note = patch.note;
     if (patch.doc_date !== undefined) doc.doc_date = patch.doc_date;
+    if (patch.supplier_name !== undefined) doc.supplier_name = patch.supplier_name;
     if (doc.items[0]) {
       if (patch.qty !== undefined) doc.items[0].qty = roundQty(patch.qty);
       if (patch.unit_cost !== undefined) doc.items[0].unit_cost = roundMoney(patch.unit_cost);
@@ -1409,6 +1540,22 @@ export class BinhAnInventoryService {
 
     doc.version += 1;
     doc.updated_at = new Date().toISOString();
+
+    this.recordAudit({
+      actor,
+      action_type: "INBOUND_UPDATED",
+      entity_table: "inventory_documents",
+      entity_id: doc.id,
+      old_values: oldSnapshot,
+      new_values: {
+        doc_date: doc.doc_date,
+        note: doc.note,
+        supplier_name: doc.supplier_name,
+        qty: doc.items[0]?.qty,
+        unit_cost: doc.items[0]?.unit_cost,
+      },
+      reason: `Cập nhật phiếu nhập ${doc.document_no} (${doc.doc_status})`,
+    });
 
     this.cache.invalidateOnMutation({
       type: "inbound.updated",
@@ -1432,9 +1579,21 @@ export class BinhAnInventoryService {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu nhập ${receiptId}.`, 404);
     }
     const doc = this.documents[idx]!;
-    stateTransitionGuard({ kind: "inbound", status: doc.doc_status }, perms, "DELETE");
+    assertGrnGinMutationGuard(
+      { kind: "inbound", status: doc.doc_status, doc_date: doc.doc_date },
+      perms,
+      "DELETE",
+    );
 
     this.documents.splice(idx, 1);
+    this.recordAudit({
+      actor,
+      action_type: "INBOUND_DELETED",
+      entity_table: "inventory_documents",
+      entity_id: doc.id,
+      old_values: { document_no: doc.document_no, doc_status: doc.doc_status, doc_date: doc.doc_date },
+      reason: `Xóa phiếu nhập ${doc.document_no} (${doc.doc_status})`,
+    });
     this.cache.invalidateOnMutation({
       type: "inbound.deleted",
       entityId: doc.id,
@@ -2068,18 +2227,118 @@ export class BinhAnInventoryService {
     });
   }
 
+  public getOutboundSlipById(actor: ActorContext, slipId: string): InventoryDocumentRecord {
+    const perms = this.assertPerm(actor, "outbound.view");
+    const doc = this.documents.find(
+      (d) =>
+        (d.id === slipId || d.document_no === slipId) &&
+        (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL" || d.doc_type === "DISPOSAL_REQ"),
+    );
+    if (!doc) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
+    }
+    return this.maskDocumentCost(doc, hasPermission(perms, "nxt.view_cost"));
+  }
+
+  public updateOutboundSlip(
+    actor: ActorContext,
+    slipId: string,
+    patch: {
+      doc_date?: string;
+      receiver_name?: string;
+      ref_order_code?: string | null;
+      note?: string | null;
+      qty?: number;
+    },
+  ): InventoryDocumentRecord {
+    const perms = this.getActorPermissions(actor);
+    const doc = this.documents.find(
+      (d) =>
+        (d.id === slipId || d.document_no === slipId) &&
+        (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL" || d.doc_type === "DISPOSAL_REQ"),
+    );
+    if (!doc) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
+    }
+
+    assertGrnGinMutationGuard(
+      { kind: "outbound", status: doc.doc_status, doc_date: doc.doc_date },
+      perms,
+      "UPDATE",
+    );
+
+    const oldSnapshot = {
+      doc_date: doc.doc_date,
+      receiver_name: doc.receiver_name,
+      ref_order_code: doc.ref_order_code,
+      note: doc.note,
+      qty: doc.items[0]?.qty,
+    };
+
+    if (patch.doc_date !== undefined) doc.doc_date = patch.doc_date;
+    if (patch.receiver_name !== undefined) doc.receiver_name = patch.receiver_name.trim();
+    if (patch.ref_order_code !== undefined) doc.ref_order_code = patch.ref_order_code;
+    if (patch.note !== undefined) doc.note = patch.note;
+    if (doc.items[0] && patch.qty !== undefined) {
+      doc.items[0].qty = roundQty(patch.qty);
+    }
+
+    doc.version += 1;
+    doc.updated_at = new Date().toISOString();
+
+    this.recordAudit({
+      actor,
+      action_type: "OUTBOUND_UPDATED",
+      entity_table: "inventory_documents",
+      entity_id: doc.id,
+      old_values: oldSnapshot,
+      new_values: {
+        doc_date: doc.doc_date,
+        receiver_name: doc.receiver_name,
+        ref_order_code: doc.ref_order_code,
+        note: doc.note,
+        qty: doc.items[0]?.qty,
+      },
+      reason: `Cập nhật phiếu xuất ${doc.document_no} (${doc.doc_status})`,
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "outbound.updated",
+      entityId: doc.id,
+      entityKey: `doc:${doc.id}`,
+      prefixes: ["outbound", "nxt"],
+      version: doc.version,
+      updated_at: doc.updated_at,
+    });
+    return this.maskDocumentCost(doc, hasPermission(perms, "nxt.view_cost"));
+  }
+
   public deleteOutboundSlip(actor: ActorContext, slipId: string): { deleted: true; document_id: string } {
     const perms = this.getActorPermissions(actor);
     const idx = this.documents.findIndex(
-      (d) => (d.id === slipId || d.document_no === slipId) && d.doc_type === "OUTBOUND",
+      (d) =>
+        (d.id === slipId || d.document_no === slipId) &&
+        (d.doc_type === "OUTBOUND" || d.doc_type === "DISPOSAL" || d.doc_type === "DISPOSAL_REQ"),
     );
     if (idx === -1) {
       throw new InventoryError("NOT_FOUND", `Không tìm thấy phiếu xuất ${slipId}.`, 404);
     }
     const doc = this.documents[idx]!;
-    stateTransitionGuard({ kind: "outbound", status: doc.doc_status }, perms, "DELETE");
+    assertGrnGinMutationGuard(
+      { kind: "outbound", status: doc.doc_status, doc_date: doc.doc_date },
+      perms,
+      "DELETE",
+    );
 
     this.documents.splice(idx, 1);
+    this.recordAudit({
+      actor,
+      action_type: "OUTBOUND_DELETED",
+      entity_table: "inventory_documents",
+      entity_id: doc.id,
+      old_values: { document_no: doc.document_no, doc_status: doc.doc_status, doc_date: doc.doc_date },
+      reason: `Xóa phiếu xuất ${doc.document_no} (${doc.doc_status})`,
+    });
     this.cache.invalidateOnMutation({
       type: "outbound.deleted",
       entityId: doc.id,
@@ -4217,6 +4476,13 @@ export class BinhAnInventoryService {
 
     const validKeys = new Set<MenuKey>(MENU_DEFINITIONS.map((d) => d.key));
     for (const k of keys) {
+      if (String(k).toLowerCase() === "sysadmin" && input.updates[k] === false) {
+        throw new InventoryError(
+          "MENU_LOCKED",
+          "Không thể tắt cổng quản trị /sysadmin.",
+          400,
+        );
+      }
       if (!validKeys.has(k)) {
         throw new InventoryError("VALIDATION_ERROR", `Mã menu không hợp lệ: ${k}.`, 400);
       }
