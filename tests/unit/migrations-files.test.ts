@@ -28,6 +28,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0018_inventory_disposal_menu_key",
       "0019_inventory_audit_and_notifications",
       "0020_inventory_demo_data_management",
+      "0021_inventory_perf_indexes",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -156,5 +157,9 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("rpc_seed_demo_data");
     expect(combinedUp).toContain("rpc_cleanup_demo_data");
     expect(combinedUp).toContain("XOA-DEMO");
+
+    // Binh An Phase 2 Performance Indexes checks (0021)
+    expect(combinedUp).toContain("idx_inv_docs_tenant_ref_order");
+    expect(combinedUp).toContain("idx_inv_audit_tenant_occurred");
   });
 });

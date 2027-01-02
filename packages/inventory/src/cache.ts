@@ -10,16 +10,22 @@ export type CacheEventListener = (event: CacheInvalidationEvent) => void;
 export interface VersionedEntityMeta {
   version: number;
   updated_at: string;
+  /** Optional short TTL in ms (ONLY for low-churn config metadata; NEVER for stock/orders/costs). */
+  ttlMs?: number;
 }
 
 /**
  * UT-CACHE-01: Event-Driven Cache & Real-Time Invalidation Manager (TechNotes Section 2).
  * - NEVER uses blind TTL for mutable stock, price, or cost data.
+ * - Supports optional short-TTL entries strictly for low-churn config/metadata (e.g. menu_visibility, sys_config).
  * - Immediately invalidates affected cache keys on mutation events.
  * - Tracks entity updated_at / version to prevent stale-write overwrites across concurrent sessions.
  */
 export class InventoryCacheManager {
-  private readonly cache = new Map<string, { data: unknown; version: number; updated_at: string }>();
+  private readonly cache = new Map<
+    string,
+    { data: unknown; version: number; updated_at: string; expiresAt: number | null }
+  >();
   private readonly entityVersions = new Map<string, VersionedEntityMeta>();
   private readonly listeners = new Set<CacheEventListener>();
   private readonly eventLog: CacheInvalidationEvent[] = [];
@@ -34,6 +40,10 @@ export class InventoryCacheManager {
   public get<T>(key: string): { data: T; version: number; updated_at: string } | undefined {
     const entry = this.cache.get(key);
     if (!entry) return undefined;
+    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+      this.cache.delete(key);
+      return undefined;
+    }
     return {
       data: entry.data as T,
       version: entry.version,
@@ -42,10 +52,13 @@ export class InventoryCacheManager {
   }
 
   public set(key: string, data: unknown, meta: VersionedEntityMeta): void {
+    const expiresAt =
+      typeof meta.ttlMs === "number" && meta.ttlMs > 0 ? Date.now() + meta.ttlMs : null;
     this.cache.set(key, {
       data,
       version: meta.version,
       updated_at: meta.updated_at,
+      expiresAt,
     });
   }
 

@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import type {
   AvailableStockPage,
   AvailableStockStatusFilter,
@@ -31,8 +32,46 @@ import type {
   RetroactiveEntityType,
   RoleKey,
   StaffUser,
-  WarehouseSummary,
 } from "@connector-platform/inventory";
+import type { SlipPreviewState } from "./sections/SlipPreviewModal";
+import type { RbacMetadataPayload } from "./sections/UsersRbacSection";
+
+function SectionSkeleton({ label }: { label: string }) {
+  return (
+    <div className="card" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ fontWeight: 700, color: "#1B498E", fontSize: 15 }}>Đang tải {label}...</div>
+      <div style={{ height: 14, width: "60%", background: "#EEF2F7", borderRadius: 6 }} />
+      <div style={{ height: 14, width: "85%", background: "#F3F4F6", borderRadius: 6 }} />
+      <div style={{ height: 90, width: "100%", background: "#F9FAFB", borderRadius: 8, border: "1px solid #E5E7EB" }} />
+    </div>
+  );
+}
+
+const SlipPreviewModal = dynamic(() => import("./sections/SlipPreviewModal"), {
+  ssr: false,
+  loading: () => (
+    <div className="modal-backdrop">
+      <div className="modal-box" style={{ maxWidth: 420, textAlign: "center", padding: 24 }}>
+        Đang tải bản xem trước phiếu...
+      </div>
+    </div>
+  ),
+});
+
+const DisposalSection = dynamic(() => import("./sections/DisposalSection"), {
+  ssr: false,
+  loading: () => <SectionSkeleton label="Khu chờ hủy & Báo cáo xuất hủy" />,
+});
+
+const EodRetroactiveSection = dynamic(() => import("./sections/EodRetroactiveSection"), {
+  ssr: false,
+  loading: () => <SectionSkeleton label="Duyệt hồi tố & Chốt sổ NXT 22h" />,
+});
+
+const UsersRbacSection = dynamic(() => import("./sections/UsersRbacSection"), {
+  ssr: false,
+  loading: () => <SectionSkeleton label="Tài khoản & Phân quyền" />,
+});
 import {
   CLIENT_MENU_DEFINITIONS as MENU_DEFINITIONS,
   createClientDefaultMenuVisibilityMap as createDefaultMenuVisibilityMap,
@@ -101,15 +140,6 @@ const SIDEBAR_MENU_META: ReadonlyArray<{ id: MenuKey; icon: string; vi: string; 
   { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
   { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
 ];
-
-interface RbacMetadataPayload {
-  roles: Array<{ key: RoleKey; labelVi: string; labelEn: string }>;
-  permissions: Array<{ code: PermissionCode; group: string; descVi: string; descEn: string }>;
-  role_permissions: Record<RoleKey, PermissionCode[]>;
-  users: StaffUser[];
-  pending_users: StaffUser[];
-  warehouses: WarehouseSummary[];
-}
 
 const ROLE_OPTIONS: Array<{ key: RoleKey; vi: string; en: string }> = [
   { key: "OWNER", vi: "Chủ doanh nghiệp", en: "Owner" },
@@ -391,11 +421,7 @@ export function WebAdminApp({
   const [refundTarget, setRefundTarget] = useState<OrderRecord | null>(null);
   const [refundForm, setRefundForm] = useState({ amount: 0, method: "BANK_TRANSFER" as "BANK_TRANSFER" | "CASH", transaction_ref: "VCB-20261229-001", note: "" });
 
-  const [slipPreview, setSlipPreview] = useState<
-    | { kind: "PROVISIONAL"; order: OrderRecord; fileBase: string }
-    | { kind: "INBOUND" | "OUTBOUND"; doc: InventoryDocumentRecord; fileBase: string }
-    | null
-  >(null);
+  const [slipPreview, setSlipPreview] = useState<SlipPreviewState | null>(null);
 
   const [showUserModal, setShowUserModal] = useState(false);
   const [userForm, setUserForm] = useState({ full_name: "", account_identifier: "", role: "SALES" as RoleKey });
@@ -915,38 +941,6 @@ export function WebAdminApp({
     }
   };
 
-  const downloadSlipZaloPng = () => {
-    if (!slipPreview) return;
-    const canvas = document.createElement("canvas");
-    canvas.width = 1080;
-    canvas.height = 720;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = "#7A1C24";
-    ctx.lineWidth = 6;
-    ctx.strokeRect(24, 24, canvas.width - 48, canvas.height - 48);
-    ctx.fillStyle = "#7A1C24";
-    ctx.font = "bold 32px 'Be Vietnam Pro', Inter, sans-serif";
-    const title =
-      slipPreview.kind === "PROVISIONAL"
-        ? "PHIẾU TẠM TÍNH — KHO XƯỞNG BÌNH AN"
-        : slipPreview.kind === "INBOUND"
-          ? "PHIẾU NHẬP KHO — KHO XƯỞNG BÌNH AN"
-          : "PHIẾU XUẤT KHO — KHO XƯỞNG BÌNH AN";
-    ctx.fillText(title, 56, 92);
-    ctx.font = "600 22px 'Be Vietnam Pro', Inter, sans-serif";
-    ctx.fillStyle = "#1B498E";
-    const code = slipPreview.kind === "PROVISIONAL" ? slipPreview.order.order_no : slipPreview.doc.document_no;
-    ctx.fillText(`Số phiếu: ${code}  |  File: ${slipPreview.fileBase}.png`, 56, 138);
-    const link = document.createElement("a");
-    link.download = `${slipPreview.fileBase}.png`;
-    link.href = canvas.toDataURL("image/png");
-    link.click();
-    showToast(`Đã tải ảnh Zalo: ${slipPreview.fileBase}.png`);
-  };
-
   const handleCreateOrder = async () => {
     try {
       await apiFetch("/api/inventory/orders", {
@@ -1447,6 +1441,25 @@ export function WebAdminApp({
       setDetailDoc({ kind, doc: fresh });
     } catch {
       // Keep list row snapshot if detail reload fails
+    }
+  };
+
+  const openSlipPreviewForDoc = async (
+    kind: "INBOUND" | "OUTBOUND",
+    doc: InventoryDocumentRecord,
+    fileBase: string,
+  ) => {
+    if (doc.items.length > 0) {
+      setSlipPreview({ kind, doc, fileBase });
+      return;
+    }
+    try {
+      const fresh = await apiFetch<InventoryDocumentRecord>(
+        `/api/inventory/${kind === "INBOUND" ? "inbound" : "outbound"}/${doc.id}`,
+      );
+      setSlipPreview({ kind, doc: fresh, fileBase });
+    } catch {
+      setSlipPreview({ kind, doc, fileBase });
     }
   };
 
@@ -3229,7 +3242,13 @@ export function WebAdminApp({
                                 <button
                                   type="button"
                                   className="btn btn-outline btn-sm"
-                                  onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}
+                                  onClick={() =>
+                                    void openSlipPreviewForDoc(
+                                      "INBOUND",
+                                      doc,
+                                      `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}`,
+                                    )
+                                  }
                                 >
                                   In / Zalo
                                 </button>
@@ -3388,7 +3407,13 @@ export function WebAdminApp({
                                   <button
                                     type="button"
                                     className="btn btn-outline btn-sm"
-                                    onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}
+                                    onClick={() =>
+                                      void openSlipPreviewForDoc(
+                                        "OUTBOUND",
+                                        doc,
+                                        `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}`,
+                                      )
+                                    }
                                   >
                                     In / Zalo
                                   </button>
@@ -3409,334 +3434,31 @@ export function WebAdminApp({
 
           {/* 5A. DEDICATED SCREEN: KHU CHỜ HỦY & BÁO CÁO XUẤT HỦY (FLOOR_METER ODD-LOT + DISPOSAL_HOLD) */}
           {section === "disposal" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 20 }}>Khu chờ hủy &amp; Báo cáo xuất hủy</h2>
-                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
-                    {DISPOSAL_HEADER_DESCRIPTION}
-                  </p>
-                </div>
-                {perms.has("outbound.view") && menuVisibility.outbound && (
-                  <button
-                    type="button"
-                    className="btn btn-outline"
-                    onClick={() => {
-                      setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
-                      setSection("outbound");
-                      if (typeof window !== "undefined") {
-                        window.history.replaceState(null, "", "/?tab=outbound");
-                      }
-                    }}
-                  >
-                    Xem phiếu xuất hủy (PXH) ↗
-                  </button>
-                )}
-              </div>
-
-              {/* Disposal KPI Summary Strip */}
-              {oddLotOverview && (
-                <div className="kpi-grid">
-                  <div className="kpi-card">
-                    <div className="kpi-label">Cấu hình làm tròn bán</div>
-                    <div className="kpi-value" style={{ fontSize: 17, color: "#1B498E" }}>{oddLotOverview.rounding_mode}</div>
-                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>VD: 0.5m → bán 0m; 1.5m → bán 1m</div>
-                  </div>
-                  <div className="kpi-card" style={{ borderLeft: "4px solid #EAB308" }}>
-                    <div className="kpi-label">SKU có vải lẻ (&lt; 1m)</div>
-                    <div className="kpi-value" style={{ color: "#854d0e" }}>{oddLotOverview.suggestions.length} SKU</div>
-                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Đề xuất tạo phiếu xuất hủy 2 bước</div>
-                  </div>
-                  <div className="kpi-card">
-                    <div className="kpi-label">Tổng SL hàng đã xuất hủy</div>
-                    <div className="kpi-value" style={{ color: "#7A1C24" }}>
-                      {oddLotOverview.summary.total_disposed_qty} m
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>
-                      {oddLotOverview.summary.confirmed_slip_count} phiếu đã xác nhận • {oddLotOverview.summary.pending_slip_count} chờ duyệt
-                    </div>
-                  </div>
-                  <div className="kpi-card">
-                    <div className="kpi-label">Tổng giá trị hàng đã hủy</div>
-                    <div className="kpi-value" style={{ color: "#7A1C24" }}>
-                      {canSeeCost && typeof oddLotOverview.summary.total_disposed_value === "number"
-                        ? fmtMoney(oddLotOverview.summary.total_disposed_value, lang)
-                        : <span style={{ fontSize: 13, color: "#94a3b8", fontStyle: "italic" }}>Ẩn theo vai trò</span>}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Theo dõi riêng giá trị xuất hủy</div>
-                  </div>
-                </div>
-              )}
-
-              {/* Odd-Lot (< 1m) Disposal Suggestions Table */}
-              {oddLotOverview && (
-                <div className="card-table" style={{ borderColor: oddLotOverview.suggestions.length > 0 ? "#fde047" : "#e5e7eb" }}>
-                  <div style={{ padding: "12px 16px", background: "#FEFCE8", borderBottom: "1px solid #FDE047", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <div>
-                      <strong style={{ color: "#854d0e", fontSize: 14 }}>
-                        Đề xuất xuất hủy vải lẻ (&lt; 1m) ({oddLotOverview.suggestions.length})
-                      </strong>
-                      <div style={{ fontSize: 12, color: "#713f12" }}>
-                        Phát hiện tự động phần vải lẻ (&lt; 1m). Bước 1: Tạo phiếu xuất hủy → Bước 2: Mở chi tiết phiếu tại mục Phiếu xuất kho để xác nhận hủy.
-                      </div>
-                    </div>
-                  </div>
-                  {oddLotOverview.suggestions.length === 0 ? (
-                    <div style={{ padding: 16, fontSize: 13, color: "#4B5563" }}>
-                      Hiện không có SKU vải nào phát sinh phần lẻ (&lt; 1m).
-                    </div>
-                  ) : (
-                    <div className="table-scroll">
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Mã SP</th>
-                            <th>Tên sản phẩm</th>
-                            <th>Vị trí</th>
-                            <th className="num">Tồn thực tế</th>
-                            <th className="num">Khả dụng bán (FLOOR)</th>
-                            <th className="num">SL lẻ (&lt; 1m)</th>
-                            <th className="num">Đơn giá vốn</th>
-                            <th className="num">Giá trị dự kiến hủy</th>
-                            <th className="num">Thao tác (Bước 1)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {oddLotOverview.suggestions.map((s) => (
-                            <tr key={s.product_id}>
-                              <td style={{ fontWeight: 700, fontFamily: "monospace", color: "#1B498E" }}>
-                                {s.sku_code}{s.width_cm ? ` (${s.width_cm}cm)` : ""}
-                              </td>
-                              <td>
-                                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                                  <span className="swatch" style={{ background: s.color_hex }} />
-                                  <span>{s.product_name}</span>
-                                </div>
-                              </td>
-                              <td><span className="badge badge-sky">{s.location_code ?? "DEFAULT"}</span></td>
-                              <td className="num">{s.on_hand_qty} {s.unit}</td>
-                              <td className="num" style={{ color: "#047857", fontWeight: 700 }}>{s.sellable_floor_qty} {s.unit}</td>
-                              <td className="num" style={{ color: "#7A1C24", fontWeight: 800 }}>{s.odd_lot_qty} {s.unit}</td>
-                              <td className="num">
-                                {canSeeCost && typeof s.unit_cost === "number"
-                                  ? fmtMoney(s.unit_cost, lang)
-                                  : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                              </td>
-                              <td className="num" style={{ fontWeight: 700, color: "#7A1C24" }}>
-                                {canSeeCost && typeof s.estimated_disposal_value === "number"
-                                  ? fmtMoney(s.estimated_disposal_value, lang)
-                                  : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                              </td>
-                              <td className="num">
-                                {s.has_pending_disposal_slip ? (
-                                  <span className="badge badge-gold">Đã có phiếu chờ duyệt</span>
-                                ) : (
-                                  <button
-                                    className="btn btn-primary btn-sm"
-                                    disabled={!perms.has("outbound.create")}
-                                    onClick={() => void handleCreateOddLotDisposal(s.product_id, s.sku_code, s.odd_lot_qty)}
-                                  >
-                                    Tạo phiếu xuất hủy
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* KHU CHỜ HỦY (DISPOSAL_HOLD) — LỌC NGÀY / TUẦN & GỘP DUYỆT XUẤT HỦY 2 BƯỚC */}
-              {disposalHoldReport && (
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14, borderLeft: "4px solid #7A1C24" }}>
-                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                    <div>
-                      <h3 style={{ margin: 0, fontSize: 16, color: "#7A1C24" }}>
-                        Khu chờ hủy (DISPOSAL_HOLD) — Gộp duyệt xuất hủy 2 bước
-                      </h3>
-                      <p style={{ margin: "3px 0 0", fontSize: 12, color: "#4B5563" }}>
-                        Khúc dư đo thực tế khi xác nhận xuất hàng (opt-in cho SP có <code>supports_odd_lot_disposal = TRUE</code>) được đẩy vào <code>damaged_qty</code>, lọc theo ngày/tuần để Quản lý kho hoặc Kế toán kho gộp phiếu hủy.
-                      </p>
-                    </div>
-                    {(perms.has("outbound.create") || (perms.has("outbound.view") && perms.has("nxt.view_cost"))) && (
-                      <button
-                        className="btn btn-primary"
-                        disabled={selectedHoldIds.length === 0}
-                        onClick={() => void handleCreateBatchDisposalFromHolds()}
-                      >
-                        Gộp tạo phiếu xuất hủy ({selectedHoldIds.length} khúc)
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Date / Week Filters */}
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                    <button className={`chip ${holdFilter.preset === "ALL" ? "active" : ""}`} onClick={() => applyHoldDatePreset("ALL")}>Tất cả</button>
-                    <button className={`chip ${holdFilter.preset === "TODAY" ? "active" : ""}`} onClick={() => applyHoldDatePreset("TODAY")}>Hôm nay</button>
-                    <button className={`chip ${holdFilter.preset === "WEEK" ? "active" : ""}`} onClick={() => applyHoldDatePreset("WEEK")}>Tuần này (7 ngày)</button>
-                    <input
-                      type="date"
-                      className="input"
-                      style={{ width: 150 }}
-                      value={holdFilter.from}
-                      onChange={(e) => setHoldFilter((f) => ({ ...f, preset: "CUSTOM", from: e.target.value }))}
-                    />
-                    <span style={{ color: "#4B5563", fontSize: 12 }}>đến</span>
-                    <input
-                      type="date"
-                      className="input"
-                      style={{ width: 150 }}
-                      value={holdFilter.to}
-                      onChange={(e) => setHoldFilter((f) => ({ ...f, preset: "CUSTOM", to: e.target.value }))}
-                    />
-                    <select
-                      className="select"
-                      style={{ width: 190 }}
-                      value={holdFilter.status}
-                      onChange={(e) => setHoldFilter((f) => ({ ...f, status: e.target.value }))}
-                    >
-                      <option value="">Trạng thái: Tất cả</option>
-                      <option value="PENDING_DISPOSAL">Chờ gộp hủy</option>
-                      <option value="IN_DISPOSAL_SLIP">Đã gộp phiếu (B1)</option>
-                      <option value="DISPOSED">Đã xuất hủy (B2)</option>
-                    </select>
-                  </div>
-
-                  {/* Hold & Disposed Summary KPIs */}
-                  <div className="kpi-grid">
-                    <div className="kpi-card">
-                      <div className="kpi-label">Đang chờ hủy (DISPOSAL_HOLD)</div>
-                      <div className="kpi-value" style={{ color: "#b45309" }}>
-                        {disposalHoldReport.summary.pending_hold_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.pending_hold_count} khúc)</span>
-                      </div>
-                      <div style={{ fontSize: 12, color: "#4B5563", marginTop: 2 }}>
-                        Giá trị chờ hủy:{" "}
-                        <strong>
-                          {canSeeCost && typeof disposalHoldReport.summary.pending_hold_value === "number"
-                            ? fmtMoney(disposalHoldReport.summary.pending_hold_value, lang)
-                            : "Ẩn theo vai trò"}
-                        </strong>
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">Đã gộp phiếu chờ xác nhận (B1→B2)</div>
-                      <div className="kpi-value" style={{ color: "#1B498E" }}>
-                        {disposalHoldReport.summary.in_slip_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.in_slip_count} khúc)</span>
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">Đã xuất hủy từ khu chờ hủy</div>
-                      <div className="kpi-value" style={{ color: "#7A1C24" }}>
-                        {disposalHoldReport.summary.disposed_qty} m <span style={{ fontSize: 13, fontWeight: 600 }}>({disposalHoldReport.summary.disposed_count} khúc)</span>
-                      </div>
-                      <div style={{ fontSize: 12, color: "#4B5563", marginTop: 2 }}>
-                        Giá trị đã hủy:{" "}
-                        <strong>
-                          {canSeeCost && typeof disposalHoldReport.summary.disposed_value === "number"
-                            ? fmtMoney(disposalHoldReport.summary.disposed_value, lang)
-                            : "Ẩn theo vai trò"}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Hold Lots Table */}
-                  {disposalHoldReport.items.length === 0 ? (
-                    <div style={{ fontSize: 13, color: "#4B5563", padding: "6px 0" }}>
-                      Chưa có khúc dư nào trong khu chờ hủy theo bộ lọc hiện tại.
-                    </div>
-                  ) : (
-                    <div className="table-scroll" style={{ border: "1px solid #e5e7eb", borderRadius: 10 }}>
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th style={{ width: 38 }}>
-                              <input
-                                type="checkbox"
-                                aria-label="Chọn tất cả khúc chờ hủy"
-                                checked={
-                                  disposalHoldReport.items.filter((h) => h.status === "PENDING_DISPOSAL").length > 0 &&
-                                  disposalHoldReport.items
-                                    .filter((h) => h.status === "PENDING_DISPOSAL")
-                                    .every((h) => selectedHoldIds.includes(h.id))
-                                }
-                                onChange={(e) => {
-                                  if (e.target.checked) {
-                                    setSelectedHoldIds(
-                                      disposalHoldReport.items
-                                        .filter((h) => h.status === "PENDING_DISPOSAL")
-                                        .map((h) => h.id),
-                                    );
-                                  } else {
-                                    setSelectedHoldIds([]);
-                                  }
-                                }}
-                              />
-                            </th>
-                            <th>Mã tem chờ hủy</th>
-                            <th>Phiếu xuất gốc</th>
-                            <th>Mã SP</th>
-                            <th className="num">SL đo thực tế</th>
-                            <th>Lý do</th>
-                            <th className="num">Đơn giá vốn</th>
-                            <th className="num">Giá trị chờ hủy</th>
-                            <th>Trạng thái / Phiếu hủy</th>
-                            <th>Ngày ghi nhận</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {disposalHoldReport.items.map((h) => {
-                            const selectable = h.status === "PENDING_DISPOSAL";
-                            return (
-                              <tr key={h.id}>
-                                <td>
-                                  <input
-                                    type="checkbox"
-                                    disabled={!selectable}
-                                    checked={selectedHoldIds.includes(h.id)}
-                                    onChange={(e) => {
-                                      setSelectedHoldIds((prev) =>
-                                        e.target.checked ? [...prev, h.id] : prev.filter((id) => id !== h.id),
-                                      );
-                                    }}
-                                  />
-                                </td>
-                                <td style={{ fontFamily: "monospace", fontWeight: 700, color: "#7A1C24" }}>{h.label_code}</td>
-                                <td style={{ fontFamily: "monospace", color: "#1B498E" }}>{h.source_outbound_no}</td>
-                                <td style={{ fontWeight: 600 }}>
-                                  {h.sku_code} — {h.product_name}
-                                </td>
-                                <td className="num" style={{ fontWeight: 800 }}>{h.qty} {h.unit}</td>
-                                <td><span className="badge badge-gold">{h.reason}</span></td>
-                                <td className="num">
-                                  {canSeeCost && typeof h.unit_cost === "number"
-                                    ? fmtMoney(h.unit_cost, lang)
-                                    : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                                </td>
-                                <td className="num" style={{ fontWeight: 700, color: "#7A1C24" }}>
-                                  {canSeeCost && typeof h.hold_value === "number"
-                                    ? fmtMoney(h.hold_value, lang)
-                                    : <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 11.5 }}>Ẩn theo vai trò</span>}
-                                </td>
-                                <td>
-                                  <span className={`badge ${h.status === "DISPOSED" ? "badge-emerald" : h.status === "IN_DISPOSAL_SLIP" ? "badge-sky" : "badge-amber"}`}>
-                                    {h.status === "PENDING_DISPOSAL" ? "Chờ gộp hủy" : h.status === "IN_DISPOSAL_SLIP" ? `Gộp ${h.disposal_document_no ?? "PXH"}` : "Đã hủy"}
-                                  </span>
-                                </td>
-                                <td className="tabular">{h.created_at.slice(0, 10)}</td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+            <DisposalSection
+              headerDescription={DISPOSAL_HEADER_DESCRIPTION}
+              oddLotOverview={oddLotOverview}
+              disposalHoldReport={disposalHoldReport}
+              holdFilter={holdFilter}
+              selectedHoldIds={selectedHoldIds}
+              canSeeCost={canSeeCost}
+              lang={lang}
+              perms={perms}
+              menuVisibility={menuVisibility}
+              onOpenOutboundDisposal={() => {
+                setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
+                setSection("outbound");
+                if (typeof window !== "undefined") {
+                  window.history.replaceState(null, "", "/?tab=outbound");
+                }
+              }}
+              onCreateOddLotDisposal={(productId, skuCode, oddLotQty) =>
+                void handleCreateOddLotDisposal(productId, skuCode, oddLotQty)
+              }
+              onCreateBatchDisposalFromHolds={() => void handleCreateBatchDisposalFromHolds()}
+              onApplyHoldDatePreset={applyHoldDatePreset}
+              onChangeHoldFilter={setHoldFilter}
+              onChangeSelectedHoldIds={setSelectedHoldIds}
+            />
           )}
 
           {/* 5B. FR-NOTI: IN-APP NOTIFICATION CENTER */}
@@ -3855,558 +3577,68 @@ export function WebAdminApp({
 
           {/* 5C. RETROACTIVE APPROVALS (<= 1 MONTH) & EOD 22:00-23:59 SNAPSHOTS */}
           {section === "eod" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 20 }}>Duyệt hồi tố (&le; 1 tháng) &amp; Chốt sổ NXT 22:00–23:59 (UTC+7)</h2>
-                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
-                    Chặn cứng sửa/hủy quá 1 tháng (<code>RETROACTIVE_PERIOD_EXCEEDED</code>). Yêu cầu hợp lệ tạo link duyệt 1 lần qua email; sau duyệt đánh dấu <code>is_dirty = TRUE</code> để job cuối ngày tính lại WAC và chốt <code>closing(D) == opening(D+1)</code>.
-                  </p>
-                </div>
-                {(perms.has("inbound.confirm") || perms.has("nxt.view_cost") || perms.has("users.manage")) && (
-                  <button className="btn btn-primary" onClick={() => void handleRunEodJob()}>
-                    ▶ Chạy Job cuối ngày ngay (Idempotent)
-                  </button>
-                )}
-              </div>
-
-              <div className="kpi-grid">
-                <div className="kpi-card">
-                  <div className="kpi-label">Khung lịch chạy job cuối ngày</div>
-                  <div className="kpi-value" style={{ fontSize: 17, color: "#1B498E" }}>22:00 – 23:59 UTC+7</div>
-                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Cron: <code>0 22 * * *</code> (Asia/Ho_Chi_Minh) + pg_advisory_lock</div>
-                </div>
-                <div className="kpi-card" style={{ borderLeft: "4px solid #EAB308" }}>
-                  <div className="kpi-label">Yêu cầu hồi tố chờ duyệt</div>
-                  <div className="kpi-value" style={{ color: "#854d0e" }}>
-                    {retroRequests.filter((r) => r.status === "PENDING_APPROVAL").length} yêu cầu
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Giới hạn hồi tố: tối đa 1 tháng</div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Snapshot NXT đang đánh dấu dirty</div>
-                  <div className="kpi-value" style={{ color: "#7A1C24" }}>
-                    {dailySnapshots.filter((s) => s.is_dirty).length} dòng
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>Sẽ tự tính lại trong khung 22:00–23:59</div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Lần chạy job cuối gần nhất</div>
-                  <div className="kpi-value" style={{ fontSize: 16, color: "#047857" }}>
-                    {jobRuns[0] ? `${jobRuns[0].status} (${jobRuns[0].snapshots_upserted})` : "Chưa chạy"}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "#4B5563", marginTop: 2 }}>
-                    {jobRuns[0] ? `${jobRuns[0].start_date} → ${jobRuns[0].end_date}` : "Bấm chạy ngay để tạo snapshot đầu tiên"}
-                  </div>
-                </div>
-              </div>
-
-              {/* Submit Retroactive Edit/Cancel Request Form */}
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <h3 style={{ margin: 0, fontSize: 15.5, color: "#111827" }}>Gửi yêu cầu sửa / hủy chứng từ quá khứ (&le; 1 tháng)</h3>
-                <div className="filter-grid">
-                  <div>
-                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Loại chứng từ</label>
-                    <select
-                      className="select"
-                      value={retroForm.entity_type}
-                      onChange={(e) => setRetroForm((f) => ({ ...f, entity_type: e.target.value as RetroactiveEntityType }))}
-                    >
-                      <option value="INBOUND">Phiếu nhập (INBOUND)</option>
-                      <option value="OUTBOUND">Phiếu xuất (OUTBOUND)</option>
-                      <option value="ORDER">Đơn hàng (ORDER)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Mã phiếu / Mã đơn (VD: PN-2026-001)</label>
-                    <input
-                      className="input"
-                      value={retroForm.entity_id}
-                      onChange={(e) => setRetroForm((f) => ({ ...f, entity_id: e.target.value }))}
-                      placeholder="PN-2026-001 hoặc UUID"
-                    />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Hành động</label>
-                    <select
-                      className="select"
-                      value={retroForm.action_type}
-                      onChange={(e) => setRetroForm((f) => ({ ...f, action_type: e.target.value as RetroactiveActionType }))}
-                    >
-                      <option value="EDIT">Sửa hồi tố (EDIT)</option>
-                      <option value="CANCEL">Hủy hồi tố (CANCEL)</option>
-                    </select>
-                  </div>
-                  {retroForm.action_type === "EDIT" && (
-                    <>
-                      <div>
-                        <label style={{ fontSize: 11.5, color: "#4B5563" }}>SL mới (tùy chọn)</label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          className="input"
-                          value={retroForm.new_qty}
-                          onChange={(e) => setRetroForm((f) => ({ ...f, new_qty: e.target.value }))}
-                          placeholder="VD: 95"
-                        />
-                      </div>
-                      <div>
-                        <label style={{ fontSize: 11.5, color: "#4B5563" }}>Đơn giá nhập mới (tùy chọn)</label>
-                        <input
-                          type="number"
-                          className="input"
-                          value={retroForm.new_unit_cost}
-                          onChange={(e) => setRetroForm((f) => ({ ...f, new_unit_cost: e.target.value }))}
-                          placeholder="VD: 90000"
-                        />
-                      </div>
-                    </>
-                  )}
-                  <div>
-                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Email người duyệt (mặc định Chủ DN)</label>
-                    <input
-                      type="email"
-                      className="input"
-                      value={retroForm.approver_email}
-                      onChange={(e) => setRetroForm((f) => ({ ...f, approver_email: e.target.value }))}
-                      placeholder="owner@binhan.vn"
-                    />
-                  </div>
-                  <div style={{ gridColumn: "1 / -1" }}>
-                    <label style={{ fontSize: 11.5, color: "#4B5563" }}>Lý do sửa/hủy hồi tố (bắt buộc)</label>
-                    <input
-                      className="input"
-                      value={retroForm.reason}
-                      onChange={(e) => setRetroForm((f) => ({ ...f, reason: e.target.value }))}
-                      placeholder="VD: NCC xuất hóa đơn điều chỉnh giá vốn đợt nhập ngày 20/12"
-                    />
-                  </div>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  {lastApprovalLink ? (
-                    <div style={{ fontSize: 12, color: "#1B498E" }}>
-                      Link duyệt 1 lần (qua email):{" "}
-                      <a href={lastApprovalLink} style={{ fontFamily: "monospace", color: "#7A1C24" }}>{lastApprovalLink}</a>
-                    </div>
-                  ) : <span />}
-                  <button className="btn btn-primary" onClick={() => void handleSubmitRetroRequest()}>
-                    Gửi yêu cầu &amp; Email duyệt 1 lần
-                  </button>
-                </div>
-              </div>
-
-              {/* Retroactive Approval Queue */}
-              <div className="card-table">
-                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
-                  Hàng đợi phê duyệt hồi tố ({retroRequests.length})
-                </div>
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Chứng từ</th>
-                        <th>Ngày CT</th>
-                        <th>Hành động</th>
-                        <th>Lý do</th>
-                        <th>Diff đề xuất</th>
-                        <th>Người duyệt</th>
-                        <th>Trạng thái</th>
-                        <th className="num">Thao tác</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {retroRequests.map((r) => (
-                        <tr key={r.id}>
-                          <td style={{ fontFamily: "monospace", fontWeight: 700, color: "#1B498E" }}>
-                            {r.entity_no} <span className="badge">{r.entity_type}</span>
-                          </td>
-                          <td className="tabular">{r.document_date}</td>
-                          <td><span className="badge badge-gold">{r.action_type}</span></td>
-                          <td style={{ maxWidth: 260, whiteSpace: "normal" }}>{r.reason}</td>
-                          <td style={{ fontFamily: "monospace", fontSize: 11.5 }}>{JSON.stringify(r.new_values)}</td>
-                          <td style={{ fontSize: 12 }}>{r.approver_email ?? "Chủ DN"}</td>
-                          <td>
-                            <span className={`badge ${r.status === "APPROVED" ? "badge-emerald" : r.status === "REJECTED" ? "badge-rose" : "badge-amber"}`}>
-                              {r.status}
-                            </span>
-                          </td>
-                          <td className="num" style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            {r.status === "PENDING_APPROVAL" && (
-                              <>
-                                <button className="btn btn-primary btn-sm" onClick={() => void handleReviewRetroRequest(r.id, "APPROVE")}>
-                                  Phê duyệt
-                                </button>
-                                <button className="btn btn-danger-outline btn-sm" onClick={() => void handleReviewRetroRequest(r.id, "REJECT")}>
-                                  Từ chối
-                                </button>
-                              </>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                      {retroRequests.length === 0 && (
-                        <tr><td colSpan={8} style={{ textAlign: "center", padding: 20, color: "#4B5563" }}>Chưa có yêu cầu sửa/hủy hồi tố nào.</td></tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Daily Inventory Snapshots Table */}
-              <div className="card-table">
-                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
-                  Snapshot tồn đầu/cuối kỳ NXT theo ngày (daily_inventory_snapshots — {dailySnapshots.length} dòng)
-                </div>
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Ngày chốt</th>
-                        <th>Mã SP</th>
-                        <th className="num">SL đầu kỳ</th>
-                        <th className="num">GT đầu kỳ</th>
-                        <th className="num">SL nhập</th>
-                        <th className="num">SL xuất</th>
-                        <th className="num">SL cuối kỳ</th>
-                        <th className="num">GT cuối kỳ</th>
-                        <th className="num">Giá vốn</th>
-                        <th>Trạng thái</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dailySnapshots.slice(0, 40).map((s) => (
-                        <tr key={s.id}>
-                          <td className="tabular" style={{ fontWeight: 700 }}>{s.snapshot_date}</td>
-                          <td style={{ fontFamily: "monospace", color: "#1B498E", fontWeight: 700 }}>
-                            {s.sku_code}{s.width_cm ? ` (${s.width_cm}cm)` : ""}
-                          </td>
-                          <td className="num">{s.opening_qty}</td>
-                          <td className="num">{canSeeCost && typeof s.opening_value === "number" ? fmtMoney(s.opening_value, lang) : "Ẩn theo vai trò"}</td>
-                          <td className="num" style={{ color: "#047857" }}>+{s.inbound_qty}</td>
-                          <td className="num" style={{ color: "#be123c" }}>-{s.outbound_qty}</td>
-                          <td className="num" style={{ fontWeight: 800 }}>{s.closing_qty}</td>
-                          <td className="num" style={{ fontWeight: 700 }}>{canSeeCost && typeof s.closing_value === "number" ? fmtMoney(s.closing_value, lang) : "Ẩn theo vai trò"}</td>
-                          <td className="num">{canSeeCost && typeof s.unit_cost === "number" ? fmtMoney(s.unit_cost, lang) : "Ẩn theo vai trò"}</td>
-                          <td>
-                            <span className={`badge ${s.is_dirty ? "badge-rose" : "badge-emerald"}`}>
-                              {s.is_dirty ? "DIRTY (Chờ job 22h)" : "Đã chốt"}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                      {dailySnapshots.length === 0 && (
-                        <tr><td colSpan={10} style={{ textAlign: "center", padding: 20, color: "#4B5563" }}>Chưa có snapshot ngày nào. Bấm "Chạy Job cuối ngày ngay" để chốt tồn.</td></tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Job Run Audit Log */}
-              <div className="card-table">
-                <div style={{ padding: "12px 16px", background: "#EEF2F7", borderBottom: "1px solid #d1d5db", fontWeight: 700, color: "#1B498E" }}>
-                  Lịch sử chạy job cuối ngày (inventory_job_runs)
-                </div>
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Tên Job</th>
-                        <th>Khung giờ</th>
-                        <th>Khoảng ngày</th>
-                        <th className="num">SKU tính lại</th>
-                        <th className="num">Snapshot chốt</th>
-                        <th>Trạng thái</th>
-                        <th>Thời điểm chạy</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {jobRuns.map((j) => (
-                        <tr key={j.id}>
-                          <td style={{ fontFamily: "monospace", fontWeight: 700 }}>{j.job_name}</td>
-                          <td>{j.schedule_window_tz}</td>
-                          <td className="tabular">{j.start_date} → {j.end_date}</td>
-                          <td className="num">{j.products_recalculated}</td>
-                          <td className="num" style={{ fontWeight: 700 }}>{j.snapshots_upserted}</td>
-                          <td><span className={`badge ${j.status === "COMPLETED" ? "badge-emerald" : "badge-amber"}`}>{j.status}</span></td>
-                          <td className="tabular">{j.started_at.slice(0, 19).replace("T", " ")}</td>
-                        </tr>
-                      ))}
-                      {jobRuns.length === 0 && (
-                        <tr><td colSpan={7} style={{ textAlign: "center", padding: 18, color: "#4B5563" }}>Chưa có lịch sử chạy job.</td></tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
+            <EodRetroactiveSection
+              retroRequests={retroRequests}
+              dailySnapshots={dailySnapshots}
+              jobRuns={jobRuns}
+              retroForm={retroForm}
+              lastApprovalLink={lastApprovalLink}
+              canSeeCost={canSeeCost}
+              lang={lang}
+              perms={perms}
+              onRunEodJob={() => void handleRunEodJob()}
+              onSubmitRetroRequest={() => void handleSubmitRetroRequest()}
+              onReviewRetroRequest={(id, decision) => void handleReviewRetroRequest(id, decision)}
+              onChangeRetroForm={setRetroForm}
+            />
           )}
 
           {/* 6. USERS & 26-PERMISSION RBAC MATRIX */}
           {section === "users" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              {!rbacMeta ? (
-                <div className="card">Vai trò <strong>{role}</strong> không có quyền quản trị tài khoản & phân quyền (<code>users.manage</code>).</div>
-              ) : (
-                <>
-                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                    <div>
-                      <h2 style={{ margin: 0, fontSize: 20 }}>Tài khoản & Phân quyền (26 quyền nguyên tử)</h2>
-                    </div>
-                    {usersTab === "list" && (
-                      <button className="btn btn-emerald" onClick={() => setShowUserModal(true)}>+ Thêm nhân sự</button>
-                    )}
-                  </div>
-
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button className={`chip ${usersTab === "list" ? "active" : ""}`} onClick={() => setUsersTab("list")}>Danh sách nhân sự</button>
-                    <button className={`chip ${usersTab === "matrix" ? "active" : ""}`} onClick={() => setUsersTab("matrix")}>Quyền theo vai trò (26×5)</button>
-                  </div>
-
-                  {usersTab === "list" ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                      {/* PENDING GMAIL APPROVALS */}
-                      <div className="card" style={{ borderColor: (rbacMeta.pending_users?.length ?? 0) > 0 ? "#fcd34d" : "#e2e8f0", background: (rbacMeta.pending_users?.length ?? 0) > 0 ? "#fffbeb" : "#fff" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                          <div>
-                            <h3 style={{ margin: 0, fontSize: 15.5, color: "#92400e" }}>
-                              Tài khoản chờ duyệt ({rbacMeta.pending_users?.length ?? 0})
-                            </h3>
-                            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716c" }}>
-                              Nhân sự đăng nhập Gmail cá nhân lần đầu sẽ ở trạng thái <code>PENDING_APPROVAL</code> và bị RLS chặn hoàn toàn dữ liệu kho cho đến khi Admin chọn vai trò & kho mặc định.
-                            </p>
-                          </div>
-                        </div>
-
-                        {(rbacMeta.pending_users?.length ?? 0) === 0 ? (
-                          <div style={{ fontSize: 12.5, color: "#64748b", padding: "8px 0" }}>
-                            Hiện không có tài khoản Gmail nào đang chờ phê duyệt.
-                          </div>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                            {rbacMeta.pending_users.map((u) => {
-                              const draft = getPendingDraft(u);
-                              return (
-                                <div
-                                  key={u.id}
-                                  style={{
-                                    background: "#fff",
-                                    border: "1px solid #fde68a",
-                                    borderRadius: 10,
-                                    padding: 12,
-                                    display: "grid",
-                                    gridTemplateColumns: "minmax(180px, 1.3fr) minmax(150px, 1fr) minmax(150px, 1fr) minmax(140px, 1fr) auto",
-                                    gap: 10,
-                                    alignItems: "center",
-                                  }}
-                                >
-                                  <div>
-                                    <div style={{ fontWeight: 700, fontSize: 13.5 }}>{u.full_name}</div>
-                                    <div style={{ fontFamily: "monospace", fontSize: 12, color: "#1d4ed8" }}>{u.email ?? u.account_identifier}</div>
-                                    <span className="badge badge-amber" style={{ marginTop: 4 }}>Chờ duyệt</span>
-                                  </div>
-                                  <div>
-                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Chọn vai trò</label>
-                                    <select
-                                      className="select"
-                                      value={draft.role}
-                                      onChange={(e) =>
-                                        setPendingDrafts((prev) => ({
-                                          ...prev,
-                                          [u.id]: { ...draft, role: e.target.value as RoleKey },
-                                        }))
-                                      }
-                                    >
-                                      {(rbacMeta.roles?.length
-                                        ? rbacMeta.roles.map((r) => ({ key: r.key, vi: r.labelVi }))
-                                        : ROLE_OPTIONS
-                                      ).map((r) => (
-                                        <option key={r.key} value={r.key}>{r.vi}</option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                  <div>
-                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Kho mặc định</label>
-                                    <select
-                                      className="select"
-                                      value={draft.warehouse_id}
-                                      onChange={(e) =>
-                                        setPendingDrafts((prev) => ({
-                                          ...prev,
-                                          [u.id]: { ...draft, warehouse_id: e.target.value },
-                                        }))
-                                      }
-                                    >
-                                      {(rbacMeta.warehouses ?? []).map((w) => (
-                                        <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                  <div>
-                                    <label style={{ fontSize: 11, color: "#64748b", display: "block", marginBottom: 3 }}>Ghi chú / Lý do từ chối</label>
-                                    <input
-                                      className="input"
-                                      value={draft.note}
-                                      onChange={(e) =>
-                                        setPendingDrafts((prev) => ({
-                                          ...prev,
-                                          [u.id]: { ...draft, note: e.target.value },
-                                        }))
-                                      }
-                                      placeholder="Tùy chọn..."
-                                    />
-                                  </div>
-                                  <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                                    <button className="btn btn-emerald btn-sm" onClick={() => void handleApprovePendingUser(u)}>
-                                      Duyệt & Cấp quyền
-                                    </button>
-                                    <button className="btn btn-danger-outline btn-sm" onClick={() => void handleRejectPendingUser(u)}>
-                                      Từ chối
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* ACTIVE / SUSPENDED / REJECTED STAFF TABLE */}
-                      <div className="card-table">
-                        <div className="table-scroll">
-                          <table className="data-table">
-                            <thead>
-                              <tr>
-                                <th>Họ tên</th>
-                                <th>Email / Tài khoản</th>
-                                <th>Kho mặc định</th>
-                                <th>Vai trò</th>
-                                <th>Session Ver</th>
-                                <th>Trạng thái</th>
-                                <th className="num">Thao tác</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {rbacMeta.users
-                                .filter((u) => u.status !== "PENDING_APPROVAL")
-                                .map((u) => {
-                                  const whName =
-                                    rbacMeta.warehouses?.find((w) => w.id === u.default_warehouse_id)?.name ??
-                                    u.default_warehouse_id ??
-                                    "—";
-                                  return (
-                                    <tr key={u.id}>
-                                      <td style={{ fontWeight: 600 }}>{u.full_name}</td>
-                                      <td style={{ fontFamily: "monospace", fontSize: 12.5 }}>{u.email ?? u.account_identifier}</td>
-                                      <td style={{ fontSize: 12 }}>{whName}</td>
-                                      <td>
-                                        {u.role ? (
-                                          <select
-                                            className="select"
-                                            style={{ width: "auto" }}
-                                            value={u.role}
-                                            onChange={async (e) => {
-                                              await apiFetch(`/api/inventory/users/${u.id}/role`, {
-                                                method: "PATCH",
-                                                body: JSON.stringify({ role: e.target.value }),
-                                              });
-                                              showToast("Đã đổi vai trò & thu hồi phiên real-time.");
-                                              await refreshData();
-                                            }}
-                                          >
-                                            {ROLE_OPTIONS.map((r) => <option key={r.key} value={r.key}>{r.vi}</option>)}
-                                          </select>
-                                        ) : (
-                                          <span style={{ color: "#94a3b8", fontStyle: "italic", fontSize: 12 }}>Chưa gán</span>
-                                        )}
-                                      </td>
-                                      <td style={{ fontFamily: "monospace" }}>v{u.session_version}</td>
-                                      <td>
-                                        <span className={`badge ${u.status === "ACTIVE" ? "badge-emerald" : u.status === "REJECTED" ? "badge-amber" : "badge-rose"}`}>
-                                          {u.status === "ACTIVE" ? "Đang hoạt động" : u.status === "REJECTED" ? "Từ chối" : "Tạm khóa"}
-                                        </span>
-                                      </td>
-                                      <td className="num">
-                                        {u.status === "REJECTED" && !u.role ? (
-                                          <button
-                                            className="btn btn-emerald btn-sm"
-                                            onClick={() => void handleApprovePendingUser(u)}
-                                          >
-                                            Duyệt lại
-                                          </button>
-                                        ) : (
-                                          <button
-                                            className="btn btn-outline btn-sm"
-                                            onClick={async () => {
-                                              await apiFetch(`/api/inventory/users/${u.id}/status`, {
-                                                method: "PATCH",
-                                                body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
-                                              });
-                                              showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
-                                              await refreshData();
-                                            }}
-                                          >
-                                            {u.status === "ACTIVE" ? "Tạm khóa" : "Mở khóa"}
-                                          </button>
-                                        )}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="card-table">
-                      <div className="table-scroll">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Phân hệ</th>
-                              <th>Mã quyền</th>
-                              <th>Mô tả</th>
-                              {rbacMeta.roles.map((r) => <th key={r.key} style={{ textAlign: "center" }}>{r.labelVi}</th>)}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {rbacMeta.permissions.map((p) => (
-                              <tr key={p.code}>
-                                <td style={{ fontWeight: 600 }}>{p.group}</td>
-                                <td style={{ fontFamily: "monospace", color: "#1d4ed8" }}>{p.code}</td>
-                                <td>{p.descVi}</td>
-                                {rbacMeta.roles.map((r) => {
-                                  const checked = rbacMeta.role_permissions[r.key].includes(p.code);
-                                  const locked = r.key === "OWNER" && p.code === "users.manage";
-                                  return (
-                                    <td key={r.key} style={{ textAlign: "center" }}>
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        disabled={locked}
-                                        onChange={async (e) => {
-                                          await apiFetch(`/api/inventory/roles/${r.key}/permissions`, {
-                                            method: "PATCH",
-                                            body: JSON.stringify({ permission_code: p.code, granted: e.target.checked }),
-                                          });
-                                          showToast(`Đã cập nhật quyền ${p.code} cho ${r.labelVi}.`);
-                                          await refreshData();
-                                        }}
-                                      />
-                                    </td>
-                                  );
-                                })}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
+            <UsersRbacSection
+              role={role}
+              rbacMeta={rbacMeta}
+              usersTab={usersTab}
+              roleOptions={ROLE_OPTIONS}
+              getPendingDraft={getPendingDraft}
+              onChangeUsersTab={setUsersTab}
+              onOpenCreateUser={() => setShowUserModal(true)}
+              onChangePendingDraft={(userId, next) =>
+                setPendingDrafts((prev) => ({ ...prev, [userId]: next }))
+              }
+              onApprovePendingUser={(u) => void handleApprovePendingUser(u)}
+              onRejectPendingUser={(u) => void handleRejectPendingUser(u)}
+              onUpdateUserRole={(userId, nextRole) => {
+                void (async () => {
+                  await apiFetch(`/api/inventory/users/${userId}/role`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ role: nextRole }),
+                  });
+                  showToast("Đã đổi vai trò & thu hồi phiên real-time.");
+                  await refreshData();
+                })();
+              }}
+              onToggleUserStatus={(u) => {
+                void (async () => {
+                  await apiFetch(`/api/inventory/users/${u.id}/status`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
+                  });
+                  showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
+                  await refreshData();
+                })();
+              }}
+              onToggleRolePermission={(roleKey, roleLabelVi, permCode, granted) => {
+                void (async () => {
+                  await apiFetch(`/api/inventory/roles/${roleKey}/permissions`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ permission_code: permCode, granted }),
+                  });
+                  showToast(`Đã cập nhật quyền ${permCode} cho ${roleLabelVi}.`);
+                  await refreshData();
+                })();
+              }}
+            />
           )}
         </main>
       </div>
@@ -5231,99 +4463,13 @@ export function WebAdminApp({
         </div>
       )}
 
-      {/* SLIP / PROVISIONAL SLIP PRINT & ZALO EXPORT MODAL */}
+      {/* SLIP / PROVISIONAL SLIP PRINT & ZALO EXPORT MODAL (Code-split) */}
       {slipPreview && (
-        <div className="modal-backdrop">
-          <div className="modal-box" style={{ maxWidth: 860, background: "#f1f5f9", display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, background: "#fff", padding: 12, borderRadius: 12 }}>
-              <div>
-                <div style={{ fontWeight: 700 }}>{slipPreview.kind === "PROVISIONAL" ? "Phiếu Tạm Tính — Kho Xưởng Bình An" : `Xem trước ${slipPreview.kind === "INBOUND" ? "Phiếu Nhập" : "Phiếu Xuất"} — Kho Xưởng Bình An`}</div>
-                <div style={{ fontSize: 12, fontFamily: "monospace", color: "#1d4ed8" }}>{slipPreview.fileBase}.png | {slipPreview.fileBase}.pdf</div>
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn btn-dark btn-sm" onClick={() => window.print()}>In / Lưu PDF</button>
-                <button className="btn btn-blue btn-sm" onClick={downloadSlipZaloPng}>Tải ảnh Zalo (PNG)</button>
-                <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview(null)}>Đóng</button>
-              </div>
-            </div>
-
-            <div id="printableSlip" className="slip-paper">
-              {slipPreview.kind === "PROVISIONAL" ? (
-                <>
-                  <div style={{ textAlign: "center", borderBottom: "2px solid #7A1C24", paddingBottom: 10, marginBottom: 12 }}>
-                    <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" style={{ width: 48, height: 48, objectFit: "contain", margin: "0 auto 6px", display: "block" }} />
-                    <div style={{ fontWeight: 800, fontSize: 15, color: "#7A1C24" }}>KHO XƯỞNG BÌNH AN — CÔNG TY TNHH SX KD XNK BÌNH AN</div>
-                    <div style={{ fontSize: 12, color: "#4B5563" }}>199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM • Hotline: 0913.118.135 - 0912.581.838 - 0916.249.696</div>
-                    <div style={{ fontSize: 22, fontWeight: 800, marginTop: 6, color: "#111827" }}>PHIẾU TẠM TÍNH</div>
-                    <div style={{ fontSize: 13 }}>Ngày {slipPreview.order.order_date} • Số: {slipPreview.order.order_no}</div>
-                  </div>
-                  <div style={{ fontSize: 13.5, lineHeight: 1.6 }}>
-                    <div><strong>Khách hàng:</strong> {slipPreview.order.customer_name} — <strong>ĐT:</strong> {slipPreview.order.customer_phone}</div>
-                    <div><strong>Địa chỉ:</strong> {slipPreview.order.delivery_address}</div>
-                    <div><strong>Nhân viên phụ trách:</strong> {slipPreview.order.salesperson_name}</div>
-                    <div><strong>Thanh toán theo TK:</strong> {slipPreview.order.bank_account_info}</div>
-                  </div>
-                  <table className="slip-table">
-                    <thead>
-                      <tr>
-                        <th>Mã hàng</th><th>Tên hàng</th><th>ĐVT</th><th>Quy cách</th><th style={{ textAlign: "right" }}>Số lượng</th><th style={{ textAlign: "right" }}>Đơn giá</th><th style={{ textAlign: "right" }}>Thành tiền</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {slipPreview.order.items.map((it) => (
-                        <tr key={it.id}>
-                          <td style={{ fontWeight: 700 }}>{it.sku_code}</td>
-                          <td>{it.product_name}</td>
-                          <td>{it.unit}</td>
-                          <td>{it.pack_spec}</td>
-                          <td style={{ textAlign: "right", fontWeight: 700 }}>{it.qty}</td>
-                          <td style={{ textAlign: "right" }}>{it.unit_price.toLocaleString("vi-VN")}</td>
-                          <td style={{ textAlign: "right", fontWeight: 700 }}>{it.total_price.toLocaleString("vi-VN")}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginTop: 12, fontSize: 14 }}>
-                    <span>CK: <strong>{slipPreview.order.discount_pct.toFixed(2)}%</strong> • GTGT: <strong>{slipPreview.order.vat_pct.toFixed(2)}%</strong></span>
-                    <span style={{ fontSize: 16, fontWeight: 800 }}>Tổng cộng: {fmtMoney(slipPreview.order.total_amount, "vi")}</span>
-                  </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", textAlign: "center", marginTop: 28, fontWeight: 600 }}>
-                    <div>Người giao hàng<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
-                    <div>Người nhận hàng<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
-                    <div>Kế toán<div style={{ fontWeight: 400, fontSize: 12, color: "#64748b" }}>(Ký, họ tên)</div></div>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "2px solid #7A1C24", paddingBottom: 10 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                      <img src="/logo-binhan.png" alt="Kho Xưởng Bình An" style={{ width: 44, height: 44, objectFit: "contain" }} />
-                      <div>
-                        <div style={{ fontSize: 19, fontWeight: 800, color: "#7A1C24" }}>{slipPreview.kind === "INBOUND" ? "PHIẾU NHẬP KHO" : slipPreview.doc.is_disposal ? "PHIẾU XUẤT HỦY VẢI LẺ" : "PHIẾU XUẤT KHO"} — KHO XƯỞNG BÌNH AN</div>
-                        <div>Số phiếu: {slipPreview.doc.document_no} • Ngày: {slipPreview.doc.doc_date}</div>
-                      </div>
-                    </div>
-                    <div style={{ fontWeight: 800 }}>{formatDocStatusBadge(slipPreview.doc.doc_status).label}</div>
-                  </div>
-                  <table className="slip-table">
-                    <thead><tr><th>Mã SP</th><th>Tên & Màu</th><th>Quy cách</th><th style={{ textAlign: "right" }}>SL</th><th>ĐVT</th></tr></thead>
-                    <tbody>
-                      {slipPreview.doc.items.map((it) => (
-                        <tr key={it.id}>
-                          <td style={{ fontWeight: 700 }}>{it.sku_code}</td>
-                          <td>{it.product_name} ({it.color_name})</td>
-                          <td>{it.pack_spec}</td>
-                          <td style={{ textAlign: "right", fontWeight: 800 }}>{it.qty}</td>
-                          <td>{it.unit}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+        <SlipPreviewModal
+          slipPreview={slipPreview}
+          onClose={() => setSlipPreview(null)}
+          onToast={showToast}
+        />
       )}
 
       <ConfirmDialog

@@ -1311,6 +1311,8 @@ export class BinhAnInventoryService {
       payment_status?: string;
       from?: string;
       to?: string;
+      limit?: number;
+      offset?: number;
     } = {},
   ): OrderRecord[] {
     this.assertPerm(actor, "orders.view");
@@ -2120,7 +2122,15 @@ export class BinhAnInventoryService {
   // ---------------------------------------------------------------------------
   public listInboundReceipts(
     actor: ActorContext,
-    filter: { q?: string; status?: string; from?: string; to?: string } = {},
+    filter: {
+      q?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+      include_items?: boolean;
+    } = {},
   ): InventoryDocumentRecord[] {
     const perms = this.assertPerm(actor, "inbound.view");
     const canCost = hasPermission(perms, "nxt.view_cost");
@@ -2567,7 +2577,16 @@ export class BinhAnInventoryService {
   // ---------------------------------------------------------------------------
   public listOutboundSlips(
     actor: ActorContext,
-    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string } = {},
+    filter: {
+      q?: string;
+      reason?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+      include_items?: boolean;
+    } = {},
   ): InventoryDocumentRecord[] {
     this.assertPerm(actor, "outbound.view");
     const q = (filter.q ?? "").trim().toLowerCase();

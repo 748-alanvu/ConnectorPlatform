@@ -440,11 +440,16 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
     expect(outboundSlice).not.toContain("Khu chờ hủy (DISPOSAL_HOLD)");
 
     const disposalSlice = webAdminUi.slice(disposalStart, eodStart);
-    expect(disposalSlice).toContain("Cấu hình làm tròn bán");
-    expect(disposalSlice).toContain("SKU có vải lẻ");
-    expect(disposalSlice).toContain("Đề xuất xuất hủy vải lẻ");
-    expect(disposalSlice).toContain("Khu chờ hủy (DISPOSAL_HOLD)");
-    expect(disposalSlice).toContain("Gộp tạo phiếu xuất hủy");
+    expect(disposalSlice).toContain("<DisposalSection");
+    const disposalSectionUi = readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/sections/DisposalSection.tsx"),
+      "utf8",
+    );
+    expect(disposalSectionUi).toContain("Cấu hình làm tròn bán");
+    expect(disposalSectionUi).toContain("SKU có vải lẻ");
+    expect(disposalSectionUi).toContain("Đề xuất xuất hủy vải lẻ");
+    expect(disposalSectionUi).toContain("Khu chờ hủy (DISPOSAL_HOLD)");
+    expect(disposalSectionUi).toContain("Gộp tạo phiếu xuất hủy");
 
     // Login page 4-color Google SVG inside white circular badge + single-line button + enlarged logo box
     expect(loginPage).toContain("#4285F4");

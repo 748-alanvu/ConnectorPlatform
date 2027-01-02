@@ -566,10 +566,10 @@ export class PgBinhAnInventoryService {
                 COALESCE(bal.reserved_qty, 0) AS reserved_qty,
                 COALESCE(bal.damaged_qty, 0) AS damaged_qty,
                 (
-                  COALESCE(oi.cnt, 0)
-                  + COALESCE(di.cnt, 0)
-                  + COALESCE(sm.cnt, 0)
-                  + COALESCE(dh.cnt, 0)
+                  CASE WHEN EXISTS (SELECT 1 FROM order_items oi WHERE oi.product_id = p.id) THEN 1 ELSE 0 END
+                  + CASE WHEN EXISTS (SELECT 1 FROM inventory_document_items di WHERE di.product_id = p.id) THEN 1 ELSE 0 END
+                  + CASE WHEN EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.product_id = p.id) THEN 1 ELSE 0 END
+                  + CASE WHEN EXISTS (SELECT 1 FROM disposal_hold_lots dh WHERE dh.product_id = p.id) THEN 1 ELSE 0 END
                   + CASE WHEN COALESCE(bal.reserved_qty, 0) > 0 THEN 1 ELSE 0 END
                 )::int AS tx_count
          FROM products p
@@ -578,10 +578,6 @@ export class PgBinhAnInventoryService {
            SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty, SUM(damaged_qty) AS damaged_qty
            FROM stock_balances GROUP BY product_id
          ) bal ON bal.product_id = p.id
-         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM order_items GROUP BY product_id) oi ON oi.product_id = p.id
-         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM inventory_document_items GROUP BY product_id) di ON di.product_id = p.id
-         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM stock_movements GROUP BY product_id) sm ON sm.product_id = p.id
-         LEFT JOIN (SELECT product_id, COUNT(*)::int AS cnt FROM disposal_hold_lots GROUP BY product_id) dh ON dh.product_id = p.id
          ${whereSql}
          ORDER BY p.sku_code ASC, COALESCE(p.width_cm, 0) ASC`,
         params,
@@ -1193,6 +1189,8 @@ export class PgBinhAnInventoryService {
       payment_status?: string;
       from?: string;
       to?: string;
+      limit?: number;
+      offset?: number;
     } = {},
   ): Promise<OrderRecord[]> {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
@@ -1230,6 +1228,13 @@ export class PgBinhAnInventoryService {
         clauses.push(`o.order_date <= $${params.length}::date`);
       }
 
+      const limit = Math.min(Math.max(Math.trunc(Number(filter.limit ?? 100)) || 100, 1), 500);
+      const offset = Math.max(Math.trunc(Number(filter.offset ?? 0)) || 0, 0);
+      params.push(limit);
+      const limitParam = params.length;
+      params.push(offset);
+      const offsetParam = params.length;
+
       const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const ordRes = await client.query<Record<string, unknown>>(
         `SELECT o.*,
@@ -1250,7 +1255,8 @@ export class PgBinhAnInventoryService {
            LIMIT 1
          ) lo ON TRUE
          ${whereSql}
-         ORDER BY o.order_date DESC, o.created_at DESC`,
+         ORDER BY o.order_date DESC, o.created_at DESC
+         LIMIT $${limitParam} OFFSET $${offsetParam}`,
         params,
       );
       if (ordRes.rows.length === 0) return [];
@@ -2369,14 +2375,31 @@ export class PgBinhAnInventoryService {
 
   public async listInboundReceipts(
     actor: ActorContext,
-    filter: { q?: string; status?: string; from?: string; to?: string } = {},
+    filter: {
+      q?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+      include_items?: boolean;
+    } = {},
   ): Promise<InventoryDocumentRecord[]> {
     return this.listDocuments(actor, ["INBOUND", "RETURN_IN"], "inbound.view", filter);
   }
 
   public async listOutboundSlips(
     actor: ActorContext,
-    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string } = {},
+    filter: {
+      q?: string;
+      reason?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+      include_items?: boolean;
+    } = {},
   ): Promise<InventoryDocumentRecord[]> {
     return this.listDocuments(actor, ["OUTBOUND", "DISPOSAL"], "outbound.view", filter);
   }
@@ -2385,11 +2408,21 @@ export class PgBinhAnInventoryService {
     actor: ActorContext,
     types: string[],
     requiredPerm: PermissionCode,
-    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string },
+    filter: {
+      q?: string;
+      reason?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+      include_items?: boolean;
+    },
   ): Promise<InventoryDocumentRecord[]> {
     return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, requiredPerm);
-      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const includeItems = filter.include_items === true;
+      const canCost = includeItems ? await this.hasDbPerm(client, "nxt.view_cost") : false;
       const params: unknown[] = [types];
       const clauses: string[] = [`d.doc_type = ANY($1::inv_doc_type[])`];
       if (filter.status) {
@@ -2416,6 +2449,13 @@ export class PgBinhAnInventoryService {
         );
       }
 
+      const limit = Math.min(Math.max(Math.trunc(Number(filter.limit ?? 100)) || 100, 1), 500);
+      const offset = Math.max(Math.trunc(Number(filter.offset ?? 0)) || 0, 0);
+      params.push(limit);
+      const limitParam = params.length;
+      params.push(offset);
+      const offsetParam = params.length;
+
       const docsRes = await client.query<Record<string, unknown>>(
         `SELECT d.*,
                 COALESCE(so.order_no, d.ref_order_code) AS source_order_code,
@@ -2426,10 +2466,14 @@ export class PgBinhAnInventoryService {
          LEFT JOIN inventory_users u_cr ON u_cr.id = d.created_by
          LEFT JOIN inventory_users u_cf ON u_cf.id = COALESCE(d.confirmed_by, d.approved_by)
          WHERE ${clauses.join(" AND ")}
-         ORDER BY d.doc_date DESC, d.created_at DESC`,
+         ORDER BY d.doc_date DESC, d.created_at DESC
+         LIMIT $${limitParam} OFFSET $${offsetParam}`,
         params,
       );
       if (docsRes.rows.length === 0) return [];
+      if (!includeItems) {
+        return docsRes.rows.map((d) => this.mapDocRow(d, []));
+      }
       const docIds = docsRes.rows.map((r) => String(r.id));
       const itemsRes = await client.query<Record<string, unknown>>(
         `SELECT di.*, p.sku_code, p.name AS product_name, p.color_name, p.supports_odd_lot_disposal,
@@ -4075,7 +4119,22 @@ export class PgBinhAnInventoryService {
   }
 
   public async listSysConfig(actor: ActorContext): Promise<SysConfigEntry[]> {
-    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+    const cacheKey = `sys_config:${this.tenantId}`;
+    const isStrictSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+
+    // Short-TTL (20s) cache for low-churn sys_config ONLY after verifying strict SysAdmin;
+    // business users still run live RBAC check inside transaction (and all writes invalidate immediately).
+    if (isStrictSysAdmin) {
+      const cached = this.cache.get<SysConfigEntry[]>(cacheKey);
+      if (cached) {
+        return structuredClone(cached.data);
+      }
+    }
+
+    const entries = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "users.manage");
       const res = await client.query<{
         config_key: string;
@@ -4102,6 +4161,13 @@ export class PgBinhAnInventoryService {
       }
       return Array.from(byKey.values()).sort((a, b) => a.config_key.localeCompare(b.config_key));
     });
+
+    this.cache.set(cacheKey, structuredClone(entries), {
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+      ttlMs: 20_000,
+    });
+    return entries;
   }
 
   public async updateSysConfig(
@@ -4194,9 +4260,15 @@ export class PgBinhAnInventoryService {
     map: MenuVisibilityMap;
     items: MenuVisibilityItem[];
   }> {
+    const cacheKey = `menu_visibility:${this.tenantId}`;
+    const cached = this.cache.get<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>(cacheKey);
+    if (cached) {
+      return structuredClone(cached.data);
+    }
+
     const nowIso = new Date().toISOString();
     try {
-      return await withTenantTransaction(
+      const payload = await withTenantTransaction(
         this.pool,
         this.tenantId,
         async (client) => {
@@ -4233,6 +4305,12 @@ export class PgBinhAnInventoryService {
         },
         { enforceAppRole: this.enforceAppRole },
       );
+      this.cache.set(cacheKey, structuredClone(payload), {
+        version: Date.now(),
+        updated_at: nowIso,
+        ttlMs: 20_000,
+      });
+      return payload;
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       if (code === "42P01") {

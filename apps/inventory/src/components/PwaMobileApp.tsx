@@ -139,10 +139,10 @@ export function PwaMobileApp({
         fetch("/api/inventory/products", { headers }).then((r) => r.json()),
         fetch("/api/inventory/orders", { headers }).then((r) => r.json()),
         role !== "SALES"
-          ? fetch("/api/inventory/inbound", { headers }).then((r) => r.json())
+          ? fetch("/api/inventory/inbound?include_items=true", { headers }).then((r) => r.json())
           : Promise.resolve({ data: [] }),
         role !== "SALES"
-          ? fetch("/api/inventory/outbound", { headers }).then((r) => r.json())
+          ? fetch("/api/inventory/outbound?include_items=true", { headers }).then((r) => r.json())
           : Promise.resolve({ data: [] }),
       ]);
       setProducts((prodRes.data ?? []) as PublicProduct[]);

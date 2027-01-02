@@ -204,6 +204,8 @@ export async function GET(req: NextRequest, context: RouteContext) {
       if (id) {
         return NextResponse.json({ data: await service.getOrderById(actor, id) });
       }
+      const limitRaw = sp.get("limit");
+      const offsetRaw = sp.get("offset");
       const data = await service.listOrders(actor, {
         q: sp.get("q") ?? undefined,
         order_status: sp.get("order_status") ?? undefined,
@@ -211,6 +213,8 @@ export async function GET(req: NextRequest, context: RouteContext) {
         payment_status: sp.get("payment_status") ?? undefined,
         from: sp.get("from") ?? undefined,
         to: sp.get("to") ?? undefined,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        offset: offsetRaw ? Number(offsetRaw) : undefined,
       });
       return NextResponse.json({ data });
     }
@@ -219,11 +223,16 @@ export async function GET(req: NextRequest, context: RouteContext) {
       if (id) {
         return NextResponse.json({ data: await service.getInboundReceiptById(actor, id) });
       }
+      const limitRaw = sp.get("limit");
+      const offsetRaw = sp.get("offset");
       const data = await service.listInboundReceipts(actor, {
         q: sp.get("q") ?? undefined,
         status: sp.get("status") ?? undefined,
         from: sp.get("from") ?? undefined,
         to: sp.get("to") ?? undefined,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        offset: offsetRaw ? Number(offsetRaw) : undefined,
+        include_items: sp.get("include_items") === "true",
       });
       return NextResponse.json({ data });
     }
@@ -232,12 +241,17 @@ export async function GET(req: NextRequest, context: RouteContext) {
       if (id) {
         return NextResponse.json({ data: await service.getOutboundSlipById(actor, id) });
       }
+      const limitRaw = sp.get("limit");
+      const offsetRaw = sp.get("offset");
       const data = await service.listOutboundSlips(actor, {
         q: sp.get("q") ?? undefined,
         reason: sp.get("reason") ?? undefined,
         status: sp.get("status") ?? undefined,
         from: sp.get("from") ?? undefined,
         to: sp.get("to") ?? undefined,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        offset: offsetRaw ? Number(offsetRaw) : undefined,
+        include_items: sp.get("include_items") === "true",
       });
       return NextResponse.json({ data });
     }
