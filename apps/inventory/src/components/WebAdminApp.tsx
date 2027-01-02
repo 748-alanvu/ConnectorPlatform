@@ -35,16 +35,10 @@ import type {
 } from "@connector-platform/inventory";
 import type { SlipPreviewState } from "./sections/SlipPreviewModal";
 import type { RbacMetadataPayload } from "./sections/UsersRbacSection";
+import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
 
 function SectionSkeleton({ label }: { label: string }) {
-  return (
-    <div className="card" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ fontWeight: 700, color: "#1B498E", fontSize: 15 }}>Đang tải {label}...</div>
-      <div style={{ height: 14, width: "60%", background: "#EEF2F7", borderRadius: 6 }} />
-      <div style={{ height: 14, width: "85%", background: "#F3F4F6", borderRadius: 6 }} />
-      <div style={{ height: 90, width: "100%", background: "#F9FAFB", borderRadius: 8, border: "1px solid #E5E7EB" }} />
-    </div>
-  );
+  return <TableSkeleton title={label} columns={8} rows={6} showHeader showToolbar={false} />;
 }
 
 const SlipPreviewModal = dynamic(() => import("./sections/SlipPreviewModal"), {
@@ -232,6 +226,8 @@ export function WebAdminApp({
   >({});
 
   // Data states
+  const [loadedTabs, setLoadedTabs] = useState<Partial<Record<MenuKey, boolean>>>({});
+  const [fetchingTabs, setFetchingTabs] = useState<Partial<Record<MenuKey, boolean>>>({});
   const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
   const [products, setProducts] = useState<ProductMasterDto[]>([]);
   const [availableStockPage, setAvailableStockPage] = useState<AvailableStockPage | null>(null);
@@ -546,13 +542,34 @@ export function WebAdminApp({
     }
   }, [loadUnreadCount, section]);
 
+  const beginTabFetch = useCallback((tab: MenuKey) => {
+    setFetchingTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, []);
+
+  const endTabFetch = useCallback((tab: MenuKey) => {
+    setFetchingTabs((prev) => (prev[tab] ? { ...prev, [tab]: false } : prev));
+    setLoadedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, []);
+
+  const isTabFirstLoad = useCallback(
+    (tab: MenuKey): boolean => !loadedTabs[tab] && Boolean(fetchingTabs[tab] || !permsLoaded || !isActorReady),
+    [fetchingTabs, isActorReady, loadedTabs, permsLoaded],
+  );
+
+  const isTabUpdating = useCallback(
+    (tab: MenuKey): boolean => Boolean(loadedTabs[tab] && fetchingTabs[tab]),
+    [fetchingTabs, loadedTabs],
+  );
+
   // Per-tab isolated loaders (eliminates 14-request mount burst & cross-tab filter re-fetches)
   const loadNxt = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("nxt.view_qty")) {
       setNxtRows([]);
+      endTabFetch("nxt");
       return;
     }
+    beginTabFetch("nxt");
     try {
       const qs = new URLSearchParams();
       if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
@@ -562,15 +579,19 @@ export function WebAdminApp({
       setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải báo cáo NXT");
+    } finally {
+      endTabFetch("nxt");
     }
-  }, [apiFetch, isActorReady, nxtFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, nxtFilter, perms, permsLoaded, showToast]);
 
   const loadProducts = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("products.view")) {
       setProducts([]);
+      endTabFetch("products");
       return;
     }
+    beginTabFetch("products");
     try {
       const qs = new URLSearchParams();
       qs.set("include_archived", "true");
@@ -579,15 +600,19 @@ export function WebAdminApp({
       setProducts(await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh mục sản phẩm");
+    } finally {
+      endTabFetch("products");
     }
-  }, [apiFetch, isActorReady, perms, permsLoaded, productFilter, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, productFilter, showToast]);
 
   const loadOrders = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("orders.view")) {
       setOrders([]);
+      endTabFetch("orders");
       return;
     }
+    beginTabFetch("orders");
     try {
       const qs = new URLSearchParams();
       if (orderFilter.q) qs.set("q", orderFilter.q);
@@ -599,15 +624,19 @@ export function WebAdminApp({
       setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách đơn hàng");
+    } finally {
+      endTabFetch("orders");
     }
-  }, [apiFetch, isActorReady, orderFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, orderFilter, perms, permsLoaded, showToast]);
 
   const loadInbound = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("inbound.view")) {
       setInboundList([]);
+      endTabFetch("inbound");
       return;
     }
+    beginTabFetch("inbound");
     try {
       const qs = new URLSearchParams();
       if (inboundFilter.q) qs.set("q", inboundFilter.q);
@@ -617,15 +646,19 @@ export function WebAdminApp({
       setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải phiếu nhập kho");
+    } finally {
+      endTabFetch("inbound");
     }
-  }, [apiFetch, inboundFilter, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, inboundFilter, isActorReady, perms, permsLoaded, showToast]);
 
   const loadOutbound = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("outbound.view")) {
       setOutboundList([]);
+      endTabFetch("outbound");
       return;
     }
+    beginTabFetch("outbound");
     try {
       const qs = new URLSearchParams();
       if (outboundFilter.q) qs.set("q", outboundFilter.q);
@@ -636,16 +669,20 @@ export function WebAdminApp({
       setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải phiếu xuất kho");
+    } finally {
+      endTabFetch("outbound");
     }
-  }, [apiFetch, isActorReady, outboundFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, outboundFilter, perms, permsLoaded, showToast]);
 
   const loadDisposal = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("outbound.view") && !perms.has("products.view")) {
       setOddLotOverview(null);
       setDisposalHoldReport(null);
+      endTabFetch("disposal");
       return;
     }
+    beginTabFetch("disposal");
     const hqs = new URLSearchParams();
     if (holdFilter.from) hqs.set("from", holdFilter.from);
     if (holdFilter.to) hqs.set("to", holdFilter.to);
@@ -659,11 +696,14 @@ export function WebAdminApp({
       setDisposalHoldReport(holds);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu khu chờ hủy");
+    } finally {
+      endTabFetch("disposal");
     }
-  }, [apiFetch, holdFilter, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, holdFilter, isActorReady, perms, permsLoaded, showToast]);
 
   const loadEod = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
+    beginTabFetch("eod");
     try {
       const [snaps, jobs, retros] = await Promise.all([
         perms.has("nxt.view_qty")
@@ -679,32 +719,41 @@ export function WebAdminApp({
       setRetroRequests(retros);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu chốt sổ & hồi tố");
+    } finally {
+      endTabFetch("eod");
     }
-  }, [apiFetch, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
 
   const loadUsersRbac = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("users.manage")) {
       setRbacMeta(null);
+      endTabFetch("users");
       return;
     }
+    beginTabFetch("users");
     try {
       setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tài khoản");
+    } finally {
+      endTabFetch("users");
     }
-  }, [apiFetch, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
 
   const loadNotifications = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
+    beginTabFetch("notifications");
     try {
       const data = await apiFetch<NotificationListPayload>("/api/inventory/notifications?limit=100");
       setNotificationsList(data.items ?? []);
       setUnreadNotiCount(Number(data.unread_count ?? 0));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải thông báo");
+    } finally {
+      endTabFetch("notifications");
     }
-  }, [apiFetch, isActorReady, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, permsLoaded, showToast]);
 
   // Trigger ONLY the active tab's loader when section or its own filters change
   useEffect(() => {
@@ -759,9 +808,11 @@ export function WebAdminApp({
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("products.view") && !perms.has("nxt.view_qty")) {
       setAvailableStockPage(null);
+      endTabFetch("available_stock");
       return;
     }
     setAvailableStockLoading(true);
+    beginTabFetch("available_stock");
     try {
       const qs = new URLSearchParams();
       if (debouncedAvailQ.trim()) qs.set("q", debouncedAvailQ.trim());
@@ -778,6 +829,7 @@ export function WebAdminApp({
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tồn khả dụng.");
     } finally {
       setAvailableStockLoading(false);
+      endTabFetch("available_stock");
     }
   }, [
     apiFetch,
@@ -786,7 +838,9 @@ export function WebAdminApp({
     availFilter.page,
     availFilter.page_size,
     availFilter.stock_status,
+    beginTabFetch,
     debouncedAvailQ,
+    endTabFetch,
     isActorReady,
     perms,
     permsLoaded,
@@ -2088,7 +2142,8 @@ export function WebAdminApp({
                     Theo dõi tồn thực tế, tồn tạm giữ và khả dụng bán (Tồn thực tế − Tồn tạm giữ) theo từng SKU.
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("available_stock") && <InlineUpdatingIndicator />}
                   <button
                     className="btn btn-outline"
                     onClick={() =>
@@ -2104,8 +2159,12 @@ export function WebAdminApp({
                   >
                     Xóa bộ lọc
                   </button>
-                  <button className="btn btn-outline" onClick={() => void loadAvailableStock()}>
-                    Làm mới
+                  <button
+                    className="btn btn-outline"
+                    disabled={availableStockLoading}
+                    onClick={() => void loadAvailableStock()}
+                  >
+                    {availableStockLoading && availableStockPage ? "Đang cập nhật..." : "Làm mới"}
                   </button>
                   <button
                     type="button"
@@ -2203,12 +2262,16 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {availableStockLoading && !availableStockPage ? (
-                        <tr>
-                          <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
-                            Đang tải dữ liệu tồn khả dụng...
-                          </td>
-                        </tr>
+                      {isTabFirstLoad("available_stock") && !availableStockPage ? (
+                        Array.from({ length: 6 }).map((_, rIdx) => (
+                          <tr key={`avail-skel-${rIdx}`} aria-hidden="true">
+                            {Array.from({ length: 12 }).map((__, cIdx) => (
+                              <td key={cIdx}>
+                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 4 ? "85%" : "68%" }} />
+                              </td>
+                            ))}
+                          </tr>
+                        ))
                       ) : (availableStockPage?.items.length ?? 0) === 0 ? (
                         <tr>
                           <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
@@ -2380,7 +2443,8 @@ export function WebAdminApp({
                     Báo cáo 13 cột chuẩn v9 theo SKU, quy cách, giá vốn và giá trị (ẩn giá vốn với Sale & NV kho).
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 10 }}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("nxt") && <InlineUpdatingIndicator />}
                   <button
                     className="btn btn-outline"
                     onClick={() => setNxtFilter({ skuQ: "", orderQ: "", from: "", to: "" })}
@@ -2419,6 +2483,9 @@ export function WebAdminApp({
                 </div>
               </div>
 
+              {isTabFirstLoad("nxt") ? (
+                <TableSkeleton columns={13} rows={8} showHeader={false} showToolbar={false} />
+              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -2477,6 +2544,7 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
+              )}
             </div>
           )}
 
@@ -2490,7 +2558,8 @@ export function WebAdminApp({
                     Vòng đời chuẩn: <strong>Nháp</strong> → <strong>Xác nhận đơn</strong> (giữ tồn &amp; tự động tạo Phiếu xuất bán) → <strong>Đã xuất kho</strong>. Bấm vào <strong>Mã đơn</strong> để xem chi tiết và thao tác.
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("orders") && <InlineUpdatingIndicator />}
                   {perms.has("orders.create") && (
                     <button className="btn btn-emerald" onClick={() => setShowOrderModal(true)}>+ Tạo đơn hàng</button>
                   )}
@@ -2542,7 +2611,17 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {orders.map((o) => {
+                      {isTabFirstLoad("orders") ? (
+                        Array.from({ length: 6 }).map((_, rIdx) => (
+                          <tr key={`ord-skel-${rIdx}`} aria-hidden="true">
+                            {Array.from({ length: 10 }).map((__, cIdx) => (
+                              <td key={cIdx}>
+                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 1 ? "86%" : "70%" }} />
+                              </td>
+                            ))}
+                          </tr>
+                        ))
+                      ) : orders.map((o) => {
                         const ordBadge = formatOrderStatusBadge(o.order_status);
                         const fulBadge = formatFulfillmentBadge(o.fulfillment_status);
                         const payBadge = formatPaymentStatusBadge(o.payment_status);
@@ -3014,7 +3093,8 @@ export function WebAdminApp({
                     Quản lý thông tin danh mục sản phẩm (Master Data). Xem số lượng tồn thực tế &amp; khả dụng tại mục <strong>Tồn khả dụng</strong>.
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("products") && <InlineUpdatingIndicator />}
                   {perms.has("products.create") && (
                     <button className="btn btn-primary" onClick={openCreateProductModal}>+ Thêm sản phẩm</button>
                   )}
@@ -3058,7 +3138,17 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {products
+                      {isTabFirstLoad("products") ? (
+                        Array.from({ length: 6 }).map((_, rIdx) => (
+                          <tr key={`prod-skel-${rIdx}`} aria-hidden="true">
+                            {Array.from({ length: 8 }).map((__, cIdx) => (
+                              <td key={cIdx}>
+                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 1 ? "86%" : "68%" }} />
+                              </td>
+                            ))}
+                          </tr>
+                        ))
+                      ) : products
                         .filter((p) => productFilter.status === "ALL" || p.status === productFilter.status)
                         .map((p) => {
                           const hasTx = (p.tx_count ?? 0) > 0;
@@ -3205,11 +3295,17 @@ export function WebAdminApp({
                     Nhập 100% SL chứng từ NCC (không tự trừ 3%). Vải dư nhập lại tự áp dụng giá vốn mặc định của SKU.
                   </p>
                 </div>
-                {perms.has("inbound.create") && (
-                  <button className="btn btn-emerald" onClick={() => setShowInboundModal(true)}>+ Tạo phiếu nhập</button>
-                )}
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("inbound") && <InlineUpdatingIndicator />}
+                  {perms.has("inbound.create") && (
+                    <button className="btn btn-emerald" onClick={() => setShowInboundModal(true)}>+ Tạo phiếu nhập</button>
+                  )}
+                </div>
               </div>
 
+              {isTabFirstLoad("inbound") ? (
+                <TableSkeleton columns={6} rows={6} showHeader={false} showToolbar={false} />
+              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -3263,6 +3359,7 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
+              )}
             </div>
           )}
 
@@ -3276,7 +3373,8 @@ export function WebAdminApp({
                     Danh sách hợp nhất toàn bộ phiếu xuất kho (Xuất bán, Cắt mẫu, Xuất may rèm, Trả NCC, Xuất hủy).
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isTabUpdating("outbound") && <InlineUpdatingIndicator />}
                   {perms.has("outbound.create") && (
                     <button className="btn btn-primary" onClick={() => setShowOutboundModal(true)}>+ Tạo phiếu xuất</button>
                   )}
@@ -3346,6 +3444,9 @@ export function WebAdminApp({
               </div>
 
               {/* Single Unified Outbound Slips Table */}
+              {isTabFirstLoad("outbound") ? (
+                <TableSkeleton columns={7} rows={6} showHeader={false} showToolbar={false} />
+              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -3429,36 +3530,48 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
+              )}
             </div>
           )}
 
           {/* 5A. DEDICATED SCREEN: KHU CHỜ HỦY & BÁO CÁO XUẤT HỦY (FLOOR_METER ODD-LOT + DISPOSAL_HOLD) */}
           {section === "disposal" && (
-            <DisposalSection
-              headerDescription={DISPOSAL_HEADER_DESCRIPTION}
-              oddLotOverview={oddLotOverview}
-              disposalHoldReport={disposalHoldReport}
-              holdFilter={holdFilter}
-              selectedHoldIds={selectedHoldIds}
-              canSeeCost={canSeeCost}
-              lang={lang}
-              perms={perms}
-              menuVisibility={menuVisibility}
-              onOpenOutboundDisposal={() => {
-                setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
-                setSection("outbound");
-                if (typeof window !== "undefined") {
-                  window.history.replaceState(null, "", "/?tab=outbound");
-                }
-              }}
-              onCreateOddLotDisposal={(productId, skuCode, oddLotQty) =>
-                void handleCreateOddLotDisposal(productId, skuCode, oddLotQty)
-              }
-              onCreateBatchDisposalFromHolds={() => void handleCreateBatchDisposalFromHolds()}
-              onApplyHoldDatePreset={applyHoldDatePreset}
-              onChangeHoldFilter={setHoldFilter}
-              onChangeSelectedHoldIds={setSelectedHoldIds}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {isTabUpdating("disposal") && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <InlineUpdatingIndicator />
+                </div>
+              )}
+              {isTabFirstLoad("disposal") ? (
+                <TableSkeleton title="Khu chờ hủy & Báo cáo xuất hủy" columns={9} rows={6} showToolbar={false} />
+              ) : (
+                <DisposalSection
+                  headerDescription={DISPOSAL_HEADER_DESCRIPTION}
+                  oddLotOverview={oddLotOverview}
+                  disposalHoldReport={disposalHoldReport}
+                  holdFilter={holdFilter}
+                  selectedHoldIds={selectedHoldIds}
+                  canSeeCost={canSeeCost}
+                  lang={lang}
+                  perms={perms}
+                  menuVisibility={menuVisibility}
+                  onOpenOutboundDisposal={() => {
+                    setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
+                    setSection("outbound");
+                    if (typeof window !== "undefined") {
+                      window.history.replaceState(null, "", "/?tab=outbound");
+                    }
+                  }}
+                  onCreateOddLotDisposal={(productId, skuCode, oddLotQty) =>
+                    void handleCreateOddLotDisposal(productId, skuCode, oddLotQty)
+                  }
+                  onCreateBatchDisposalFromHolds={() => void handleCreateBatchDisposalFromHolds()}
+                  onApplyHoldDatePreset={applyHoldDatePreset}
+                  onChangeHoldFilter={setHoldFilter}
+                  onChangeSelectedHoldIds={setSelectedHoldIds}
+                />
+              )}
+            </div>
           )}
 
           {/* 5B. FR-NOTI: IN-APP NOTIFICATION CENTER */}
@@ -3473,7 +3586,8 @@ export function WebAdminApp({
                     Trung tâm thông báo nội bộ theo cấu hình ma trận vai trò. Bấm vào thông báo để đi thẳng đến đơn hàng hoặc chứng từ liên quan.
                   </p>
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  {isTabUpdating("notifications") && <InlineUpdatingIndicator />}
                   <button
                     type="button"
                     className={`chip ${!notiUnreadOnly ? "active" : ""}`}
@@ -3499,6 +3613,9 @@ export function WebAdminApp({
                 </div>
               </div>
 
+              {isTabFirstLoad("notifications") ? (
+                <TableSkeleton columns={4} rows={5} showHeader={false} showToolbar={false} />
+              ) : (
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {(() => {
                   const visibleNotis = notiUnreadOnly
@@ -3572,73 +3689,96 @@ export function WebAdminApp({
                   ));
                 })()}
               </div>
+              )}
             </div>
           )}
 
           {/* 5C. RETROACTIVE APPROVALS (<= 1 MONTH) & EOD 22:00-23:59 SNAPSHOTS */}
           {section === "eod" && (
-            <EodRetroactiveSection
-              retroRequests={retroRequests}
-              dailySnapshots={dailySnapshots}
-              jobRuns={jobRuns}
-              retroForm={retroForm}
-              lastApprovalLink={lastApprovalLink}
-              canSeeCost={canSeeCost}
-              lang={lang}
-              perms={perms}
-              onRunEodJob={() => void handleRunEodJob()}
-              onSubmitRetroRequest={() => void handleSubmitRetroRequest()}
-              onReviewRetroRequest={(id, decision) => void handleReviewRetroRequest(id, decision)}
-              onChangeRetroForm={setRetroForm}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {isTabUpdating("eod") && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <InlineUpdatingIndicator />
+                </div>
+              )}
+              {isTabFirstLoad("eod") ? (
+                <TableSkeleton title="Duyệt hồi tố & Chốt sổ NXT 22h" columns={8} rows={6} showToolbar={false} />
+              ) : (
+                <EodRetroactiveSection
+                  retroRequests={retroRequests}
+                  dailySnapshots={dailySnapshots}
+                  jobRuns={jobRuns}
+                  retroForm={retroForm}
+                  lastApprovalLink={lastApprovalLink}
+                  canSeeCost={canSeeCost}
+                  lang={lang}
+                  perms={perms}
+                  onRunEodJob={() => void handleRunEodJob()}
+                  onSubmitRetroRequest={() => void handleSubmitRetroRequest()}
+                  onReviewRetroRequest={(id, decision) => void handleReviewRetroRequest(id, decision)}
+                  onChangeRetroForm={setRetroForm}
+                />
+              )}
+            </div>
           )}
 
           {/* 6. USERS & 26-PERMISSION RBAC MATRIX */}
           {section === "users" && (
-            <UsersRbacSection
-              role={role}
-              rbacMeta={rbacMeta}
-              usersTab={usersTab}
-              roleOptions={ROLE_OPTIONS}
-              getPendingDraft={getPendingDraft}
-              onChangeUsersTab={setUsersTab}
-              onOpenCreateUser={() => setShowUserModal(true)}
-              onChangePendingDraft={(userId, next) =>
-                setPendingDrafts((prev) => ({ ...prev, [userId]: next }))
-              }
-              onApprovePendingUser={(u) => void handleApprovePendingUser(u)}
-              onRejectPendingUser={(u) => void handleRejectPendingUser(u)}
-              onUpdateUserRole={(userId, nextRole) => {
-                void (async () => {
-                  await apiFetch(`/api/inventory/users/${userId}/role`, {
-                    method: "PATCH",
-                    body: JSON.stringify({ role: nextRole }),
-                  });
-                  showToast("Đã đổi vai trò & thu hồi phiên real-time.");
-                  await refreshData();
-                })();
-              }}
-              onToggleUserStatus={(u) => {
-                void (async () => {
-                  await apiFetch(`/api/inventory/users/${u.id}/status`, {
-                    method: "PATCH",
-                    body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
-                  });
-                  showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
-                  await refreshData();
-                })();
-              }}
-              onToggleRolePermission={(roleKey, roleLabelVi, permCode, granted) => {
-                void (async () => {
-                  await apiFetch(`/api/inventory/roles/${roleKey}/permissions`, {
-                    method: "PATCH",
-                    body: JSON.stringify({ permission_code: permCode, granted }),
-                  });
-                  showToast(`Đã cập nhật quyền ${permCode} cho ${roleLabelVi}.`);
-                  await refreshData();
-                })();
-              }}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {isTabUpdating("users") && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <InlineUpdatingIndicator />
+                </div>
+              )}
+              {isTabFirstLoad("users") ? (
+                <TableSkeleton title="Tài khoản & Phân quyền" columns={7} rows={6} showToolbar={false} />
+              ) : (
+                <UsersRbacSection
+                  role={role}
+                  rbacMeta={rbacMeta}
+                  usersTab={usersTab}
+                  roleOptions={ROLE_OPTIONS}
+                  getPendingDraft={getPendingDraft}
+                  onChangeUsersTab={setUsersTab}
+                  onOpenCreateUser={() => setShowUserModal(true)}
+                  onChangePendingDraft={(userId, next) =>
+                    setPendingDrafts((prev) => ({ ...prev, [userId]: next }))
+                  }
+                  onApprovePendingUser={(u) => void handleApprovePendingUser(u)}
+                  onRejectPendingUser={(u) => void handleRejectPendingUser(u)}
+                  onUpdateUserRole={(userId, nextRole) => {
+                    void (async () => {
+                      await apiFetch(`/api/inventory/users/${userId}/role`, {
+                        method: "PATCH",
+                        body: JSON.stringify({ role: nextRole }),
+                      });
+                      showToast("Đã đổi vai trò & thu hồi phiên real-time.");
+                      await refreshData();
+                    })();
+                  }}
+                  onToggleUserStatus={(u) => {
+                    void (async () => {
+                      await apiFetch(`/api/inventory/users/${u.id}/status`, {
+                        method: "PATCH",
+                        body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
+                      });
+                      showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
+                      await refreshData();
+                    })();
+                  }}
+                  onToggleRolePermission={(roleKey, roleLabelVi, permCode, granted) => {
+                    void (async () => {
+                      await apiFetch(`/api/inventory/roles/${roleKey}/permissions`, {
+                        method: "PATCH",
+                        body: JSON.stringify({ permission_code: permCode, granted }),
+                      });
+                      showToast(`Đã cập nhật quyền ${permCode} cho ${roleLabelVi}.`);
+                      await refreshData();
+                    })();
+                  }}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>

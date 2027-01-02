@@ -23,6 +23,7 @@ import type {
   SysConfigEntry,
   WarehouseSummary,
 } from "@connector-platform/inventory";
+import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
 
 type SysAdminSection = "users" | "menu" | "config" | "demo" | "audit" | "security";
 
@@ -87,6 +88,8 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [menuSectionLoaded, setMenuSectionLoaded] = useState(false);
   const [auditSectionLoaded, setAuditSectionLoaded] = useState(false);
   const [demoSectionLoaded, setDemoSectionLoaded] = useState(false);
+  const [fetchingMenu, setFetchingMenu] = useState(false);
+  const [fetchingAudit, setFetchingAudit] = useState(false);
 
   // Pending user approval drafts
   const [pendingDrafts, setPendingDrafts] = useState<
@@ -247,6 +250,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   }, [showNotice, syncConfigFormFromEntries, sysFetch]);
 
   const loadMenuAndNotifications = useCallback(async () => {
+    setFetchingMenu(true);
     try {
       const [menuCfg, notiRules] = await Promise.all([
         sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>("menu-visibility"),
@@ -268,10 +272,13 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
       setMenuSectionLoaded(true);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Không thể tải cấu hình menu & thông báo.", "err");
+    } finally {
+      setFetchingMenu(false);
     }
   }, [showNotice, sysFetch]);
 
   const loadAuditLogs = useCallback(async () => {
+    setFetchingAudit(true);
     try {
       const params = new URLSearchParams();
       if (auditFilter.actor_type) params.set("actor_type", auditFilter.actor_type);
@@ -281,8 +288,11 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
       params.set("limit", "150");
       const logs = await sysFetch<AuditLogEntry[]>(`audit-logs?${params.toString()}`);
       setAuditLogs(logs);
+      setAuditSectionLoaded(true);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Không thể tải nhật ký kiểm toán.", "err");
+    } finally {
+      setFetchingAudit(false);
     }
   }, [auditFilter, showNotice, sysFetch]);
 
@@ -341,7 +351,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
 
   useEffect(() => {
     if (section === "audit") {
-      setAuditSectionLoaded(true);
       void Promise.all([loadAuditLogs(), loadJobRuns()]);
     }
   }, [loadAuditLogs, loadJobRuns, section]);
@@ -1213,10 +1222,23 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           </div>
 
           {loading && !rbac ? (
-            <div style={{ padding: 24, background: "#fff", borderRadius: 12, border: "1px solid var(--border)" }}>
-              Đang tải dữ liệu quản trị hệ thống...
-            </div>
+            <TableSkeleton
+              title="Tài khoản & Phân quyền"
+              columns={6}
+              rows={6}
+              showHeader={false}
+              showToolbar
+            />
           ) : null}
+
+          {((loading && Boolean(rbac)) ||
+            (section === "menu" && fetchingMenu && menuSectionLoaded) ||
+            (section === "audit" && fetchingAudit && auditSectionLoaded) ||
+            (section === "demo" && loadingDemoPreview && Boolean(demoPreview))) && (
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
+              <InlineUpdatingIndicator />
+            </div>
+          )}
 
           {/* SECTION 1: USERS, CUSTOM ROLES & RBAC MATRIX */}
           {section === "users" && rbac && (
@@ -1885,7 +1907,16 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION: FR-SYS-MENU & FR-NOTI WITH EXPLICIT SAVE ("Lưu cấu hình") */}
-          {section === "menu" && (
+          {section === "menu" && !menuSectionLoaded && (
+            <TableSkeleton
+              title="Cấu hình Menu trái & Thông báo nội bộ"
+              columns={5}
+              rows={6}
+              showHeader
+              showToolbar={false}
+            />
+          )}
+          {section === "menu" && menuSectionLoaded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {/* Explicit Save Toolbar */}
               <div
@@ -2302,7 +2333,16 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION 3: READ-ONLY AUDIT LOGS (WITH ACTOR_TYPE, IP, UTC+7) & JOB RUNS */}
-          {section === "audit" && (
+          {section === "audit" && !auditSectionLoaded && (
+            <TableSkeleton
+              title="Nhật ký kiểm toán & Job cuối ngày"
+              columns={5}
+              rows={6}
+              showHeader
+              showToolbar
+            />
+          )}
+          {section === "audit" && auditSectionLoaded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -2553,7 +2593,16 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION 3.5: FR-SYS-DEMO — DEMO DATA MANAGEMENT & SAFE CLEANUP (SYSADMIN ONLY) */}
-          {section === "demo" && isStrictSysAdmin && (
+          {section === "demo" && isStrictSysAdmin && !demoSectionLoaded && !demoPreview && (
+            <TableSkeleton
+              title="Quản lý dữ liệu Demo"
+              columns={4}
+              rows={6}
+              showHeader
+              showToolbar={false}
+            />
+          )}
+          {section === "demo" && isStrictSysAdmin && (demoSectionLoaded || Boolean(demoPreview)) && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <section
                 style={{

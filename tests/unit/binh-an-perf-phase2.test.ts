@@ -101,4 +101,49 @@ describe("Phase 2 Performance Optimizations — Indexes, Safe Short-TTL Config C
     expect(apiRouteSrc).toContain('include_items: sp.get("include_items") === "true"');
     expect(pwaSrc).toContain("include_items=true");
   });
+
+  it("provides shared TableSkeleton, route-level streaming loading.tsx files, and non-flashing tab/mutation states", () => {
+    const skeletonPath = path.resolve(
+      __dirname,
+      "../../apps/inventory/src/components/TableSkeleton.tsx",
+    );
+    const skeletonSrc = fs.readFileSync(skeletonPath, "utf8");
+    expect(skeletonSrc).toContain("columns = 6");
+    expect(skeletonSrc).toContain("rows = 6");
+    expect(skeletonSrc).toContain("showToolbar = true");
+    expect(skeletonSrc).toContain("showHeader = true");
+    expect(skeletonSrc).toContain("animate-pulse");
+    expect(skeletonSrc).toContain("InlineUpdatingIndicator");
+    expect(skeletonSrc).toContain("Đang cập nhật...");
+
+    const loadingRoutes = [
+      { rel: "../../apps/inventory/src/app/loading.tsx", expectCols: "columns={13}" },
+      { rel: "../../apps/inventory/src/app/available-stock/loading.tsx", expectCols: "columns={12}" },
+      { rel: "../../apps/inventory/src/app/disposal/loading.tsx", expectCols: "columns={9}" },
+      { rel: "../../apps/inventory/src/app/notifications/loading.tsx", expectCols: "columns={4}" },
+      { rel: "../../apps/inventory/src/app/sysadmin/loading.tsx", expectCols: "columns={6}" },
+      { rel: "../../apps/inventory/src/app/pwa/loading.tsx", expectCols: 'variant="mobile-cards"' },
+    ];
+    for (const r of loadingRoutes) {
+      const src = fs.readFileSync(path.resolve(__dirname, r.rel), "utf8");
+      expect(src).toContain("<TableSkeleton");
+      expect(src).toContain(r.expectCols);
+    }
+
+    const webAdminSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/WebAdminApp.tsx"),
+      "utf8",
+    );
+    const sysAdminSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/SysAdminPortal.tsx"),
+      "utf8",
+    );
+    expect(webAdminSrc).toContain("isTabFirstLoad");
+    expect(webAdminSrc).toContain("isTabUpdating");
+    expect(webAdminSrc).toContain("<TableSkeleton");
+    expect(webAdminSrc).toContain("<InlineUpdatingIndicator");
+
+    expect(sysAdminSrc).toContain("<TableSkeleton");
+    expect(sysAdminSrc).toContain("<InlineUpdatingIndicator");
+  });
 });
