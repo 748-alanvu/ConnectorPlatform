@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { PwaInstallPrompt } from "./PwaInstallPrompt";
 import type {
   DisposalHoldInput,
   DisposalHoldReason,
@@ -551,6 +552,7 @@ export function PwaMobileApp() {
         </header>
 
         <main className="pwa-main">
+          <PwaInstallPrompt variant="banner" />
           {/* OWNER */}
           {role === "OWNER" && tab === "home" && (
             <>

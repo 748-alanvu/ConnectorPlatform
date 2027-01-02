@@ -28,9 +28,12 @@ import {
   FR_PROD_EDIT_LOCKED_MESSAGE,
   LOCKED_MENU_KEYS,
   MENU_DEFINITIONS,
+  NOTIFICATION_EVENT_DEFINITIONS,
+  createDefaultNotificationRoleMatrix,
   formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
   normalizeMenuVisibilityMap,
+  normalizeNotificationRoleMatrix,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
 } from "./sysadmin.js";
@@ -73,6 +76,11 @@ import {
   type MenuVisibilityItem,
   type MenuVisibilityMap,
   type MenuVisibilityUpdateInput,
+  type NotificationEntityType,
+  type NotificationEventType,
+  type NotificationListPayload,
+  type NotificationRecord,
+  type NotificationRulesPayload,
   type NxtRow,
   type NxtRowFull,
   type OddLotDisposalOverview,
@@ -96,6 +104,7 @@ import {
   type SysAdminAccountPublic,
   type SysConfigEntry,
   type SysConfigUpdateInput,
+  type UpdateNotificationRulesInput,
   type UpdateRoleInput,
   type UserStatus,
   type WarehouseSummary,
@@ -387,6 +396,47 @@ export class PgBinhAnInventoryService {
       actor,
       txOptions: { enforceAppRole: this.enforceAppRole },
     };
+  }
+
+  /**
+   * Non-blocking post-commit in-app notification dispatch (FR-NOTI).
+   * Runs outside the core ledger transaction so failures NEVER block or roll back inventory writes.
+   */
+  private async dispatchInAppNotificationSafe(params: {
+    eventType: NotificationEventType;
+    title: string;
+    body: string;
+    entityType?: NotificationEntityType | null;
+    entityId?: string | null;
+    directRecipientUserId?: string | null;
+  }): Promise<void> {
+    try {
+      const directUuid =
+        params.directRecipientUserId && UUID_RE.test(params.directRecipientUserId)
+          ? params.directRecipientUserId
+          : null;
+      await withTenantTransaction(
+        this.pool,
+        this.tenantId,
+        async (client) => {
+          await client.query(
+            `SELECT rpc_dispatch_in_app_notifications($1::uuid, $2::varchar, $3::varchar, $4::text, $5::varchar, $6::varchar, $7::uuid)`,
+            [
+              this.tenantId,
+              params.eventType,
+              params.title,
+              params.body,
+              params.entityType ?? null,
+              params.entityId ?? null,
+              directUuid,
+            ],
+          );
+        },
+        { enforceAppRole: this.enforceAppRole },
+      );
+    } catch {
+      // Strictly non-blocking: ignore notification errors post-commit
+    }
   }
 
   private async resolveDefaultWarehouseAndLocation(
@@ -1169,10 +1219,14 @@ export class PgBinhAnInventoryService {
       const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const ordRes = await client.query<Record<string, unknown>>(
         `SELECT o.*,
+                u_cr.full_name AS created_by_name,
+                u_cf.full_name AS confirmed_by_name,
                 lo.id AS linked_outbound_id,
                 lo.document_no AS linked_outbound_no,
                 (lo.id IS NOT NULL) AS has_outbound
          FROM orders o
+         LEFT JOIN inventory_users u_cr ON u_cr.id = o.created_by
+         LEFT JOIN inventory_users u_cf ON u_cf.id = o.confirmed_by
          LEFT JOIN LATERAL (
            SELECT d.id, d.document_no
            FROM inventory_documents d
@@ -1221,10 +1275,14 @@ export class PgBinhAnInventoryService {
       const isUuid = UUID_RE.test(idOrNo);
       const ordRes = await client.query<Record<string, unknown>>(
         `SELECT o.*,
+                u_cr.full_name AS created_by_name,
+                u_cf.full_name AS confirmed_by_name,
                 lo.id AS linked_outbound_id,
                 lo.document_no AS linked_outbound_no,
                 (lo.id IS NOT NULL) AS has_outbound
          FROM orders o
+         LEFT JOIN inventory_users u_cr ON u_cr.id = o.created_by
+         LEFT JOIN inventory_users u_cf ON u_cf.id = o.confirmed_by
          LEFT JOIN LATERAL (
            SELECT d.id, d.document_no
            FROM inventory_documents d
@@ -1369,6 +1427,13 @@ export class PgBinhAnInventoryService {
       prefixes: ["orders", "nxt", "availability"],
       version: created.version,
       updated_at: created.updated_at,
+    });
+    void this.dispatchInAppNotificationSafe({
+      eventType: "ORDER_CREATED",
+      title: `Đơn hàng mới ${created.order_no}`,
+      body: `Khách hàng ${created.customer_name} • Tổng ${created.total_amount.toLocaleString("vi-VN")} đ.`,
+      entityType: "ORDER",
+      entityId: created.order_no,
     });
     return created;
   }
@@ -1637,11 +1702,16 @@ export class PgBinhAnInventoryService {
         }
       }
 
-      // 3. Set order_status = CONFIRMED
+      // 3. Set order_status = CONFIRMED & record confirmed_by / confirmed_at (FR-ORD-AUDIT)
       await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
       const updOrdRes = await client.query<Record<string, unknown>>(
-        `UPDATE orders SET order_status = 'CONFIRMED' WHERE id = $1::uuid RETURNING *`,
-        [ordId],
+        `UPDATE orders
+         SET order_status = 'CONFIRMED',
+             confirmed_by = $2::uuid,
+             confirmed_at = NOW()
+         WHERE id = $1::uuid
+         RETURNING *`,
+        [ordId, actorUuid],
       );
       await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'false', true)");
 
@@ -1692,6 +1762,15 @@ export class PgBinhAnInventoryService {
       version: result.order.version,
       updated_at: result.order.updated_at,
     });
+    if (!result.idempotent_replay) {
+      void this.dispatchInAppNotificationSafe({
+        eventType: "ORDER_CONFIRMED",
+        title: `Đơn hàng ${result.order.order_no} đã xác nhận`,
+        body: `Tự động tạo phiếu xuất bán ${result.outbound_slip.document_no} (DRAFT) cho KH ${result.order.customer_name}.`,
+        entityType: "ORDER",
+        entityId: result.order.order_no,
+      });
+    }
     return result;
   }
 
@@ -2324,9 +2403,14 @@ export class PgBinhAnInventoryService {
       }
 
       const docsRes = await client.query<Record<string, unknown>>(
-        `SELECT d.*, COALESCE(so.order_no, d.ref_order_code) AS source_order_code
+        `SELECT d.*,
+                COALESCE(so.order_no, d.ref_order_code) AS source_order_code,
+                u_cr.full_name AS created_by_name,
+                u_cf.full_name AS confirmed_by_name
          FROM inventory_documents d
          LEFT JOIN orders so ON so.id = d.source_order_id
+         LEFT JOIN inventory_users u_cr ON u_cr.id = d.created_by
+         LEFT JOIN inventory_users u_cf ON u_cf.id = COALESCE(d.confirmed_by, d.approved_by)
          WHERE ${clauses.join(" AND ")}
          ORDER BY d.doc_date DESC, d.created_at DESC`,
         params,
@@ -2457,6 +2541,13 @@ export class PgBinhAnInventoryService {
       version: created.version,
       updated_at: created.updated_at,
     });
+    void this.dispatchInAppNotificationSafe({
+      eventType: "GRN_CREATED",
+      title: `Phiếu nhập kho mới ${created.document_no}`,
+      body: `${created.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"} (${created.items.length} dòng) — chờ xác nhận nhập kho.`,
+      entityType: "INBOUND",
+      entityId: created.id,
+    });
     return created;
   }
 
@@ -2467,9 +2558,14 @@ export class PgBinhAnInventoryService {
   ): Promise<InventoryDocumentRecord | null> {
     const isUuid = UUID_RE.test(docId);
     const docRes = await client.query<Record<string, unknown>>(
-      `SELECT d.*, COALESCE(so.order_no, d.ref_order_code) AS source_order_code
+      `SELECT d.*,
+              COALESCE(so.order_no, d.ref_order_code) AS source_order_code,
+              u_cr.full_name AS created_by_name,
+              u_cf.full_name AS confirmed_by_name
        FROM inventory_documents d
        LEFT JOIN orders so ON so.id = d.source_order_id
+       LEFT JOIN inventory_users u_cr ON u_cr.id = d.created_by
+       LEFT JOIN inventory_users u_cf ON u_cf.id = COALESCE(d.confirmed_by, d.approved_by)
        WHERE ${isUuid ? "d.id = $1::uuid" : "d.document_no = $1"}
        LIMIT 1`,
       [docId],
@@ -2658,6 +2754,16 @@ export class PgBinhAnInventoryService {
     actor: ActorContext,
   ): Promise<{ document_id: string; status: string; idempotent_replay: boolean }> {
     const res = await pgConfirmInboundReceipt(this.makeCtx(actor), receiptId);
+    if (!res.idempotent_replay && UUID_RE.test(actor.userId)) {
+      await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+        await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
+        await client.query(
+          `UPDATE inventory_documents SET confirmed_by = COALESCE(confirmed_by, $2::uuid) WHERE id = $1::uuid`,
+          [res.document_id, actor.userId],
+        );
+        await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'false', true)");
+      }).catch(() => undefined);
+    }
     this.cache.invalidateOnMutation({
       type: "inbound.confirmed",
       entityId: receiptId,
@@ -2777,6 +2883,14 @@ export class PgBinhAnInventoryService {
       version: created.version,
       updated_at: created.updated_at,
     });
+    const isDisp = Boolean(created.is_disposal || created.outbound_reason === "DISPOSAL");
+    void this.dispatchInAppNotificationSafe({
+      eventType: isDisp ? "DISPOSAL_REQUESTED" : "GIN_CREATED",
+      title: isDisp ? `Đề xuất xuất hủy ${created.document_no}` : `Phiếu xuất kho mới ${created.document_no}`,
+      body: `Người nhận: ${created.receiver_name ?? "—"} • ${created.items.length} dòng hàng — chờ xác nhận.`,
+      entityType: isDisp ? "DISPOSAL" : "OUTBOUND",
+      entityId: created.id,
+    });
     return created;
   }
 
@@ -2801,6 +2915,16 @@ export class PgBinhAnInventoryService {
       options.override_reason ?? null,
       options.disposal_holds ?? [],
     );
+    if (!res.idempotent_replay && UUID_RE.test(actor.userId)) {
+      await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+        await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'true', true)");
+        await client.query(
+          `UPDATE inventory_documents SET confirmed_by = COALESCE(confirmed_by, $2::uuid) WHERE id = $1::uuid`,
+          [res.document_id, actor.userId],
+        );
+        await client.query("SELECT set_config('app.inv_rpc_bypass_guard', 'false', true)");
+      }).catch(() => undefined);
+    }
     this.cache.invalidateOnMutation({
       type: "outbound.confirmed",
       entityId: slipId,
@@ -3057,6 +3181,13 @@ export class PgBinhAnInventoryService {
       version: Date.now(),
       updated_at: new Date().toISOString(),
     });
+    void this.dispatchInAppNotificationSafe({
+      eventType: "DISPOSAL_REQUESTED",
+      title: `Phiếu xuất hủy gộp ${out.document_no}`,
+      body: `Gộp ${out.lot_count} khúc từ khu chờ hủy — chờ xác nhận bước 2.`,
+      entityType: "DISPOSAL",
+      entityId: out.document_id,
+    });
     return out;
   }
 
@@ -3215,6 +3346,13 @@ export class PgBinhAnInventoryService {
         version: 1,
         updated_at: out.user.updated_at,
       });
+      void this.dispatchInAppNotificationSafe({
+        eventType: "USER_PENDING_APPROVAL",
+        title: `Tài khoản Gmail mới chờ duyệt: ${out.user.full_name}`,
+        body: `${out.user.email ?? input.email} vừa đăng nhập lần đầu và đang chờ Admin phê duyệt cấp quyền.`,
+        entityType: "USER",
+        entityId: out.user.id,
+      });
     }
     return out;
   }
@@ -3273,6 +3411,14 @@ export class PgBinhAnInventoryService {
       prefixes: ["users", "rbac", `session:${approved.id}`],
       version: approved.session_version,
       updated_at: approved.updated_at,
+    });
+    void this.dispatchInAppNotificationSafe({
+      eventType: "USER_APPROVED",
+      title: "Tài khoản của bạn đã được phê duyệt",
+      body: `Quản trị viên đã phê duyệt tài khoản với vai trò ${approved.role}. Bạn có thể bắt đầu sử dụng hệ thống Kho Xưởng Bình An.`,
+      entityType: "USER",
+      entityId: approved.id,
+      directRecipientUserId: approved.id,
     });
     return approved;
   }
@@ -4754,6 +4900,14 @@ export class PgBinhAnInventoryService {
       rawToken,
     });
 
+    void this.dispatchInAppNotificationSafe({
+      eventType: "RETROACTIVE_APPROVAL_REQUESTED",
+      title: `Yêu cầu sửa/hủy hồi tố ${created.entity_no}`,
+      body: `Chứng từ ngày ${created.document_date} • Hành động: ${created.action_type} • Lý do: ${created.reason}`,
+      entityType: "RETROACTIVE_REQUEST",
+      entityId: created.id,
+    });
+
     return { request: created, email_dispatch: emailDispatch, one_time_token: rawToken };
   }
 
@@ -4930,6 +5084,10 @@ export class PgBinhAnInventoryService {
       linked_outbound_no: (o.linked_outbound_no as string | null) ?? null,
       items,
       created_by: (o.created_by as string | null) ?? null,
+      created_by_name: (o.created_by_name as string | null) ?? null,
+      confirmed_by: (o.confirmed_by as string | null) ?? null,
+      confirmed_by_name: (o.confirmed_by_name as string | null) ?? null,
+      confirmed_at: o.confirmed_at ? new Date(String(o.confirmed_at)).toISOString() : null,
       version: Number(o.version ?? 1),
       updated_at: new Date(String(o.updated_at ?? new Date().toISOString())).toISOString(),
     };
@@ -4961,10 +5119,273 @@ export class PgBinhAnInventoryService {
       note: (d.note as string | null) ?? null,
       items,
       created_by: (d.created_by as string | null) ?? null,
+      created_by_name: (d.created_by_name as string | null) ?? null,
+      confirmed_by: (d.confirmed_by as string | null) ?? (d.approved_by as string | null) ?? null,
+      confirmed_by_name: (d.confirmed_by_name as string | null) ?? null,
       approved_by: (d.approved_by as string | null) ?? null,
       approved_at: d.approved_at ? new Date(String(d.approved_at)).toISOString() : null,
       version: Number(d.version ?? 1),
       updated_at: new Date(String(d.updated_at ?? new Date().toISOString())).toISOString(),
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // FR-NOTI: In-App Notification Center & Role Recipient Matrix (PostgreSQL)
+  // ---------------------------------------------------------------------------
+  public async listNotifications(
+    actor: ActorContext,
+    filter: { unread_only?: boolean; limit?: number } = {},
+  ): Promise<NotificationListPayload> {
+    const limit = Math.min(Math.max(Number(filter.limit ?? 50) || 50, 1), 200);
+    try {
+      return await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+        const isSys = Boolean(actor.isSysAdmin) || !UUID_RE.test(actor.userId);
+        const whereUser = isSys ? "TRUE" : "recipient_user_id = $1::uuid";
+        const baseParams = isSys ? [] : [actor.userId];
+
+        const unreadRes = await client.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM notifications WHERE ${whereUser} AND is_read = FALSE`,
+          baseParams,
+        );
+        const listParams = [...baseParams, limit];
+        const limitPlaceholder = `$${listParams.length}`;
+        const readClause = filter.unread_only ? " AND is_read = FALSE" : "";
+        const rowsRes = await client.query<Record<string, unknown>>(
+          `SELECT id, recipient_user_id, event_type, title, body, entity_type, entity_id,
+                  is_read, read_at, created_at
+           FROM notifications
+           WHERE ${whereUser}${readClause}
+           ORDER BY created_at DESC
+           LIMIT ${limitPlaceholder}`,
+          listParams,
+        );
+
+        const items: NotificationRecord[] = rowsRes.rows.map((r) => ({
+          id: String(r.id),
+          recipient_user_id: String(r.recipient_user_id),
+          event_type: r.event_type as NotificationEventType,
+          title: String(r.title),
+          body: String(r.body),
+          entity_type: (r.entity_type as NotificationEntityType | null) ?? null,
+          entity_id: (r.entity_id as string | null) ?? null,
+          is_read: Boolean(r.is_read),
+          read_at: r.read_at ? new Date(String(r.read_at)).toISOString() : null,
+          created_at: new Date(String(r.created_at)).toISOString(),
+        }));
+
+        return {
+          items,
+          unread_count: Number(unreadRes.rows[0]?.cnt ?? 0),
+        };
+      });
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "42P01") {
+        return { items: [], unread_count: 0 };
+      }
+      mapPgError(err);
+    }
+  }
+
+  public async markNotificationRead(
+    actor: ActorContext,
+    notificationId: string,
+  ): Promise<NotificationRecord> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const isSys = Boolean(actor.isSysAdmin) || !UUID_RE.test(actor.userId);
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE notifications
+         SET is_read = TRUE, read_at = COALESCE(read_at, NOW())
+         WHERE id = $1::uuid ${isSys ? "" : "AND recipient_user_id = $2::uuid"}
+         RETURNING id, recipient_user_id, event_type, title, body, entity_type, entity_id,
+                   is_read, read_at, created_at`,
+        isSys ? [notificationId] : [notificationId, actor.userId],
+      );
+      const r = res.rows[0];
+      if (!r) {
+        throw new InventoryError("NOT_FOUND", `Không tìm thấy thông báo ${notificationId}.`, 404);
+      }
+      return {
+        id: String(r.id),
+        recipient_user_id: String(r.recipient_user_id),
+        event_type: r.event_type as NotificationEventType,
+        title: String(r.title),
+        body: String(r.body),
+        entity_type: (r.entity_type as NotificationEntityType | null) ?? null,
+        entity_id: (r.entity_id as string | null) ?? null,
+        is_read: Boolean(r.is_read),
+        read_at: r.read_at ? new Date(String(r.read_at)).toISOString() : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+    });
+  }
+
+  public async markAllNotificationsRead(actor: ActorContext): Promise<{ updated_count: number }> {
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const isSys = Boolean(actor.isSysAdmin) || !UUID_RE.test(actor.userId);
+      const res = await client.query(
+        `UPDATE notifications
+         SET is_read = TRUE, read_at = NOW()
+         WHERE is_read = FALSE ${isSys ? "" : "AND recipient_user_id = $1::uuid"}`,
+        isSys ? [] : [actor.userId],
+      );
+      return { updated_count: res.rowCount ?? 0 };
+    });
+  }
+
+  public async getNotificationRules(): Promise<NotificationRulesPayload> {
+    try {
+      return await withTenantTransaction(
+        this.pool,
+        this.tenantId,
+        async (client) => {
+          const [rolesRes, rulesRes] = await Promise.all([
+            client.query<{ code: RoleKey; display_name_vi: string; display_name_en: string }>(
+              `SELECT code, display_name_vi, display_name_en FROM roles ORDER BY is_system DESC, code ASC`,
+            ),
+            client.query<{
+              event_type: string;
+              role_code: string;
+              enabled: boolean;
+              updated_by: string | null;
+              updated_at: Date | string;
+            }>(
+              `SELECT event_type, role_code, enabled, updated_by, updated_at
+               FROM notification_role_rules
+               ORDER BY updated_at DESC`,
+            ),
+          ]);
+
+          const raw: Partial<Record<string, string[]>> = {};
+          let latestAt: string | null = null;
+          let latestBy: string | null = null;
+
+          if (rulesRes.rows.length > 0) {
+            for (const def of NOTIFICATION_EVENT_DEFINITIONS) {
+              raw[def.event_type] = [];
+            }
+            for (const row of rulesRes.rows) {
+              if (!latestAt) {
+                latestAt = new Date(String(row.updated_at)).toISOString();
+                latestBy = row.updated_by ?? null;
+              }
+              if (row.enabled) {
+                const list = raw[row.event_type] ?? [];
+                list.push(row.role_code);
+                raw[row.event_type] = list;
+              }
+            }
+          }
+
+          return {
+            events: NOTIFICATION_EVENT_DEFINITIONS.map((e) => ({ ...e, default_roles: [...e.default_roles] })),
+            roles: rolesRes.rows.map((r) => ({
+              key: r.code,
+              labelVi: r.display_name_vi,
+              labelEn: r.display_name_en,
+            })),
+            matrix:
+              rulesRes.rows.length > 0
+                ? normalizeNotificationRoleMatrix(raw)
+                : createDefaultNotificationRoleMatrix(),
+            updated_at: latestAt,
+            updated_by: latestBy,
+          };
+        },
+        { enforceAppRole: this.enforceAppRole },
+      );
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "42P01") {
+        return {
+          events: NOTIFICATION_EVENT_DEFINITIONS.map((e) => ({ ...e, default_roles: [...e.default_roles] })),
+          roles: [
+            { key: "OWNER", labelVi: "Chủ doanh nghiệp", labelEn: "Owner" },
+            { key: "ADMIN", labelVi: "Quản trị viên (Admin)", labelEn: "Admin" },
+            { key: "ACCOUNTANT", labelVi: "Kế toán", labelEn: "Accountant" },
+            { key: "WAREHOUSE_MANAGER", labelVi: "Quản lý kho", labelEn: "Warehouse Manager" },
+            { key: "WAREHOUSE_STAFF", labelVi: "Nhân viên kho", labelEn: "Warehouse Staff" },
+            { key: "SALES", labelVi: "Nhân viên bán hàng", labelEn: "Sales" },
+          ],
+          matrix: createDefaultNotificationRoleMatrix(),
+          updated_at: null,
+          updated_by: null,
+        };
+      }
+      mapPgError(err);
+    }
+  }
+
+  public async updateNotificationRules(
+    actor: ActorContext,
+    input: UpdateNotificationRulesInput,
+  ): Promise<NotificationRulesPayload> {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+
+    const current = await this.getNotificationRules();
+    const merged: Partial<Record<string, readonly string[]>> = {
+      ...current.matrix,
+      ...input.matrix,
+    };
+    const normalized = normalizeNotificationRoleMatrix(merged);
+    const updatedBy = actor.sysAdminUsername ?? actor.userId ?? "sysadmin";
+
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      if (!isSysAdmin) {
+        await this.assertDbPerm(client, "users.manage");
+      }
+
+      const rolesRes = await client.query<{ code: string }>(`SELECT code FROM roles`);
+      const allRoleCodes = rolesRes.rows.map((r) => r.code);
+
+      for (const def of NOTIFICATION_EVENT_DEFINITIONS) {
+        const enabledSet = new Set<string>(
+          def.direct_recipient_only ? [] : (normalized[def.event_type] ?? []),
+        );
+        for (const roleCode of allRoleCodes) {
+          const enabled = enabledSet.has(roleCode);
+          await client.query(
+            `INSERT INTO notification_role_rules (tenant_id, event_type, role_code, enabled, updated_by, updated_at)
+             VALUES ($1::uuid, $2::varchar, $3::varchar, $4::boolean, $5::varchar, NOW())
+             ON CONFLICT (tenant_id, event_type, role_code)
+             DO UPDATE SET enabled = EXCLUDED.enabled, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+            [this.tenantId, def.event_type, roleCode, enabled, updatedBy],
+          );
+        }
+      }
+
+      const actorType = resolveAuditActorType(actor);
+      const actorUuid = actorType === "SYSADMIN" ? null : (UUID_RE.test(actor.userId) ? actor.userId : null);
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, 'NOTIFICATION_RULES_UPDATED', 'notification_role_rules', $1::uuid, $6::jsonb, $7::jsonb, $8::text)`,
+        [
+          this.tenantId,
+          actorUuid,
+          actorType === "SYSADMIN" ? "SYSADMIN" : actor.role,
+          actorType,
+          actor.ipAddress ?? null,
+          JSON.stringify(current.matrix),
+          JSON.stringify(normalized),
+          input.reason?.trim() || "Cập nhật ma trận người nhận thông báo theo vai trò",
+        ],
+      );
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "notification_rules.updated",
+      entityId: "notification_role_rules",
+      entityKey: "notification_role_rules",
+      prefixes: ["notifications", "sys_config"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+
+    return this.getNotificationRules();
   }
 }

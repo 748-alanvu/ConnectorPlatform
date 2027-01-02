@@ -4,7 +4,10 @@ import {
   type AuditActorType,
   type MenuKey,
   type MenuVisibilityMap,
+  type NotificationEventDefinition,
+  type NotificationRoleMatrix,
   type PermissionCode,
+  type RoleKey,
   type SysConfigEntry,
   type SysConfigUpdateInput,
 } from "./types.js";
@@ -79,6 +82,20 @@ export const MENU_DEFINITIONS: readonly MenuDefinition[] = [
     locked: false,
   },
   {
+    key: "notifications",
+    labelVi: "Thông báo",
+    labelEn: "Notifications",
+    requiredPermissions: [
+      "orders.view",
+      "products.view",
+      "inbound.view",
+      "outbound.view",
+      "nxt.view_qty",
+      "users.manage",
+    ],
+    locked: false,
+  },
+  {
     key: "eod",
     labelVi: "Hồi tố & Chốt sổ 22h",
     labelEn: "Retroactive & EOD",
@@ -105,9 +122,110 @@ export function createDefaultMenuVisibilityMap(): MenuVisibilityMap {
     inbound: true,
     outbound: true,
     disposal: true,
+    notifications: true,
     eod: true,
     users: true,
   };
+}
+
+export const NOTIFICATION_EVENT_DEFINITIONS: readonly NotificationEventDefinition[] = [
+  {
+    event_type: "USER_PENDING_APPROVAL",
+    label_vi: "Tài khoản Gmail mới chờ phê duyệt",
+    label_en: "New User Pending Approval",
+    description_vi: "Thông báo khi nhân sự mới đăng nhập Gmail lần đầu và chờ Admin duyệt cấp quyền.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN"],
+  },
+  {
+    event_type: "USER_APPROVED",
+    label_vi: "Tài khoản đã được phê duyệt",
+    label_en: "User Account Approved",
+    description_vi: "Gửi trực tiếp và duy nhất tới đúng tài khoản vừa được phê duyệt cấp quyền.",
+    direct_recipient_only: true,
+    default_roles: [],
+  },
+  {
+    event_type: "ORDER_CREATED",
+    label_vi: "Đơn hàng mới được tạo",
+    label_en: "Order Created",
+    description_vi: "Thông báo khi có đơn hàng mới (tạo mới hoặc nhân bản Clone ở trạng thái DRAFT).",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "WAREHOUSE_MANAGER"],
+  },
+  {
+    event_type: "ORDER_CONFIRMED",
+    label_vi: "Đơn hàng đã xác nhận & tạo phiếu xuất",
+    label_en: "Order Confirmed",
+    description_vi: "Thông báo khi đơn chuyển CONFIRMED và tự động sinh phiếu xuất bán DRAFT cho kho.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "WAREHOUSE_MANAGER", "WAREHOUSE_STAFF"],
+  },
+  {
+    event_type: "GRN_CREATED",
+    label_vi: "Phiếu nhập kho mới / chờ duyệt",
+    label_en: "Inbound Receipt Created",
+    description_vi: "Thông báo khi có phiếu nhập kho hoặc nhập vải dư mới cần kiểm tra/xác nhận.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "WAREHOUSE_MANAGER", "ACCOUNTANT"],
+  },
+  {
+    event_type: "GIN_CREATED",
+    label_vi: "Phiếu xuất kho mới / chờ duyệt",
+    label_en: "Outbound Slip Created",
+    description_vi: "Thông báo khi có phiếu xuất kho mới cần xác nhận cắt hàng/xuất kho.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "WAREHOUSE_MANAGER"],
+  },
+  {
+    event_type: "DISPOSAL_REQUESTED",
+    label_vi: "Đề xuất xuất hủy / Khu chờ hủy",
+    label_en: "Disposal Requested",
+    description_vi: "Thông báo khi có đề xuất xuất hủy vải lẻ (< 1m) hoặc gộp phiếu xuất hủy 2 bước.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "WAREHOUSE_MANAGER", "ACCOUNTANT"],
+  },
+  {
+    event_type: "RETROACTIVE_APPROVAL_REQUESTED",
+    label_vi: "Yêu cầu duyệt sửa/hủy hồi tố (≤ 1 tháng)",
+    label_en: "Retroactive Approval Requested",
+    description_vi: "Thông báo khi phát sinh yêu cầu chỉnh sửa/hủy chứng từ đã xác nhận trong hạn 1 tháng.",
+    direct_recipient_only: false,
+    default_roles: ["OWNER", "ADMIN", "ACCOUNTANT"],
+  },
+] as const;
+
+export function createDefaultNotificationRoleMatrix(): NotificationRoleMatrix {
+  const matrix = {} as NotificationRoleMatrix;
+  for (const def of NOTIFICATION_EVENT_DEFINITIONS) {
+    matrix[def.event_type] = [...def.default_roles];
+  }
+  return matrix;
+}
+
+export function normalizeNotificationRoleMatrix(
+  raw?: Partial<Record<string, readonly string[]>> | null,
+): NotificationRoleMatrix {
+  const base = createDefaultNotificationRoleMatrix();
+  if (!raw) return base;
+  for (const def of NOTIFICATION_EVENT_DEFINITIONS) {
+    if (def.direct_recipient_only) {
+      base[def.event_type] = [];
+      continue;
+    }
+    const list = raw[def.event_type];
+    if (Array.isArray(list)) {
+      const normalized = Array.from(
+        new Set(
+          list
+            .map((r) => String(r).trim().toUpperCase())
+            .filter((r) => r.length > 0 && r !== "SYSADMIN"),
+        ),
+      ) as RoleKey[];
+      base[def.event_type] = normalized;
+    }
+  }
+  return base;
 }
 
 export function normalizeMenuVisibilityMap(

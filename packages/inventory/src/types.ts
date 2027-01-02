@@ -286,8 +286,69 @@ export type MenuKey =
   | "inbound"
   | "outbound"
   | "disposal"
+  | "notifications"
   | "eod"
   | "users";
+
+export type NotificationEventType =
+  | "USER_PENDING_APPROVAL"
+  | "USER_APPROVED"
+  | "ORDER_CREATED"
+  | "ORDER_CONFIRMED"
+  | "GRN_CREATED"
+  | "GIN_CREATED"
+  | "DISPOSAL_REQUESTED"
+  | "RETROACTIVE_APPROVAL_REQUESTED";
+
+export type NotificationEntityType =
+  | "ORDER"
+  | "INBOUND"
+  | "OUTBOUND"
+  | "DISPOSAL"
+  | "USER"
+  | "RETROACTIVE_REQUEST";
+
+export interface NotificationRecord {
+  id: string;
+  recipient_user_id: string;
+  event_type: NotificationEventType;
+  title: string;
+  body: string;
+  entity_type: NotificationEntityType | null;
+  entity_id: string | null;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface NotificationListPayload {
+  items: NotificationRecord[];
+  unread_count: number;
+}
+
+export interface NotificationEventDefinition {
+  event_type: NotificationEventType;
+  label_vi: string;
+  label_en: string;
+  description_vi: string;
+  direct_recipient_only: boolean;
+  default_roles: RoleKey[];
+}
+
+export type NotificationRoleMatrix = Record<NotificationEventType, RoleKey[]>;
+
+export interface NotificationRulesPayload {
+  events: NotificationEventDefinition[];
+  roles: Array<{ key: RoleKey; labelVi: string; labelEn: string }>;
+  matrix: NotificationRoleMatrix;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+export interface UpdateNotificationRulesInput {
+  matrix: Partial<Record<NotificationEventType, RoleKey[]>>;
+  reason?: string | null;
+}
 
 export type MenuVisibilityMap = Record<MenuKey, boolean>;
 
@@ -401,6 +462,10 @@ export interface OrderRecord {
   linked_outbound_no?: string | null;
   items: OrderItemSnapshot[];
   created_by: string | null;
+  created_by_name?: string | null;
+  confirmed_by?: string | null;
+  confirmed_by_name?: string | null;
+  confirmed_at?: string | null;
   version: number;
   updated_at: string;
 }
@@ -468,6 +533,9 @@ export interface InventoryDocumentRecord {
   note: string | null;
   items: DocumentItemRecord[];
   created_by: string | null;
+  created_by_name?: string | null;
+  confirmed_by?: string | null;
+  confirmed_by_name?: string | null;
   approved_by: string | null;
   approved_at: string | null;
   version: number;
@@ -767,6 +835,7 @@ export type InventoryMutationEventType =
   | "user.session_revoked"
   | "sys_config.updated"
   | "menu_visibility.updated"
+  | "notification_rules.updated"
   | "sysadmin.password_changed"
   | "sysadmin.readonly_access"
   | "role.created"

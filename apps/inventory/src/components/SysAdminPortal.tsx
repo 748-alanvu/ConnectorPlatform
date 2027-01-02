@@ -9,6 +9,9 @@ import type {
   MenuKey,
   MenuVisibilityItem,
   MenuVisibilityMap,
+  NotificationEventType,
+  NotificationRoleMatrix,
+  NotificationRulesPayload,
   PermissionCode,
   RoleDefinition,
   RoleKey,
@@ -81,7 +84,10 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [rbac, setRbac] = useState<RbacMetadataPayload | null>(null);
   const [configEntries, setConfigEntries] = useState<SysConfigEntry[]>([]);
   const [menuVisibilityItems, setMenuVisibilityItems] = useState<MenuVisibilityItem[]>([]);
-  const [savingMenuKey, setSavingMenuKey] = useState<MenuKey | null>(null);
+  const [draftMenuVisibility, setDraftMenuVisibility] = useState<Partial<Record<MenuKey, boolean>>>({});
+  const [notificationRules, setNotificationRules] = useState<NotificationRulesPayload | null>(null);
+  const [draftNotiMatrix, setDraftNotiMatrix] = useState<Partial<NotificationRoleMatrix>>({});
+  const [savingGovernanceConfig, setSavingGovernanceConfig] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [jobRuns, setJobRuns] = useState<InventoryJobRun[]>([]);
 
@@ -206,19 +212,32 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, rbacData, cfg, jobs, menuCfg] = await Promise.all([
+      const [ov, rbacData, cfg, jobs, menuCfg, notiRules] = await Promise.all([
         sysFetch<OverviewPayload>("overview"),
         sysFetch<RbacMetadataPayload>("users"),
         sysFetch<SysConfigEntry[]>("config"),
         sysFetch<InventoryJobRun[]>("job-runs"),
         sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>("menu-visibility"),
+        sysFetch<NotificationRulesPayload>("notification-rules"),
       ]);
       setOverview(ov);
       setRbac(rbacData);
       setConfigEntries(cfg);
       syncConfigFormFromEntries(cfg);
       setJobRuns(jobs);
-      setMenuVisibilityItems(menuCfg.items ?? []);
+      const nextMenuItems = menuCfg.items ?? [];
+      setMenuVisibilityItems(nextMenuItems);
+      const menuDraft: Partial<Record<MenuKey, boolean>> = {};
+      for (const item of nextMenuItems) {
+        menuDraft[item.menu_key] = item.locked ? true : item.is_visible;
+      }
+      setDraftMenuVisibility(menuDraft);
+      setNotificationRules(notiRules);
+      const notiDraft: Partial<NotificationRoleMatrix> = {};
+      for (const ev of notiRules.events) {
+        notiDraft[ev.event_type] = [...(notiRules.matrix[ev.event_type] ?? [])];
+      }
+      setDraftNotiMatrix(notiDraft);
 
       const defaultWh = rbacData.warehouses.find((w) => w.is_default)?.id ?? rbacData.warehouses[0]?.id ?? "";
       setNewUserForm((prev) => (prev.default_warehouse_id ? prev : { ...prev, default_warehouse_id: defaultWh }));
@@ -462,37 +481,147 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
-  const handleToggleMenuVisibility = async (item: MenuVisibilityItem) => {
+  const isMenuDirty = useMemo(() => {
+    for (const item of menuVisibilityItems) {
+      if (item.locked) continue;
+      const draftVal = draftMenuVisibility[item.menu_key];
+      if (typeof draftVal === "boolean" && draftVal !== item.is_visible) {
+        return true;
+      }
+    }
+    return false;
+  }, [draftMenuVisibility, menuVisibilityItems]);
+
+  const isNotiMatrixDirty = useMemo(() => {
+    if (!notificationRules) return false;
+    for (const ev of notificationRules.events) {
+      if (ev.direct_recipient_only) continue;
+      const saved = [...(notificationRules.matrix[ev.event_type] ?? [])].sort().join(",");
+      const draft = [...(draftNotiMatrix[ev.event_type] ?? [])].sort().join(",");
+      if (saved !== draft) return true;
+    }
+    return false;
+  }, [draftNotiMatrix, notificationRules]);
+
+  const hasUnsavedGovernanceChanges = isMenuDirty || isNotiMatrixDirty;
+
+  const rollbackGovernanceDrafts = useCallback(() => {
+    const menuDraft: Partial<Record<MenuKey, boolean>> = {};
+    for (const item of menuVisibilityItems) {
+      menuDraft[item.menu_key] = item.locked ? true : item.is_visible;
+    }
+    setDraftMenuVisibility(menuDraft);
+    if (notificationRules) {
+      const notiDraft: Partial<NotificationRoleMatrix> = {};
+      for (const ev of notificationRules.events) {
+        notiDraft[ev.event_type] = [...(notificationRules.matrix[ev.event_type] ?? [])];
+      }
+      setDraftNotiMatrix(notiDraft);
+    }
+  }, [menuVisibilityItems, notificationRules]);
+
+  const handleDraftToggleMenu = (item: MenuVisibilityItem) => {
     if (item.locked) {
-      showNotice("Không thể tắt menu quản trị hệ thống / tài khoản (users).", "err");
+      showNotice("Không thể tắt menu quản trị hệ thống / tài khoản (users / sysadmin).", "err");
       return;
     }
     if (initialActor.kind !== "SYSADMIN") {
       showNotice("Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.", "err");
       return;
     }
-    setSavingMenuKey(item.menu_key);
+    setDraftMenuVisibility((prev) => ({
+      ...prev,
+      [item.menu_key]: !(prev[item.menu_key] ?? item.is_visible),
+    }));
+  };
+
+  const handleDraftToggleNotiRole = (eventType: NotificationEventType, roleKey: RoleKey) => {
+    if (eventType === "USER_APPROVED") return;
+    setDraftNotiMatrix((prev) => {
+      const cur = new Set<RoleKey>(prev[eventType] ?? []);
+      if (cur.has(roleKey)) {
+        cur.delete(roleKey);
+      } else {
+        cur.add(roleKey);
+      }
+      return {
+        ...prev,
+        [eventType]: Array.from(cur),
+      };
+    });
+  };
+
+  const handleSaveGovernanceConfig = async () => {
+    if (!hasUnsavedGovernanceChanges || savingGovernanceConfig) return;
+    setSavingGovernanceConfig(true);
     try {
-      const nextVisible = !item.is_visible;
-      const res = await sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>(
-        "menu-visibility",
-        {
+      if (isMenuDirty) {
+        if (initialActor.kind !== "SYSADMIN") {
+          throw new Error("Chỉ tài khoản sysadmin mới được lưu cấu hình hiển thị menu trái.");
+        }
+        const updates: Partial<Record<MenuKey, boolean>> = {};
+        for (const item of menuVisibilityItems) {
+          if (item.locked) continue;
+          const draftVal = draftMenuVisibility[item.menu_key];
+          if (typeof draftVal === "boolean" && draftVal !== item.is_visible) {
+            updates[item.menu_key] = draftVal;
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          const menuRes = await sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>(
+            "menu-visibility",
+            {
+              method: "PATCH",
+              body: JSON.stringify({
+                updates,
+                reason: "SysAdmin lưu cấu hình hiển thị menu trái",
+              }),
+            },
+          );
+          setMenuVisibilityItems(menuRes.items);
+          const nextMenuDraft: Partial<Record<MenuKey, boolean>> = {};
+          for (const it of menuRes.items) {
+            nextMenuDraft[it.menu_key] = it.locked ? true : it.is_visible;
+          }
+          setDraftMenuVisibility(nextMenuDraft);
+        }
+      }
+
+      if (isNotiMatrixDirty && notificationRules) {
+        const matrixPayload: Partial<NotificationRoleMatrix> = {};
+        for (const ev of notificationRules.events) {
+          if (ev.direct_recipient_only) {
+            matrixPayload[ev.event_type] = [];
+          } else {
+            matrixPayload[ev.event_type] = [...(draftNotiMatrix[ev.event_type] ?? [])];
+          }
+        }
+        const notiRes = await sysFetch<NotificationRulesPayload>("notification-rules", {
           method: "PATCH",
           body: JSON.stringify({
-            updates: { [item.menu_key]: nextVisible },
-            reason: `SysAdmin ${nextVisible ? "bật" : "tắt"} hiển thị menu ${item.label_vi} (${item.menu_key})`,
+            matrix: matrixPayload,
+            reason: "Lưu ma trận người nhận thông báo theo vai trò",
           }),
-        },
-      );
-      setMenuVisibilityItems(res.items);
-      showNotice(
-        `Đã ${nextVisible ? "bật" : "tắt"} hiển thị mục "${item.label_vi}" trên thanh menu trái.`,
-      );
+        });
+        setNotificationRules(notiRes);
+        const nextNotiDraft: Partial<NotificationRoleMatrix> = {};
+        for (const ev of notiRes.events) {
+          nextNotiDraft[ev.event_type] = [...(notiRes.matrix[ev.event_type] ?? [])];
+        }
+        setDraftNotiMatrix(nextNotiDraft);
+      }
+
+      showNotice("Đã lưu thành công");
       await loadAuditLogs();
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Không thể cập nhật cấu hình menu.", "err");
+      // Roll back local UI draft state to last committed server state on failure
+      rollbackGovernanceDrafts();
+      showNotice(
+        err instanceof Error ? err.message : "Không thể lưu cấu hình. Đã hoàn tác thay đổi cục bộ.",
+        "err",
+      );
     } finally {
-      setSavingMenuKey(null);
+      setSavingGovernanceConfig(false);
     }
   };
 
@@ -657,7 +786,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               className={`nav-btn ${section === "menu" ? "active" : ""}`}
               onClick={() => setSection("menu")}
             >
-              <span>Hiển thị Menu trái</span>
+              <span>Menu trái &amp; Thông báo</span>
             </button>
 
             <button
@@ -1544,9 +1673,58 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
-          {/* SECTION: FR-SYS-MENU LEFT-SIDEBAR VISIBILITY TOGGLES */}
+          {/* SECTION: FR-SYS-MENU & FR-NOTI WITH EXPLICIT SAVE ("Lưu cấu hình") */}
           {section === "menu" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {/* Explicit Save Toolbar */}
+              <div
+                style={{
+                  background: hasUnsavedGovernanceChanges ? "#fffbeb" : "#fff",
+                  border: `1px solid ${hasUnsavedGovernanceChanges ? "#fcd34d" : "var(--border)"}`,
+                  borderRadius: 12,
+                  padding: "12px 16px",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 14, color: "var(--navy)" }}>
+                    Cấu hình Menu trái &amp; Thông báo nội bộ
+                  </strong>
+                  {hasUnsavedGovernanceChanges ? (
+                    <span className="badge badge-amber" role="status">
+                      Có thay đổi chưa lưu
+                    </span>
+                  ) : (
+                    <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                      Đã đồng bộ với máy chủ
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    disabled={!hasUnsavedGovernanceChanges || savingGovernanceConfig}
+                    onClick={rollbackGovernanceDrafts}
+                  >
+                    Hủy thay đổi
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!hasUnsavedGovernanceChanges || savingGovernanceConfig}
+                    onClick={() => void handleSaveGovernanceConfig()}
+                  >
+                    {savingGovernanceConfig ? "Đang lưu..." : "Lưu cấu hình"}
+                  </button>
+                </div>
+              </div>
+
+              {/* 1. Menu Visibility Config */}
               <div
                 style={{
                   background: "#fff",
@@ -1560,10 +1738,10 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               >
                 <div>
                   <h2 style={{ margin: 0, fontSize: 16, color: "var(--navy)" }}>
-                    Cấu hình hiển thị Menu trái (<code>menu_visibility_config</code>)
+                    1. Cấu hình hiển thị Menu trái (<code>menu_visibility_config</code>)
                   </h2>
                   <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--muted)" }}>
-                    Chỉ tài khoản <code>sysadmin</code> được bật/tắt mục menu theo tenant. Một mục chỉ hiển thị khi <strong>vừa được bật tại đây</strong> và <strong>vai trò người dùng có quyền tương ứng</strong>. Mục <code>Tài khoản &amp; Phân quyền</code> luôn được khóa bật để tránh tự khóa quản trị.
+                    Chỉ tài khoản <code>sysadmin</code> được bật/tắt mục menu theo tenant. Một mục chỉ hiển thị khi <strong>vừa được bật tại đây</strong> và <strong>vai trò người dùng có quyền tương ứng</strong>. Mục <code>Tài khoản &amp; Phân quyền</code> (<code>users</code>) và cổng <code>/sysadmin</code> luôn được khóa bật để tránh tự khóa quản trị.
                   </p>
                 </div>
 
@@ -1579,67 +1757,164 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       </tr>
                     </thead>
                     <tbody>
-                      {menuVisibilityItems.map((item) => (
-                        <tr key={item.menu_key} style={{ borderTop: "1px solid var(--border)" }}>
-                          <td style={{ padding: "10px 12px", fontWeight: 700 }}>
-                            {item.label_vi}
-                            <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 400 }}>
-                              {item.label_en}
-                            </div>
-                          </td>
-                          <td style={{ padding: "10px 12px", fontFamily: "monospace", fontSize: 12 }}>
-                            {item.menu_key}
-                          </td>
-                          <td style={{ padding: "10px 12px" }}>
-                            {item.locked ? (
-                              <span className="badge badge-sky">Bắt buộc bật (Khóa bảo vệ)</span>
-                            ) : item.is_visible ? (
-                              <span className="badge badge-emerald">Đang hiển thị</span>
-                            ) : (
-                              <span className="badge badge-rose">Đang ẩn</span>
-                            )}
-                          </td>
-                          <td style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
-                            {fmtDateTime(item.updated_at)}
-                            {item.updated_by ? ` · ${item.updated_by}` : ""}
-                          </td>
-                          <td style={{ padding: "10px 12px", textAlign: "right" }}>
-                            <label
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 8,
-                                cursor: item.locked || initialActor.kind !== "SYSADMIN" ? "not-allowed" : "pointer",
-                                fontSize: 12.5,
-                                fontWeight: 600,
-                              }}
-                              title={
-                                item.locked
-                                  ? "Không thể tắt menu quản trị hệ thống / tài khoản"
-                                  : initialActor.kind !== "SYSADMIN"
-                                    ? "Chỉ tài khoản sysadmin mới được thay đổi"
-                                    : undefined
-                              }
-                            >
-                              <input
-                                type="checkbox"
-                                checked={item.is_visible}
-                                disabled={
-                                  item.locked ||
-                                  initialActor.kind !== "SYSADMIN" ||
-                                  savingMenuKey === item.menu_key
+                      {menuVisibilityItems.map((item) => {
+                        const checked = item.locked
+                          ? true
+                          : (draftMenuVisibility[item.menu_key] ?? item.is_visible);
+                        const dirtyRow = !item.locked && checked !== item.is_visible;
+                        return (
+                          <tr
+                            key={item.menu_key}
+                            style={{
+                              borderTop: "1px solid var(--border)",
+                              background: dirtyRow ? "#fffbeb" : undefined,
+                            }}
+                          >
+                            <td style={{ padding: "10px 12px", fontWeight: 700 }}>
+                              {item.label_vi}
+                              <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 400 }}>
+                                {item.label_en}
+                              </div>
+                            </td>
+                            <td style={{ padding: "10px 12px", fontFamily: "monospace", fontSize: 12 }}>
+                              {item.menu_key}
+                            </td>
+                            <td style={{ padding: "10px 12px" }}>
+                              {item.locked ? (
+                                <span className="badge badge-sky">Bắt buộc bật (Khóa bảo vệ)</span>
+                              ) : checked ? (
+                                <span className="badge badge-emerald">Đang hiển thị</span>
+                              ) : (
+                                <span className="badge badge-rose">Đang ẩn</span>
+                              )}
+                            </td>
+                            <td style={{ padding: "10px 12px", fontSize: 12, color: "var(--muted)" }}>
+                              {fmtDateTime(item.updated_at)}
+                              {item.updated_by ? ` · ${item.updated_by}` : ""}
+                            </td>
+                            <td style={{ padding: "10px 12px", textAlign: "right" }}>
+                              <label
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  cursor: item.locked || initialActor.kind !== "SYSADMIN" ? "not-allowed" : "pointer",
+                                  fontSize: 12.5,
+                                  fontWeight: 600,
+                                }}
+                                title={
+                                  item.locked
+                                    ? "Không thể tắt menu quản trị hệ thống / tài khoản"
+                                    : initialActor.kind !== "SYSADMIN"
+                                      ? "Chỉ tài khoản sysadmin mới được thay đổi"
+                                      : undefined
                                 }
-                                onChange={() => void handleToggleMenuVisibility(item)}
-                              />
-                              <span>{item.is_visible ? "Bật" : "Tắt"}</span>
-                            </label>
-                          </td>
-                        </tr>
-                      ))}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={
+                                    item.locked ||
+                                    initialActor.kind !== "SYSADMIN" ||
+                                    savingGovernanceConfig
+                                  }
+                                  onChange={() => handleDraftToggleMenu(item)}
+                                />
+                                <span>{checked ? "Bật" : "Tắt"}</span>
+                              </label>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               </div>
+
+              {/* 2. FR-NOTI Role Recipient Matrix */}
+              {notificationRules && (
+                <div
+                  style={{
+                    background: "#fff",
+                    border: "1px solid var(--border)",
+                    borderRadius: 12,
+                    padding: 18,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 14,
+                  }}
+                >
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 16, color: "var(--navy)" }}>
+                      2. Ma trận người nhận thông báo theo vai trò (<code>notification_role_rules</code>)
+                    </h2>
+                    <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--muted)" }}>
+                      Chọn các vai trò nhận thông báo trong ứng dụng (In-App Notification Center) cho từng sự kiện nghiệp vụ. Riêng sự kiện <code>USER_APPROVED</code> luôn gửi trực tiếp cho đúng tài khoản vừa được phê duyệt.
+                    </p>
+                  </div>
+
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                      <thead>
+                        <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
+                          <th style={{ padding: "10px 12px", minWidth: 260 }}>Sự kiện thông báo</th>
+                          {notificationRules.roles.map((r) => (
+                            <th key={r.key} style={{ padding: "10px 8px", textAlign: "center", fontSize: 12 }}>
+                              {r.labelVi}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {notificationRules.events.map((ev) => {
+                          const draftRoles = new Set<string>(draftNotiMatrix[ev.event_type] ?? []);
+                          const savedRoles = [...(notificationRules.matrix[ev.event_type] ?? [])].sort().join(",");
+                          const curRoles = Array.from(draftRoles).sort().join(",");
+                          const dirtyRow = !ev.direct_recipient_only && savedRoles !== curRoles;
+                          return (
+                            <tr
+                              key={ev.event_type}
+                              style={{
+                                borderTop: "1px solid var(--border)",
+                                background: dirtyRow ? "#fffbeb" : undefined,
+                              }}
+                            >
+                              <td style={{ padding: "10px 12px" }}>
+                                <div style={{ fontWeight: 700, fontSize: 13 }}>{ev.label_vi}</div>
+                                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                                  <code>{ev.event_type}</code> — {ev.description_vi}
+                                </div>
+                              </td>
+                              {ev.direct_recipient_only ? (
+                                <td
+                                  colSpan={notificationRules.roles.length}
+                                  style={{ padding: "10px 12px", textAlign: "center" }}
+                                >
+                                  <span className="badge badge-sky">
+                                    Gửi trực tiếp tới đúng người dùng được phê duyệt (không phát theo vai trò)
+                                  </span>
+                                </td>
+                              ) : (
+                                notificationRules.roles.map((r) => (
+                                  <td key={r.key} style={{ padding: "10px 8px", textAlign: "center" }}>
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`${ev.event_type} - ${r.key}`}
+                                      checked={draftRoles.has(r.key)}
+                                      disabled={savingGovernanceConfig}
+                                      onChange={() => handleDraftToggleNotiRole(ev.event_type, r.key)}
+                                    />
+                                  </td>
+                                ))
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

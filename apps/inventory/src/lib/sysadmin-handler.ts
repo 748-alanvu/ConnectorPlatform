@@ -21,6 +21,7 @@ import {
   RunEodJobSchema,
   SysAdminLoginSchema,
   UpdateMenuVisibilitySchema,
+  UpdateNotificationRulesSchema,
   UpdateProductSchema,
   UpdateRoleSchema,
   UpdateSysConfigSchema,
@@ -1213,6 +1214,12 @@ export async function handleSysAdminApi(
         });
       }
 
+      if (resource === "notification-rules") {
+        return jsonResponse({
+          data: await service.getNotificationRules(),
+        });
+      }
+
       if (resource === "audit-logs") {
         const limitRaw = sp.get("limit");
         const limit = limitRaw ? Number(limitRaw) : 100;
@@ -1388,6 +1395,29 @@ export async function handleSysAdminApi(
         return jsonResponse({
           data: await service.updateMenuVisibilityConfig(
             { ...actor, isSysAdmin: true },
+            parsed.data,
+          ),
+        });
+      }
+
+      if (resource === "notification-rules") {
+        const parsed = UpdateNotificationRulesSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message:
+                  parsed.error.issues[0]?.message ??
+                  "Ma trận cấu hình người nhận thông báo không hợp lệ.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.updateNotificationRules(
+            actorKind === "SYSADMIN" ? { ...actor, isSysAdmin: true } : actor,
             parsed.data,
           ),
         });

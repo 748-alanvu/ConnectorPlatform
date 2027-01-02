@@ -38,9 +38,12 @@ import {
   FR_PROD_EDIT_LOCKED_MESSAGE,
   LOCKED_MENU_KEYS,
   MENU_DEFINITIONS,
+  NOTIFICATION_EVENT_DEFINITIONS,
+  createDefaultNotificationRoleMatrix,
   formatVietnamTimestamp,
   normalizeAndValidateSysConfigUpdates,
   normalizeMenuVisibilityMap,
+  normalizeNotificationRoleMatrix,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
 } from "./sysadmin.js";
@@ -78,6 +81,12 @@ import {
   type MenuVisibilityItem,
   type MenuVisibilityMap,
   type MenuVisibilityUpdateInput,
+  type NotificationEntityType,
+  type NotificationEventType,
+  type NotificationListPayload,
+  type NotificationRecord,
+  type NotificationRoleMatrix,
+  type NotificationRulesPayload,
   type NxtRow,
   type NxtRowFull,
   type OddLotDisposalOverview,
@@ -104,6 +113,7 @@ import {
   type SysConfigEntry,
   type SysConfigUpdateInput,
   type UnitConversion,
+  type UpdateNotificationRulesInput,
   type UpdateRoleInput,
   type WarehouseSummary,
 } from "./types.js";
@@ -270,6 +280,12 @@ export class BinhAnInventoryService {
     MenuKey,
     { is_visible: boolean; updated_by: string | null; updated_at: string }
   >();
+  private notifications: NotificationRecord[] = [];
+  private notificationRoleMatrix: NotificationRoleMatrix = createDefaultNotificationRoleMatrix();
+  private notificationRulesMeta: { updated_at: string | null; updated_by: string | null } = {
+    updated_at: null,
+    updated_by: null,
+  };
   private sysAdminAccounts: Array<SysAdminAccountPublic & { password_hash: string }> = [];
   private customRoles: RoleDefinition[] = [];
   private rolePermMap: Record<string, Set<PermissionCode>> = createDefaultRolePermMap();
@@ -312,6 +328,9 @@ export class BinhAnInventoryService {
         { is_visible: true, updated_by: "system", updated_at: nowIso },
       ]),
     );
+    this.notifications = [];
+    this.notificationRoleMatrix = createDefaultNotificationRoleMatrix();
+    this.notificationRulesMeta = { updated_at: nowIso, updated_by: "system" };
     this.sysAdminAccounts = [
       {
         id: DEFAULT_SYSADMIN_ID,
@@ -1129,6 +1148,65 @@ export class BinhAnInventoryService {
     return matching.find((d) => d.doc_status !== "CANCELLED") ?? matching[0];
   }
 
+  private resolveUserDisplayName(userId: string | null | undefined): string | null {
+    if (!userId) return null;
+    if (userId === "sysadmin") return "Quản trị Hệ thống (sysadmin)";
+    const user = this.users.find(
+      (u) => u.id === userId || (u.auth_user_id && u.auth_user_id === userId),
+    );
+    return user?.full_name ?? user?.email ?? userId;
+  }
+
+  /**
+   * Non-blocking post-commit in-app notification dispatcher (FR-NOTI).
+   * Never throws so inventory ledger mutations are never blocked or rolled back.
+   */
+  private dispatchInAppNotificationSafe(params: {
+    eventType: NotificationEventType;
+    title: string;
+    body: string;
+    entityType?: NotificationEntityType | null;
+    entityId?: string | null;
+    directRecipientUserId?: string | null;
+  }): number {
+    try {
+      const now = new Date().toISOString();
+      let recipients: StaffUser[] = [];
+
+      if (params.eventType === "USER_APPROVED" || params.directRecipientUserId) {
+        if (!params.directRecipientUserId) return 0;
+        const target = this.users.find(
+          (u) => u.id === params.directRecipientUserId && u.status === "ACTIVE",
+        );
+        if (target) recipients = [target];
+      } else {
+        const enabledRoles = new Set<string>(this.notificationRoleMatrix[params.eventType] ?? []);
+        if (enabledRoles.size === 0) return 0;
+        recipients = this.users.filter(
+          (u) => u.status === "ACTIVE" && u.role !== null && enabledRoles.has(String(u.role)),
+        );
+      }
+
+      for (const r of recipients) {
+        this.notifications.unshift({
+          id: randomUUID(),
+          recipient_user_id: r.id,
+          event_type: params.eventType,
+          title: params.title,
+          body: params.body,
+          entity_type: params.entityType ?? null,
+          entity_id: params.entityId ?? null,
+          is_read: false,
+          read_at: null,
+          created_at: now,
+        });
+      }
+      return recipients.length;
+    } catch {
+      return 0;
+    }
+  }
+
   private enrichOrder(order: OrderRecord): OrderRecord {
     const linked = this.findLinkedOutboundForOrder(order);
     return {
@@ -1136,6 +1214,10 @@ export class BinhAnInventoryService {
       has_outbound: Boolean(linked) || order.has_outbound,
       linked_outbound_id: linked?.id ?? order.linked_outbound_id ?? null,
       linked_outbound_no: linked?.document_no ?? order.linked_outbound_no ?? null,
+      created_by_name: this.resolveUserDisplayName(order.created_by),
+      confirmed_by: order.confirmed_by ?? null,
+      confirmed_by_name: this.resolveUserDisplayName(order.confirmed_by),
+      confirmed_at: order.confirmed_at ?? null,
     };
   }
 
@@ -1145,10 +1227,14 @@ export class BinhAnInventoryService {
         (doc.source_order_id && o.id === doc.source_order_id) ||
         (doc.ref_order_code && o.order_no === doc.ref_order_code),
     );
+    const confirmedBy = doc.confirmed_by ?? (doc.doc_status === "CONFIRMED" ? doc.approved_by : null);
     return {
       ...structuredClone(doc),
       source_order_id: doc.source_order_id ?? linkedOrder?.id ?? null,
       source_order_code: doc.source_order_code ?? linkedOrder?.order_no ?? doc.ref_order_code ?? null,
+      created_by_name: this.resolveUserDisplayName(doc.created_by),
+      confirmed_by: confirmedBy ?? null,
+      confirmed_by_name: this.resolveUserDisplayName(confirmedBy),
       items: doc.items.map((it) => {
         const prod = this.products.find((p) => p.id === it.product_id);
         return {
@@ -1307,6 +1393,8 @@ export class BinhAnInventoryService {
       linked_outbound_no: null,
       items: snapshotItems,
       created_by: actor.userId,
+      confirmed_by: null,
+      confirmed_at: null,
       version: 1,
       updated_at: now,
     };
@@ -1319,6 +1407,13 @@ export class BinhAnInventoryService {
       prefixes: ["orders", "nxt", "availability"],
       version: order.version,
       updated_at: order.updated_at,
+    });
+    this.dispatchInAppNotificationSafe({
+      eventType: "ORDER_CREATED",
+      title: `Đơn hàng mới ${order.order_no}`,
+      body: `Khách hàng ${order.customer_name} • Tổng ${order.total_amount.toLocaleString("vi-VN")} đ (Người tạo: ${this.resolveUserDisplayName(actor.userId) ?? actor.userId}).`,
+      entityType: "ORDER",
+      entityId: order.order_no,
     });
     return this.enrichOrder(order);
   }
@@ -1513,9 +1608,11 @@ export class BinhAnInventoryService {
         this.documents.unshift(outboundSlip);
       }
 
-      // 3. Transition Order -> CONFIRMED
+      // 3. Transition Order -> CONFIRMED (FR-ORD-AUDIT: record confirmed_by & confirmed_at)
       const prevStatus = order.order_status;
       order.order_status = "CONFIRMED";
+      order.confirmed_by = actor.userId;
+      order.confirmed_at = now;
       order.has_outbound = true;
       order.linked_outbound_id = outboundSlip.id;
       order.linked_outbound_no = outboundSlip.document_no;
@@ -1548,6 +1645,14 @@ export class BinhAnInventoryService {
         prefixes: ["orders", "outbound", "products", "availability", "nxt"],
         version: order.version,
         updated_at: order.updated_at,
+      });
+
+      this.dispatchInAppNotificationSafe({
+        eventType: "ORDER_CONFIRMED",
+        title: `Đơn hàng ${order.order_no} đã xác nhận`,
+        body: `Tự động tạo phiếu xuất bán ${outboundSlip.document_no} (DRAFT) cho KH ${order.customer_name}.`,
+        entityType: "ORDER",
+        entityId: order.order_no,
       });
 
       return {
@@ -2091,6 +2196,13 @@ export class BinhAnInventoryService {
       version: doc.version,
       updated_at: doc.updated_at,
     });
+    this.dispatchInAppNotificationSafe({
+      eventType: "GRN_CREATED",
+      title: `Phiếu nhập kho mới ${doc.document_no}`,
+      body: `${doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"} (${doc.items.length} dòng) — chờ xác nhận nhập kho.`,
+      entityType: "INBOUND",
+      entityId: doc.id,
+    });
     return this.maskDocumentCost(doc, canCost);
   }
 
@@ -2322,6 +2434,7 @@ export class BinhAnInventoryService {
       }
 
       doc.doc_status = "CONFIRMED";
+      doc.confirmed_by = actor.userId;
       doc.approved_by = actor.userId;
       doc.approved_at = now;
       doc.version += 1;
@@ -2531,7 +2644,16 @@ export class BinhAnInventoryService {
       version: doc.version,
       updated_at: doc.updated_at,
     });
-    return structuredClone(doc);
+    this.dispatchInAppNotificationSafe({
+      eventType: isDisposal ? "DISPOSAL_REQUESTED" : "GIN_CREATED",
+      title: isDisposal
+        ? `Đề xuất xuất hủy ${doc.document_no}`
+        : `Phiếu xuất kho mới ${doc.document_no}`,
+      body: `Người nhận: ${doc.receiver_name ?? "—"} • ${doc.items.length} dòng hàng — chờ xác nhận.`,
+      entityType: isDisposal ? "DISPOSAL" : "OUTBOUND",
+      entityId: doc.id,
+    });
+    return this.enrichOutboundDocument(doc);
   }
 
   public async confirmOutboundSlip(
@@ -2799,6 +2921,7 @@ export class BinhAnInventoryService {
       doc.doc_status = "CONFIRMED";
       doc.allow_overdraft = allowOverdraft;
       doc.override_reason = options.override_reason?.trim() || null;
+      doc.confirmed_by = actor.userId;
       doc.approved_by = actor.userId;
       doc.approved_at = now;
       doc.version += 1;
@@ -3269,8 +3392,15 @@ export class BinhAnInventoryService {
       version: 1,
       updated_at: now,
     });
+    this.dispatchInAppNotificationSafe({
+      eventType: "DISPOSAL_REQUESTED",
+      title: `Phiếu xuất hủy gộp ${doc.document_no}`,
+      body: `Gộp ${eligible.length} khúc từ khu chờ hủy (${allLabels}) — chờ xác nhận bước 2.`,
+      entityType: "DISPOSAL",
+      entityId: doc.id,
+    });
 
-    return { document: structuredClone(doc), lot_count: eligible.length };
+    return { document: this.enrichOutboundDocument(doc), lot_count: eligible.length };
   }
 
   // ---------------------------------------------------------------------------
@@ -3515,6 +3645,13 @@ export class BinhAnInventoryService {
       version: 1,
       updated_at: now,
     });
+    this.dispatchInAppNotificationSafe({
+      eventType: "USER_PENDING_APPROVAL",
+      title: `Tài khoản Gmail mới chờ duyệt: ${newUser.full_name}`,
+      body: `${normEmail} vừa đăng nhập lần đầu và đang chờ Admin phê duyệt cấp quyền.`,
+      entityType: "USER",
+      entityId: newUser.id,
+    });
 
     return { user: structuredClone(newUser), is_new: true };
   }
@@ -3569,6 +3706,15 @@ export class BinhAnInventoryService {
       prefixes: ["users", "rbac", `session:${user.id}`],
       version: user.session_version,
       updated_at: now,
+    });
+    // FR-NOTI: USER_APPROVED targets ONLY the approved user directly
+    this.dispatchInAppNotificationSafe({
+      eventType: "USER_APPROVED",
+      title: "Tài khoản của bạn đã được phê duyệt",
+      body: `Quản trị viên đã phê duyệt tài khoản với vai trò ${user.role}. Bạn có thể bắt đầu sử dụng hệ thống Kho Xưởng Bình An.`,
+      entityType: "USER",
+      entityId: user.id,
+      directRecipientUserId: user.id,
     });
     return structuredClone(user);
   }
@@ -4778,6 +4924,14 @@ export class BinhAnInventoryService {
       reason: record.reason,
     });
 
+    this.dispatchInAppNotificationSafe({
+      eventType: "RETROACTIVE_APPROVAL_REQUESTED",
+      title: `Yêu cầu sửa/hủy hồi tố ${entityNo}`,
+      body: `Chứng từ ngày ${docDate} • Hành động: ${input.action_type} • Lý do: ${record.reason}`,
+      entityType: "RETROACTIVE_REQUEST",
+      entityId: record.id,
+    });
+
     const emailDispatch = await dispatchRetroactiveApprovalEmail({
       requestId: record.id,
       entityNo: record.entity_no,
@@ -5164,11 +5318,130 @@ export class BinhAnInventoryService {
     return this.getMenuVisibilityConfig();
   }
 
+  // ---------------------------------------------------------------------------
+  // 10. FR-NOTI: In-App Notification Center & Role Recipient Matrix (No Web Push)
+  // ---------------------------------------------------------------------------
+  public listNotifications(
+    actor: ActorContext,
+    filter: { unread_only?: boolean; limit?: number } = {},
+  ): NotificationListPayload {
+    // Validate active session (non-sysadmin must be ACTIVE)
+    this.getActorPermissions(actor);
+    const limit = Math.min(Math.max(Number(filter.limit ?? 50) || 50, 1), 200);
+    const mine = this.notifications.filter((n) =>
+      actor.isSysAdmin
+        ? true
+        : n.recipient_user_id === actor.userId,
+    );
+    const unreadCount = mine.filter((n) => !n.is_read).length;
+    const filtered = filter.unread_only ? mine.filter((n) => !n.is_read) : mine;
+    return {
+      items: filtered.slice(0, limit).map((n) => structuredClone(n)),
+      unread_count: unreadCount,
+    };
+  }
+
+  public markNotificationRead(actor: ActorContext, notificationId: string): NotificationRecord {
+    this.getActorPermissions(actor);
+    const target = this.notifications.find(
+      (n) =>
+        n.id === notificationId &&
+        (actor.isSysAdmin || n.recipient_user_id === actor.userId),
+    );
+    if (!target) {
+      throw new InventoryError("NOT_FOUND", `Không tìm thấy thông báo ${notificationId}.`, 404);
+    }
+    if (!target.is_read) {
+      target.is_read = true;
+      target.read_at = new Date().toISOString();
+    }
+    return structuredClone(target);
+  }
+
+  public markAllNotificationsRead(actor: ActorContext): { updated_count: number } {
+    this.getActorPermissions(actor);
+    const now = new Date().toISOString();
+    let count = 0;
+    for (const n of this.notifications) {
+      if ((actor.isSysAdmin || n.recipient_user_id === actor.userId) && !n.is_read) {
+        n.is_read = true;
+        n.read_at = now;
+        count += 1;
+      }
+    }
+    return { updated_count: count };
+  }
+
+  public getNotificationRules(): NotificationRulesPayload {
+    const roles = [...RBAC_ROLES, ...this.customRoles].map((r) => ({
+      key: r.key,
+      labelVi: r.labelVi,
+      labelEn: r.labelEn,
+    }));
+    return {
+      events: NOTIFICATION_EVENT_DEFINITIONS.map((e) => ({ ...e, default_roles: [...e.default_roles] })),
+      roles,
+      matrix: normalizeNotificationRoleMatrix(this.notificationRoleMatrix),
+      updated_at: this.notificationRulesMeta.updated_at,
+      updated_by: this.notificationRulesMeta.updated_by,
+    };
+  }
+
+  public updateNotificationRules(
+    actor: ActorContext,
+    input: UpdateNotificationRulesInput,
+  ): NotificationRulesPayload {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+    if (!isSysAdmin) {
+      this.assertPerm(actor, "users.manage");
+    }
+
+    const oldMatrix = structuredClone(this.notificationRoleMatrix);
+    const merged: Partial<Record<string, readonly string[]>> = {
+      ...this.notificationRoleMatrix,
+      ...input.matrix,
+    };
+    const normalized = normalizeNotificationRoleMatrix(merged);
+    const nowIso = new Date().toISOString();
+    const updatedBy = actor.sysAdminUsername ?? actor.userId ?? "sysadmin";
+
+    this.notificationRoleMatrix = normalized;
+    this.notificationRulesMeta = { updated_at: nowIso, updated_by: updatedBy };
+
+    this.recordAudit({
+      actor,
+      action_type: "NOTIFICATION_RULES_UPDATED",
+      entity_table: "notification_role_rules",
+      entity_id: "notification_role_rules",
+      old_values: oldMatrix as unknown as Record<string, unknown>,
+      new_values: normalized as unknown as Record<string, unknown>,
+      reason: input.reason?.trim() || "Cập nhật ma trận người nhận thông báo theo vai trò",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "notification_rules.updated",
+      entityId: "notification_role_rules",
+      entityKey: "notification_role_rules",
+      prefixes: ["notifications", "sys_config"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return this.getNotificationRules();
+  }
+
   private maskDocumentCost(
     doc: InventoryDocumentRecord,
     canSeeCost: boolean,
   ): InventoryDocumentRecord {
     const cloned = structuredClone(doc);
+    const confirmedBy = cloned.confirmed_by ?? (cloned.doc_status === "CONFIRMED" ? cloned.approved_by : null);
+    cloned.created_by_name = this.resolveUserDisplayName(cloned.created_by);
+    cloned.confirmed_by = confirmedBy ?? null;
+    cloned.confirmed_by_name = this.resolveUserDisplayName(confirmedBy);
     if (!canSeeCost) {
       cloned.items = cloned.items.map((item) => {
         const { unit_cost: _uc, ...rest } = item;

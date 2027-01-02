@@ -16,6 +16,8 @@ import type {
   InventoryJobRun,
   MenuKey,
   MenuVisibilityMap,
+  NotificationListPayload,
+  NotificationRecord,
   NxtRow,
   NxtRowFull,
   OddLotDisposalOverview,
@@ -38,6 +40,7 @@ import {
   FR_PROD_DELETE_LOCKED_MESSAGE,
   FR_PROD_EDIT_LOCKED_MESSAGE,
 } from "@/lib/client-menu";
+import { PwaInstallPrompt } from "./PwaInstallPrompt";
 
 const DISPOSAL_HOLD_REASONS: Array<{ key: DisposalHoldReason; label: string }> = [
   { key: "SHORT_END_LT_1M", label: "Khúc đầu/cuối < 1m (SHORT_END_LT_1M)" },
@@ -74,6 +77,7 @@ const SIDEBAR_MENU_META: ReadonlyArray<{ id: MenuKey; icon: string; vi: string; 
   { id: "inbound", icon: "📥", vi: "Phiếu nhập hàng", en: "Inbound Receipts" },
   { id: "outbound", icon: "📤", vi: "Phiếu xuất kho", en: "Outbound Slips" },
   { id: "disposal", icon: "♻️", vi: "Khu chờ hủy & Xuất hủy", en: "Disposal & Odd-Lots" },
+  { id: "notifications", icon: "🔔", vi: "Thông báo", en: "Notifications" },
   { id: "eod", icon: "🕒", vi: "Hồi tố & Chốt sổ 22h", en: "Retroactive & EOD" },
   { id: "users", icon: "🔐", vi: "Tài khoản & Phân quyền", en: "Users & RBAC" },
 ];
@@ -244,6 +248,9 @@ export function WebAdminApp({
   });
   const [lastApprovalLink, setLastApprovalLink] = useState<string | null>(null);
   const [rbacMeta, setRbacMeta] = useState<RbacMetadataPayload | null>(null);
+  const [notificationsList, setNotificationsList] = useState<NotificationRecord[]>([]);
+  const [unreadNotiCount, setUnreadNotiCount] = useState(0);
+  const [notiUnreadOnly, setNotiUnreadOnly] = useState(false);
 
   // Selected detail views
   const [selectedOrderNo, setSelectedOrderNo] = useState<string | null>(null);
@@ -580,6 +587,11 @@ export function WebAdminApp({
           } else {
             setRbacMeta(null);
           }
+        }),
+        runSafe(async () => {
+          const data = await apiFetch<NotificationListPayload>("/api/inventory/notifications?limit=100");
+          setNotificationsList(data.items ?? []);
+          setUnreadNotiCount(Number(data.unread_count ?? 0));
         }),
       ]);
     } catch (err) {
@@ -977,6 +989,78 @@ export function WebAdminApp({
       setDetailDoc({ kind: "OUTBOUND", doc });
     } catch (err) {
       showToast(err instanceof Error ? err.message : `Không tìm thấy phiếu xuất ${idOrNo}`);
+    }
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    try {
+      await apiFetch<NotificationRecord>(`/api/inventory/notifications/${notificationId}/read`, {
+        method: "PATCH",
+      });
+      setNotificationsList((prev) =>
+        prev.map((n) => (n.id === notificationId ? { ...n, is_read: true, read_at: new Date().toISOString() } : n)),
+      );
+      setUnreadNotiCount((c) => Math.max(0, c - 1));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể đánh dấu đã đọc");
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    try {
+      await apiFetch<{ updated_count: number }>("/api/inventory/notifications/read-all", {
+        method: "POST",
+      });
+      const nowIso = new Date().toISOString();
+      setNotificationsList((prev) => prev.map((n) => ({ ...n, is_read: true, read_at: n.read_at ?? nowIso })));
+      setUnreadNotiCount(0);
+      showToast("Đã đánh dấu tất cả thông báo là đã đọc.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể đánh dấu tất cả đã đọc");
+    }
+  };
+
+  const handleOpenNotificationTarget = async (n: NotificationRecord) => {
+    if (!n.is_read) {
+      void handleMarkNotificationRead(n.id);
+    }
+    if (n.entity_type === "ORDER" && n.entity_id) {
+      openOrderFromCode(n.entity_id);
+      return;
+    }
+    if (n.entity_type === "OUTBOUND" && n.entity_id) {
+      await openOutboundFromIdOrNo(n.entity_id);
+      return;
+    }
+    if (n.entity_type === "INBOUND" && n.entity_id) {
+      setSection("inbound");
+      const cached = inboundList.find((d) => d.id === n.entity_id || d.document_no === n.entity_id);
+      if (cached) {
+        void openDocDetail("INBOUND", cached);
+      } else {
+        try {
+          const doc = await apiFetch<InventoryDocumentRecord>(
+            `/api/inventory/inbound/${encodeURIComponent(n.entity_id)}`,
+          );
+          setDetailDoc({ kind: "INBOUND", doc });
+        } catch {
+          // Stay on inbound list
+        }
+      }
+      return;
+    }
+    if (n.entity_type === "DISPOSAL") {
+      setSection("disposal");
+      return;
+    }
+    if (n.entity_type === "USER") {
+      if (perms.has("users.manage")) {
+        setSection("users");
+      }
+      return;
+    }
+    if (n.entity_type === "RETROACTIVE_REQUEST") {
+      setSection("eod");
     }
   };
 
@@ -1643,6 +1727,22 @@ export function WebAdminApp({
               >
                 <span>{item.icon}</span>
                 <span>{lang === "vi" ? item.vi : item.en}</span>
+                {item.id === "notifications" && unreadNotiCount > 0 && (
+                  <span
+                    className="tabular"
+                    style={{
+                      marginLeft: "auto",
+                      background: "#dc2626",
+                      color: "#ffffff",
+                      borderRadius: 999,
+                      padding: "1px 8px",
+                      fontSize: 11,
+                      fontWeight: 800,
+                    }}
+                  >
+                    {unreadNotiCount}
+                  </span>
+                )}
                 {item.id === "users" && (rbacMeta?.pending_users?.length ?? 0) > 0 && (
                   <span
                     className="tabular"
@@ -1682,6 +1782,7 @@ export function WebAdminApp({
                     {previewMode ? "Về quyền thật" : "Xem thử vai trò"}
                   </button>
                 )}
+                <PwaInstallPrompt variant="menu-item" />
                 <button
                   type="button"
                   className="sidebar-logout-btn"
@@ -2181,6 +2282,7 @@ export function WebAdminApp({
                         <th>Khách hàng</th>
                         <th>Số điện thoại</th>
                         <th>Ngày đơn</th>
+                        <th>Người tạo</th>
                         <th>Trạng thái đơn</th>
                         <th>Vận chuyển / Phiếu xuất</th>
                         <th>Thanh toán</th>
@@ -2209,6 +2311,7 @@ export function WebAdminApp({
                             <td style={{ fontWeight: 600 }}>{o.customer_name}</td>
                             <td className="tabular">{o.customer_phone}</td>
                             <td className="tabular">{o.order_date}</td>
+                            <td style={{ fontSize: 12.5, color: "#374151" }}>{o.created_by_name || "—"}</td>
                             <td><span className={`badge ${ordBadge.cls}`}>{ordBadge.label}</span></td>
                             <td>
                               <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
@@ -2316,7 +2419,11 @@ export function WebAdminApp({
                     <div>
                       <h2 style={{ margin: 0 }}>Đơn hàng: {selectedOrder.order_no}</h2>
                       <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
-                        Ngày lập: {selectedOrder.order_date} • NV phụ trách: {selectedOrder.salesperson_name}
+                        Ngày lập: {selectedOrder.order_date} • Người tạo: <strong>{selectedOrder.created_by_name || "—"}</strong>
+                        {selectedOrder.confirmed_by_name && (
+                          <> • Người xác nhận: <strong>{selectedOrder.confirmed_by_name}</strong></>
+                        )}
+                        {" "}• NV phụ trách: {selectedOrder.salesperson_name}
                       </div>
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -3514,7 +3621,121 @@ export function WebAdminApp({
             </div>
           )}
 
-          {/* 5B. RETROACTIVE APPROVALS (<= 1 MONTH) & EOD 22:00-23:59 SNAPSHOTS */}
+          {/* 5B. FR-NOTI: IN-APP NOTIFICATION CENTER */}
+          {section === "notifications" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20 }}>
+                    Thông báo {unreadNotiCount > 0 && <span className="badge badge-rose" style={{ marginLeft: 8 }}>{unreadNotiCount} chưa đọc</span>}
+                  </h2>
+                  <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
+                    Trung tâm thông báo nội bộ theo cấu hình ma trận vai trò. Bấm vào thông báo để đi thẳng đến đơn hàng hoặc chứng từ liên quan.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`chip ${!notiUnreadOnly ? "active" : ""}`}
+                    onClick={() => setNotiUnreadOnly(false)}
+                  >
+                    Tất cả ({notificationsList.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip ${notiUnreadOnly ? "active" : ""}`}
+                    onClick={() => setNotiUnreadOnly(true)}
+                  >
+                    Chưa đọc ({unreadNotiCount})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    disabled={unreadNotiCount === 0}
+                    onClick={() => void handleMarkAllNotificationsRead()}
+                  >
+                    Đánh dấu tất cả đã đọc
+                  </button>
+                </div>
+              </div>
+
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {(() => {
+                  const visibleNotis = notiUnreadOnly
+                    ? notificationsList.filter((n) => !n.is_read)
+                    : notificationsList;
+                  if (visibleNotis.length === 0) {
+                    return (
+                      <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                        {notiUnreadOnly ? "Không có thông báo chưa đọc." : "Chưa có thông báo nào."}
+                      </div>
+                    );
+                  }
+                  return visibleNotis.map((n) => (
+                    <div
+                      key={n.id}
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: 10,
+                        border: `1px solid ${n.is_read ? "#e5e7eb" : "#bfdbfe"}`,
+                        background: n.is_read ? "#ffffff" : "#eff6ff",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: "1 1 320px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          {!n.is_read && (
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: "50%",
+                                background: "#dc2626",
+                                display: "inline-block",
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          <strong style={{ fontSize: 13.5, color: "#111827" }}>{n.title}</strong>
+                          <span className="badge badge-sky" style={{ fontSize: 10.5 }}>{n.event_type}</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "#374151", marginTop: 4 }}>{n.body}</div>
+                        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 4 }} className="tabular">
+                          {new Date(n.created_at).toLocaleString("vi-VN")}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+                        {n.entity_type && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => void handleOpenNotificationTarget(n)}
+                          >
+                            Mở chi tiết ↗
+                          </button>
+                        )}
+                        {!n.is_read && (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => void handleMarkNotificationRead(n.id)}
+                          >
+                            Đánh dấu đã đọc
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ));
+                })()}
+              </div>
+            </div>
+          )}
+
+          {/* 5C. RETROACTIVE APPROVALS (<= 1 MONTH) & EOD 22:00-23:59 SNAPSHOTS */}
           {section === "eod" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
@@ -4417,6 +4638,10 @@ export function WebAdminApp({
                       )}
                     </div>
                   </>
+                )}
+                <div><strong>Người tạo:</strong> {doc.created_by_name || "—"}</div>
+                {doc.confirmed_by_name && (
+                  <div><strong>Người xác nhận:</strong> {doc.confirmed_by_name}</div>
                 )}
                 <div style={{ gridColumn: "1 / -1" }}><strong>Ghi chú:</strong> {doc.note || "—"}</div>
               </div>

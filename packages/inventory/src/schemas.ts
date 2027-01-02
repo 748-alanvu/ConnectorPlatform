@@ -367,9 +367,30 @@ export const MenuKeySchema = z.enum([
   "inbound",
   "outbound",
   "disposal",
+  "notifications",
   "eod",
   "users",
 ]);
+
+export const NotificationEventTypeSchema = z.enum([
+  "USER_PENDING_APPROVAL",
+  "USER_APPROVED",
+  "ORDER_CREATED",
+  "ORDER_CONFIRMED",
+  "GRN_CREATED",
+  "GIN_CREATED",
+  "DISPOSAL_REQUESTED",
+  "RETROACTIVE_APPROVAL_REQUESTED",
+]);
+
+export const UpdateNotificationRulesSchema = z.object({
+  matrix: z
+    .record(NotificationEventTypeSchema, z.array(RoleKeySchema))
+    .refine((obj) => Object.keys(obj).length > 0, {
+      message: "Vui lòng cung cấp ma trận cấu hình thông báo.",
+    }),
+  reason: z.string().trim().max(500).nullable().optional(),
+});
 
 export const UpdateMenuVisibilitySchema = z.object({
   updates: z.record(MenuKeySchema, z.boolean()).refine((obj) => Object.keys(obj).length > 0, {

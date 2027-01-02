@@ -26,6 +26,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0016_inventory_menu_visibility_and_product_guards",
       "0017_inventory_order_outbound_sync",
       "0018_inventory_disposal_menu_key",
+      "0019_inventory_audit_and_notifications",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");

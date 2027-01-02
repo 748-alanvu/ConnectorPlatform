@@ -133,6 +133,16 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: await service.getMenuVisibilityConfig() });
     }
 
+    if (resource === "notifications") {
+      const limitRaw = sp.get("limit");
+      const limit = limitRaw ? Number(limitRaw) : 50;
+      const data = await service.listNotifications(actor, {
+        unread_only: sp.get("unread_only") === "true",
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      return NextResponse.json({ data });
+    }
+
     if (resource === "products" && id === "export.csv") {
       const csv = await service.exportProductsCsv(actor, {
         q: sp.get("q") ?? undefined,
@@ -302,6 +312,10 @@ export async function POST(req: NextRequest, context: RouteContext) {
         { error: { code: "UNSUPPORTED_IN_DB_MODE", message: "Không hỗ trợ reset mẫu khi đang nối PostgreSQL thật." } },
         { status: 400 },
       );
+    }
+
+    if (resource === "notifications" && id === "read-all") {
+      return NextResponse.json({ data: await service.markAllNotificationsRead(actor) });
     }
 
     if (resource === "products" && id && sub === "archive") {
@@ -526,6 +540,10 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       new_values: Object.keys(body).length > 0 ? { payload: body } : null,
     });
     const [resource, id, sub] = path;
+
+    if (resource === "notifications" && id && sub === "read") {
+      return NextResponse.json({ data: await service.markNotificationRead(actor, id) });
+    }
 
     if (resource === "menu-visibility") {
       const parsed = UpdateMenuVisibilitySchema.safeParse(body);
