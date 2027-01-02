@@ -332,6 +332,21 @@ export const UpdateSysConfigSchema = z.object({
   eod_job_window_end: z.string().trim().max(10).optional(),
   eod_job_timezone: z.string().trim().max(64).optional(),
   eod_job_cron: z.string().trim().max(64).optional(),
+  demo_tools_locked: z.union([z.boolean(), z.string()]).optional(),
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const SeedDemoDataSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const CleanupDemoDataSchema = z.object({
+  confirm_code: z.string().trim().min(1, "Vui lòng nhập mã xác nhận XOA-DEMO.").max(64),
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+export const UpdateDemoLockSchema = z.object({
+  locked: z.boolean(),
   reason: z.string().trim().max(500).nullable().optional(),
 });
 

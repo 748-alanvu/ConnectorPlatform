@@ -27,6 +27,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0017_inventory_order_outbound_sync",
       "0018_inventory_disposal_menu_key",
       "0019_inventory_audit_and_notifications",
+      "0020_inventory_demo_data_management",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -147,5 +148,13 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     expect(combinedUp).toContain("'ADMIN'");
     expect(combinedUp).toContain("actor_type");
     expect(combinedUp).toContain("idx_inv_audit_actor_type");
+
+    // Binh An FR-SYS-DEMO: Demo Data Management & Safe Cleanup checks (0020)
+    expect(combinedUp).toContain("is_demo BOOLEAN NOT NULL DEFAULT FALSE");
+    expect(combinedUp).toContain("demo_tools_locked");
+    expect(combinedUp).toContain("rpc_preview_demo_data");
+    expect(combinedUp).toContain("rpc_seed_demo_data");
+    expect(combinedUp).toContain("rpc_cleanup_demo_data");
+    expect(combinedUp).toContain("XOA-DEMO");
   });
 });

@@ -24,6 +24,7 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  DEMO_CLEANUP_CONFIRM_CODE,
   FR_PROD_DELETE_LOCKED_MESSAGE,
   FR_PROD_EDIT_LOCKED_MESSAGE,
   LOCKED_MENU_KEYS,
@@ -63,6 +64,10 @@ import {
   type ConfirmOrderResult,
   type CreateRoleInput,
   type DailyInventorySnapshot,
+  type DemoCleanupResult,
+  type DemoDataPreview,
+  type DemoLockUpdateResult,
+  type DemoSeedResult,
   type DisposalHoldInput,
   type DisposalHoldLot,
   type DisposalHoldReport,
@@ -162,6 +167,20 @@ export function mapPgError(error: unknown): never {
   }
   if (msg.includes("INSUFFICIENT_STOCK")) {
     throw new InventoryError("INSUFFICIENT_STOCK", msg, 409);
+  }
+  if (msg.includes("DEMO_TOOLS_LOCKED")) {
+    throw new InventoryError(
+      "DEMO_TOOLS_LOCKED",
+      msg.replace(/^.*DEMO_TOOLS_LOCKED:\s*/, ""),
+      409,
+    );
+  }
+  if (msg.includes("DEMO_CLEANUP_CONFIRM_MISMATCH")) {
+    throw new InventoryError(
+      "DEMO_CLEANUP_CONFIRM_MISMATCH",
+      msg.replace(/^.*DEMO_CLEANUP_CONFIRM_MISMATCH:\s*/, ""),
+      400,
+    );
   }
   if (msg.includes("DISPOSAL_HOLD_NOT_SUPPORTED")) {
     throw new InventoryError("DISPOSAL_HOLD_NOT_SUPPORTED", msg, 400);
@@ -5387,5 +5406,173 @@ export class PgBinhAnInventoryService {
     });
 
     return this.getNotificationRules();
+  }
+
+  // ---------------------------------------------------------------------------
+  // BRD Section 14.2 (FR-SYS-DEMO): Demo Data Management & Safe Cleanup (PostgreSQL RPCs)
+  // ---------------------------------------------------------------------------
+  private assertStrictSysAdmin(actor: ActorContext): void {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+    if (!isSysAdmin) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Chỉ tài khoản sysadmin mới được thao tác công cụ quản lý dữ liệu Demo.",
+        403,
+      );
+    }
+  }
+
+  public async previewDemoData(actor: ActorContext): Promise<DemoDataPreview> {
+    this.assertStrictSysAdmin(actor);
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<{ payload: DemoDataPreview }>(
+        `SELECT rpc_preview_demo_data($1::uuid) AS payload`,
+        [this.tenantId],
+      );
+      const payload = res.rows[0]?.payload;
+      if (!payload) {
+        throw new InventoryError("DATABASE_ERROR", "Không thể đọc thống kê dữ liệu Demo.", 500);
+      }
+      return payload;
+    });
+  }
+
+  public async setDemoToolsLocked(
+    actor: ActorContext,
+    locked: boolean,
+    reason?: string | null,
+  ): Promise<DemoLockUpdateResult> {
+    this.assertStrictSysAdmin(actor);
+    const nowIso = new Date().toISOString();
+
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const prevRes = await client.query<{ config_value: string }>(
+        `SELECT config_value FROM sys_config WHERE tenant_id = $1::uuid AND config_key = 'demo_tools_locked' LIMIT 1`,
+        [this.tenantId],
+      );
+      const prevLocked = (prevRes.rows[0]?.config_value ?? "false").trim().toLowerCase() === "true";
+
+      await client.query(
+        `INSERT INTO sys_config (tenant_id, config_key, config_value, description, updated_at)
+         VALUES ($1::uuid, 'demo_tools_locked', $2::varchar, 'Khóa công cụ khởi tạo & xóa dữ liệu demo sau khi Go-live (true/false)', NOW())
+         ON CONFLICT (tenant_id, config_key)
+         DO UPDATE SET config_value = EXCLUDED.config_value, updated_at = NOW()`,
+        [this.tenantId, locked ? "true" : "false"],
+      );
+
+      await client.query(
+        `INSERT INTO inventory_audit_logs (
+           tenant_id, user_id, user_role, actor_type, ip_address,
+           action_type, entity_table, entity_id, old_values, new_values, reason
+         ) VALUES ($1::uuid, NULL, 'SYSADMIN', 'SYSADMIN', $2::varchar, $3::varchar, 'sys_config', $1::uuid, $4::jsonb, $5::jsonb, $6::text)`,
+        [
+          this.tenantId,
+          actor.ipAddress ?? null,
+          locked ? "DEMO_TOOLS_LOCKED" : "DEMO_TOOLS_UNLOCKED",
+          JSON.stringify({ demo_tools_locked: prevLocked }),
+          JSON.stringify({ demo_tools_locked: locked, tenant_id: this.tenantId }),
+          reason?.trim() ||
+            (locked
+              ? "Khóa công cụ dữ liệu Demo sau Go-live (FR-SYS-DEMO)"
+              : "Mở khóa công cụ dữ liệu Demo (FR-SYS-DEMO)"),
+        ],
+      );
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.lock_updated",
+      entityId: "demo_tools_locked",
+      entityKey: "sys_config:demo_tools_locked",
+      prefixes: ["sys_config"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return {
+      tenant_id: this.tenantId,
+      demo_tools_locked: locked,
+      updated_at: nowIso,
+    };
+  }
+
+  public async seedDemoData(
+    actor: ActorContext,
+    reason?: string | null,
+  ): Promise<DemoSeedResult> {
+    this.assertStrictSysAdmin(actor);
+    const result = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<{ payload: DemoSeedResult }>(
+        `SELECT rpc_seed_demo_data($1::uuid, $2::varchar, $3::varchar, $4::text) AS payload`,
+        [
+          this.tenantId,
+          actor.sysAdminUsername ?? actor.userId ?? "sysadmin",
+          actor.ipAddress ?? null,
+          reason?.trim() || null,
+        ],
+      );
+      const payload = res.rows[0]?.payload;
+      if (!payload) {
+        throw new InventoryError("DATABASE_ERROR", "Không thể khởi tạo dữ liệu Demo.", 500);
+      }
+      return payload;
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.seeded",
+      entityId: this.tenantId,
+      entityKey: "demo_data",
+      prefixes: ["products", "orders", "inbound", "outbound", "nxt", "availability", "disposals", "notifications"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+
+    return result;
+  }
+
+  public async cleanupDemoData(
+    actor: ActorContext,
+    confirmCode: string,
+    reason?: string | null,
+  ): Promise<DemoCleanupResult> {
+    this.assertStrictSysAdmin(actor);
+    if (confirmCode.trim() !== DEMO_CLEANUP_CONFIRM_CODE) {
+      throw new InventoryError(
+        "DEMO_CLEANUP_CONFIRM_MISMATCH",
+        `Mã xác nhận không khớp. Vui lòng nhập chính xác ${DEMO_CLEANUP_CONFIRM_CODE} để xóa dữ liệu demo.`,
+        400,
+      );
+    }
+
+    const result = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const res = await client.query<{ payload: DemoCleanupResult }>(
+        `SELECT rpc_cleanup_demo_data($1::uuid, $2::varchar, $3::varchar, $4::varchar, $5::text) AS payload`,
+        [
+          this.tenantId,
+          confirmCode.trim(),
+          actor.sysAdminUsername ?? actor.userId ?? "sysadmin",
+          actor.ipAddress ?? null,
+          reason?.trim() || null,
+        ],
+      );
+      const payload = res.rows[0]?.payload;
+      if (!payload) {
+        throw new InventoryError("DATABASE_ERROR", "Không thể xóa dữ liệu Demo.", 500);
+      }
+      return payload;
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.cleaned",
+      entityId: this.tenantId,
+      entityKey: "demo_data",
+      prefixes: ["products", "orders", "inbound", "outbound", "nxt", "availability", "disposals", "notifications"],
+      version: Date.now(),
+      updated_at: new Date().toISOString(),
+    });
+
+    return result;
   }
 }

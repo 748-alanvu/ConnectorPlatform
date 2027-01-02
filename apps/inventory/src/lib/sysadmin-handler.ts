@@ -2,6 +2,7 @@ import {
   ApproveUserSchema,
   BatchDisposalHoldSchema,
   ChangeSysAdminPasswordSchema,
+  CleanupDemoDataSchema,
   ConfirmOutboundSchema,
   CreateInboundSchema,
   CreateOddLotDisposalSchema,
@@ -19,7 +20,9 @@ import {
   RevokeUserSessionSchema,
   RoleKeySchema,
   RunEodJobSchema,
+  SeedDemoDataSchema,
   SysAdminLoginSchema,
+  UpdateDemoLockSchema,
   UpdateMenuVisibilitySchema,
   UpdateNotificationRulesSchema,
   UpdateProductSchema,
@@ -1220,6 +1223,23 @@ export async function handleSysAdminApi(
         });
       }
 
+      if (resource === "demo" && (!id || id === "preview")) {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được xem/quản lý dữ liệu Demo.",
+              },
+            },
+            403,
+          );
+        }
+        return jsonResponse({
+          data: await service.previewDemoData({ ...actor, isSysAdmin: true }),
+        });
+      }
+
       if (resource === "audit-logs") {
         const limitRaw = sp.get("limit");
         const limit = limitRaw ? Number(limitRaw) : 100;
@@ -1266,6 +1286,43 @@ export async function handleSysAdminApi(
         return jsonResponse({ data: await service.deleteRole(actor, parsedRole.data) });
       }
 
+      if (resource === "demo") {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được xóa dữ liệu Demo.",
+              },
+            },
+            403,
+          );
+        }
+        const delBody = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const parsed = CleanupDemoDataSchema.safeParse({
+          confirm_code: delBody.confirm_code ?? sp.get("confirm_code") ?? "",
+          reason: delBody.reason,
+        });
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "DEMO_CLEANUP_CONFIRM_MISMATCH",
+                message: parsed.error.issues[0]?.message ?? "Vui lòng nhập chính xác mã xác nhận XOA-DEMO.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.cleanupDemoData(
+            { ...actor, isSysAdmin: true },
+            parsed.data.confirm_code,
+            parsed.data.reason,
+          ),
+        });
+      }
+
       return jsonResponse(
         {
           error: {
@@ -1280,6 +1337,68 @@ export async function handleSysAdminApi(
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (method === "POST") {
+      if (resource === "demo" && id === "seed") {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được khởi tạo dữ liệu mẫu Demo.",
+              },
+            },
+            403,
+          );
+        }
+        const parsed = SeedDemoDataSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: parsed.error.issues[0]?.message ?? "Tham số khởi tạo dữ liệu Demo không hợp lệ.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.seedDemoData({ ...actor, isSysAdmin: true }, parsed.data.reason),
+        });
+      }
+
+      if (resource === "demo" && id === "cleanup") {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được xóa dữ liệu Demo.",
+              },
+            },
+            403,
+          );
+        }
+        const parsed = CleanupDemoDataSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "DEMO_CLEANUP_CONFIRM_MISMATCH",
+                message: parsed.error.issues[0]?.message ?? "Vui lòng nhập chính xác mã xác nhận XOA-DEMO.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.cleanupDemoData(
+            { ...actor, isSysAdmin: true },
+            parsed.data.confirm_code,
+            parsed.data.reason,
+          ),
+        });
+      }
+
       if (resource === "roles") {
         const parsed = CreateRoleSchema.safeParse(body);
         if (!parsed.success) {
@@ -1351,6 +1470,39 @@ export async function handleSysAdminApi(
     }
 
     if (method === "PATCH" || method === "PUT") {
+      if (resource === "demo" && id === "lock") {
+        if (actorKind !== "SYSADMIN") {
+          return jsonResponse(
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Chỉ tài khoản sysadmin mới được khóa/mở khóa công cụ dữ liệu Demo.",
+              },
+            },
+            403,
+          );
+        }
+        const parsed = UpdateDemoLockSchema.safeParse(body);
+        if (!parsed.success) {
+          return jsonResponse(
+            {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: parsed.error.issues[0]?.message ?? "Tham số khóa công cụ Demo không hợp lệ.",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          data: await service.setDemoToolsLocked(
+            { ...actor, isSysAdmin: true },
+            parsed.data.locked,
+            parsed.data.reason,
+          ),
+        });
+      }
+
       if (resource === "config") {
         const parsed = UpdateSysConfigSchema.safeParse(body);
         if (!parsed.success) {

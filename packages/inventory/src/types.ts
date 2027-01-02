@@ -122,6 +122,7 @@ export interface DisposalHoldLot {
   created_at: string;
   unit_cost?: number;
   hold_value?: number;
+  is_demo?: boolean;
 }
 
 export interface DisposalHoldReportSummary {
@@ -168,6 +169,7 @@ export interface StorageLocation {
   bin: string | null;
   name: string | null;
   is_active: boolean;
+  is_demo?: boolean;
 }
 
 export interface UnitConversion {
@@ -207,6 +209,7 @@ export interface Product {
   status: ProductStatus;
   version: number;
   updated_at: string;
+  is_demo?: boolean;
 }
 
 export type PublicProduct = Omit<Product, "default_cost" | "avg_cost_price"> & {
@@ -319,6 +322,7 @@ export interface NotificationRecord {
   is_read: boolean;
   read_at: string | null;
   created_at: string;
+  is_demo?: boolean;
 }
 
 export interface NotificationListPayload {
@@ -419,6 +423,7 @@ export interface OrderItemSnapshot {
   unit_price: number;
   total_price: number;
   note?: string | null;
+  is_demo?: boolean;
 }
 
 export interface OrderLineAvailability {
@@ -468,6 +473,7 @@ export interface OrderRecord {
   confirmed_at?: string | null;
   version: number;
   updated_at: string;
+  is_demo?: boolean;
 }
 
 export interface ConfirmOrderResult {
@@ -509,6 +515,7 @@ export interface DocumentItemRecord {
   supports_odd_lot_disposal?: boolean;
   rolls?: InboundRollInput[];
   note: string | null;
+  is_demo?: boolean;
 }
 
 export interface InventoryDocumentRecord {
@@ -540,6 +547,7 @@ export interface InventoryDocumentRecord {
   approved_at: string | null;
   version: number;
   updated_at: string;
+  is_demo?: boolean;
 }
 
 export interface StockMovementEntry {
@@ -555,6 +563,7 @@ export interface StockMovementEntry {
   balance_after: number;
   created_by: string | null;
   created_at: string;
+  is_demo?: boolean;
 }
 
 export interface RefundRecord {
@@ -670,7 +679,52 @@ export interface SysConfigUpdateInput {
   eod_job_window_end?: string;
   eod_job_timezone?: string;
   eod_job_cron?: string;
+  demo_tools_locked?: boolean | string;
   reason?: string | null;
+}
+
+export interface DemoTableCounts {
+  products: number;
+  storage_locations: number;
+  stock_balances: number;
+  orders: number;
+  order_items: number;
+  inventory_documents: number;
+  inventory_document_items: number;
+  stock_movements: number;
+  disposal_hold_lots: number;
+  notifications: number;
+  daily_inventory_snapshots: number;
+  refunds: number;
+}
+
+export interface DemoDataPreview {
+  tenant_id: string;
+  demo_tools_locked: boolean;
+  total_rows: number;
+  counts: DemoTableCounts;
+}
+
+export interface DemoSeedResult {
+  tenant_id: string;
+  seeded: boolean;
+  inserted_counts: DemoTableCounts;
+  total_inserted: number;
+  current_preview: DemoDataPreview;
+}
+
+export interface DemoCleanupResult {
+  tenant_id: string;
+  cleaned: boolean;
+  deleted_counts: DemoTableCounts;
+  total_deleted: number;
+  current_preview: DemoDataPreview;
+}
+
+export interface DemoLockUpdateResult {
+  tenant_id: string;
+  demo_tools_locked: boolean;
+  updated_at: string;
 }
 
 export interface AuditLogFilter {
@@ -841,7 +895,10 @@ export type InventoryMutationEventType =
   | "role.created"
   | "role.updated"
   | "role.deleted"
-  | "rbac.updated";
+  | "rbac.updated"
+  | "demo.seeded"
+  | "demo.cleaned"
+  | "demo.lock_updated";
 
 export interface CacheInvalidationEvent {
   event_id: string;

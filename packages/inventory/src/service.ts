@@ -23,7 +23,7 @@ import {
   stateTransitionGuard,
   type RoleDefinition,
 } from "./rbac.js";
-import { BINH_AN_WAREHOUSE_ID, createInitialSeedData } from "./seed-data.js";
+import { BINH_AN_TENANT_ID, BINH_AN_WAREHOUSE_ID, createInitialSeedData } from "./seed-data.js";
 import {
   dispatchRetroactiveApprovalEmail,
   EOD_JOB_SCHEDULE,
@@ -34,6 +34,7 @@ import {
 } from "./retroactive.js";
 import {
   DEFAULT_SYS_CONFIG_ENTRIES,
+  DEMO_CLEANUP_CONFIRM_CODE,
   FR_PROD_DELETE_LOCKED_MESSAGE,
   FR_PROD_EDIT_LOCKED_MESSAGE,
   LOCKED_MENU_KEYS,
@@ -68,6 +69,11 @@ import {
   type ConfirmOrderResult,
   type CreateRoleInput,
   type DailyInventorySnapshot,
+  type DemoCleanupResult,
+  type DemoDataPreview,
+  type DemoLockUpdateResult,
+  type DemoSeedResult,
+  type DemoTableCounts,
   type DisposalHoldInput,
   type DisposalHoldLot,
   type DisposalHoldReport,
@@ -289,11 +295,27 @@ export class BinhAnInventoryService {
   private sysAdminAccounts: Array<SysAdminAccountPublic & { password_hash: string }> = [];
   private customRoles: RoleDefinition[] = [];
   private rolePermMap: Record<string, Set<PermissionCode>> = createDefaultRolePermMap();
+  private readonly tenantId: string;
   private readonly backgroundWorkerHooks: Array<(job: RecalcJob) => Promise<void> | void> = [];
 
-  constructor(options: { seed?: boolean } = { seed: true }) {
+  constructor(options: { seed?: boolean; tenantId?: string } = { seed: true }) {
+    this.tenantId = options.tenantId?.trim() || BINH_AN_TENANT_ID;
     if (options.seed !== false) {
       this.resetToSeed();
+    } else {
+      const nowIso = new Date().toISOString();
+      this.sysConfig = new Map(
+        DEFAULT_SYS_CONFIG_ENTRIES.map((e) => [
+          e.config_key,
+          { ...e, updated_at: nowIso },
+        ]),
+      );
+      this.menuVisibility = new Map(
+        MENU_DEFINITIONS.map((def) => [
+          def.key,
+          { is_visible: true, updated_by: "system", updated_at: nowIso },
+        ]),
+      );
     }
   }
 
@@ -1187,6 +1209,18 @@ export class BinhAnInventoryService {
         );
       }
 
+      const inferredDemo =
+        params.title.startsWith("[DEMO]") ||
+        Boolean(params.entityId && params.entityId.startsWith("DEMO-")) ||
+        Boolean(
+          params.entityId &&
+            (this.orders.some((o) => (o.id === params.entityId || o.order_no === params.entityId) && o.is_demo) ||
+              this.documents.some(
+                (d) => (d.id === params.entityId || d.document_no === params.entityId) && d.is_demo,
+              ) ||
+              this.disposalHoldLots.some((h) => h.id === params.entityId && h.is_demo)),
+        );
+
       for (const r of recipients) {
         this.notifications.unshift({
           id: randomUUID(),
@@ -1199,6 +1233,7 @@ export class BinhAnInventoryService {
           is_read: false,
           read_at: null,
           created_at: now,
+          is_demo: inferredDemo,
         });
       }
       return recipients.length;
@@ -1576,6 +1611,7 @@ export class BinhAnInventoryService {
             condition: "GOOD",
             supports_odd_lot_disposal: prod?.supports_odd_lot_disposal ?? false,
             note: it.note ?? null,
+            is_demo: Boolean(order.is_demo || prod?.is_demo),
           };
         });
         outboundSlip = {
@@ -1604,6 +1640,7 @@ export class BinhAnInventoryService {
           approved_at: null,
           version: 1,
           updated_at: now,
+          is_demo: Boolean(order.is_demo),
         };
         this.documents.unshift(outboundSlip);
       }
@@ -5431,6 +5468,1250 @@ export class BinhAnInventoryService {
     });
 
     return this.getNotificationRules();
+  }
+
+  // ---------------------------------------------------------------------------
+  // BRD Section 14.2 (FR-SYS-DEMO): Demo Data Management & Safe Cleanup
+  // ---------------------------------------------------------------------------
+  private assertStrictSysAdmin(actor: ActorContext): void {
+    const isSysAdmin =
+      Boolean(actor.isSysAdmin) ||
+      actor.userId === "sysadmin" ||
+      String(actor.role).toUpperCase() === "SYSADMIN";
+    if (!isSysAdmin) {
+      throw new InventoryError(
+        "FORBIDDEN",
+        "Chỉ tài khoản sysadmin mới được thao tác công cụ quản lý dữ liệu Demo.",
+        403,
+      );
+    }
+  }
+
+  private isDemoToolsLocked(): boolean {
+    const raw = this.sysConfig.get("demo_tools_locked")?.config_value ?? "false";
+    return raw.trim().toLowerCase() === "true";
+  }
+
+  private computeDemoCounts(): DemoTableCounts {
+    const demoProducts = this.products.filter((p) => p.is_demo === true);
+    const demoProductIds = new Set(demoProducts.map((p) => p.id));
+    const demoLocations = this.locations.filter((l) => l.is_demo === true);
+    const demoOrders = this.orders.filter((o) => o.is_demo === true);
+    const demoOrderIds = new Set(demoOrders.map((o) => o.id));
+    const demoDocs = this.documents.filter((d) => d.is_demo === true);
+    const demoDocIds = new Set(demoDocs.map((d) => d.id));
+
+    const demoOrderItemsCount = demoOrders.reduce((sum, o) => sum + o.items.length, 0);
+    const demoDocItemsCount = demoDocs.reduce((sum, d) => sum + d.items.length, 0);
+    const demoMovementsCount = this.movements.filter(
+      (m) =>
+        m.is_demo === true ||
+        demoProductIds.has(m.product_id) ||
+        (m.document_id !== null && demoDocIds.has(m.document_id)) ||
+        (m.order_id !== null && demoOrderIds.has(m.order_id)),
+    ).length;
+    const demoHoldsCount = this.disposalHoldLots.filter(
+      (h) => h.is_demo === true || demoProductIds.has(h.product_id) || demoDocIds.has(h.source_outbound_id),
+    ).length;
+    const demoNotificationsCount = this.notifications.filter((n) => n.is_demo === true).length;
+    const demoSnapshotsCount = this.dailySnapshots.filter((s) => demoProductIds.has(s.product_id)).length;
+    const demoRefundsCount = this.refunds.filter((r) => demoOrderIds.has(r.order_id)).length;
+
+    return {
+      products: demoProducts.length,
+      storage_locations: demoLocations.length,
+      stock_balances: demoProducts.length,
+      orders: demoOrders.length,
+      order_items: demoOrderItemsCount,
+      inventory_documents: demoDocs.length,
+      inventory_document_items: demoDocItemsCount,
+      stock_movements: demoMovementsCount,
+      disposal_hold_lots: demoHoldsCount,
+      notifications: demoNotificationsCount,
+      daily_inventory_snapshots: demoSnapshotsCount,
+      refunds: demoRefundsCount,
+    };
+  }
+
+  private sumDemoCounts(counts: DemoTableCounts): number {
+    return (
+      counts.products +
+      counts.storage_locations +
+      counts.stock_balances +
+      counts.orders +
+      counts.order_items +
+      counts.inventory_documents +
+      counts.inventory_document_items +
+      counts.stock_movements +
+      counts.disposal_hold_lots +
+      counts.notifications +
+      counts.daily_inventory_snapshots +
+      counts.refunds
+    );
+  }
+
+  public previewDemoData(actor: ActorContext): DemoDataPreview {
+    this.assertStrictSysAdmin(actor);
+    const counts = this.computeDemoCounts();
+    return {
+      tenant_id: this.tenantId,
+      demo_tools_locked: this.isDemoToolsLocked(),
+      total_rows: this.sumDemoCounts(counts),
+      counts,
+    };
+  }
+
+  public setDemoToolsLocked(
+    actor: ActorContext,
+    locked: boolean,
+    reason?: string | null,
+  ): DemoLockUpdateResult {
+    this.assertStrictSysAdmin(actor);
+    const prevLocked = this.isDemoToolsLocked();
+    const nowIso = new Date().toISOString();
+    const prevEntry = this.sysConfig.get("demo_tools_locked");
+    this.sysConfig.set("demo_tools_locked", {
+      config_key: "demo_tools_locked",
+      config_value: locked ? "true" : "false",
+      description:
+        prevEntry?.description ??
+        "Khóa công cụ khởi tạo & xóa dữ liệu demo sau khi Go-live (true/false)",
+      updated_at: nowIso,
+    });
+
+    this.recordAudit({
+      actor,
+      action_type: locked ? "DEMO_TOOLS_LOCKED" : "DEMO_TOOLS_UNLOCKED",
+      entity_table: "sys_config",
+      entity_id: "demo_tools_locked",
+      old_values: { demo_tools_locked: prevLocked },
+      new_values: { demo_tools_locked: locked, tenant_id: this.tenantId },
+      reason:
+        reason?.trim() ||
+        (locked
+          ? "Khóa công cụ dữ liệu Demo sau Go-live (FR-SYS-DEMO)"
+          : "Mở khóa công cụ dữ liệu Demo (FR-SYS-DEMO)"),
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.lock_updated",
+      entityId: "demo_tools_locked",
+      entityKey: "sys_config:demo_tools_locked",
+      prefixes: ["sys_config"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return {
+      tenant_id: this.tenantId,
+      demo_tools_locked: locked,
+      updated_at: nowIso,
+    };
+  }
+
+  public seedDemoData(actor: ActorContext, reason?: string | null): DemoSeedResult {
+    this.assertStrictSysAdmin(actor);
+    if (this.isDemoToolsLocked()) {
+      throw new InventoryError(
+        "DEMO_TOOLS_LOCKED",
+        "Công cụ dữ liệu Demo đang bị khóa (demo_tools_locked = TRUE). Vui lòng mở khóa trong /sysadmin nếu cần thao tác.",
+        409,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const today = getVietnamTodayIso();
+    const dMinus1 = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const dMinus3 = new Date(Date.now() - 3 * 86400_000).toISOString().slice(0, 10);
+
+    const ownerUser =
+      this.users.find((u) => u.status === "ACTIVE" && (u.role === "OWNER" || u.role === "ADMIN")) ??
+      this.users.find((u) => u.status === "ACTIVE") ??
+      null;
+    const mgrUser =
+      this.users.find((u) => u.status === "ACTIVE" && u.role === "WAREHOUSE_MANAGER") ?? ownerUser;
+    const staffUser =
+      this.users.find((u) => u.status === "ACTIVE" && u.role === "WAREHOUSE_STAFF") ?? mgrUser;
+    const salesUser =
+      this.users.find((u) => u.status === "ACTIVE" && u.role === "SALES") ?? ownerUser;
+
+    const uOwner = ownerUser?.id ?? actor.userId;
+    const uMgr = mgrUser?.id ?? uOwner;
+    const uStaff = staffUser?.id ?? uMgr;
+    const uSales = salesUser?.id ?? uOwner;
+
+    const inserted: DemoTableCounts = {
+      products: 0,
+      storage_locations: 0,
+      stock_balances: 0,
+      orders: 0,
+      order_items: 0,
+      inventory_documents: 0,
+      inventory_document_items: 0,
+      stock_movements: 0,
+      disposal_hold_lots: 0,
+      notifications: 0,
+      daily_inventory_snapshots: 0,
+      refunds: 0,
+    };
+
+    // 1. Demo Storage Locations
+    const demoLocSpecs: Array<{ id: string; code: string; name: string }> = [
+      { id: "demo-loc-ba01", code: "DEMO-BA01-1-280", name: "Vị trí demo DEMO-BA01-1-280" },
+      { id: "demo-loc-ba02", code: "DEMO-BA02-12-320", name: "Vị trí demo DEMO-BA02-12-320" },
+      { id: "demo-loc-ba03", code: "DEMO-BA03-2-280", name: "Vị trí demo DEMO-BA03-2-280" },
+      { id: "demo-loc-ba04", code: "DEMO-BA04-5-320", name: "Vị trí demo DEMO-BA04-5-320" },
+    ];
+    for (const loc of demoLocSpecs) {
+      if (!this.locations.some((l) => l.location_code === loc.code)) {
+        this.locations.push({
+          location_id: loc.id,
+          warehouse_id: BINH_AN_WAREHOUSE_ID,
+          location_code: loc.code,
+          location_type: "SKU_LOCATION",
+          aisle: null,
+          rack: null,
+          bin: null,
+          name: loc.name,
+          is_active: true,
+          is_demo: true,
+        });
+        inserted.storage_locations += 1;
+      }
+    }
+    const defaultLoc = this.locations.find((l) => l.location_code === "DEFAULT") ?? this.locations[0];
+
+    // 2. Scenario 1: 5 Demo Products (4 FABRIC + 1 ACCESSORY)
+    const demoProductsSpec: Product[] = [
+      {
+        id: "demo-prod-ba01-1",
+        sku_code: "DEMO-BA01-1",
+        width_cm: 280,
+        raw_spec_label: "DEMO-BA01-1-280cm",
+        name: "Vải Cotton Cản Sáng Demo – Trắng Kem",
+        item_type: "FABRIC",
+        category: "Vải rèm cản sáng",
+        color_code: "1",
+        color_name: "Trắng kem",
+        color_hex: "#f5f0e6",
+        composition: "100% Polyester",
+        description: "Dữ liệu mẫu demo: vải rèm cản sáng khổ 280cm.",
+        pack_spec: "Cây 50m",
+        unit: "m",
+        conversion_factor: 1,
+        default_location_id: "demo-loc-ba01",
+        location_code: "DEMO-BA01-1-280",
+        min_stock_qty: 20,
+        default_cost: 85000,
+        avg_cost_price: 85000,
+        sale_price: 120000,
+        on_hand_qty: 150,
+        reserved_qty: 0,
+        damaged_qty: 0,
+        unit_conversions: [],
+        attributes: {},
+        supports_odd_lot_disposal: true,
+        status: "ACTIVE",
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      },
+      {
+        id: "demo-prod-ba02-12",
+        sku_code: "DEMO-BA02-12",
+        width_cm: 320,
+        raw_spec_label: "DEMO-BA02-12-320+-5cm",
+        name: "Vải Gấm Rèm Demo – Xám Ghi",
+        item_type: "FABRIC",
+        category: "Vải gấm cao cấp",
+        color_code: "12",
+        color_name: "Xám ghi",
+        color_hex: "#64748b",
+        composition: "100% Polyester dệt 3 lớp",
+        description: "Dữ liệu mẫu demo: vải gấm khổ 320cm ±5cm.",
+        pack_spec: "Cây 40m",
+        unit: "m",
+        conversion_factor: 1,
+        default_location_id: "demo-loc-ba02",
+        location_code: "DEMO-BA02-12-320",
+        min_stock_qty: 20,
+        default_cost: 130000,
+        avg_cost_price: 130000,
+        sale_price: 175000,
+        on_hand_qty: 120,
+        reserved_qty: 30,
+        damaged_qty: 0,
+        unit_conversions: [],
+        attributes: { tolerance_note: "±5cm" },
+        supports_odd_lot_disposal: true,
+        status: "ACTIVE",
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      },
+      {
+        id: "demo-prod-ba03-2",
+        sku_code: "DEMO-BA03-2",
+        width_cm: 280,
+        raw_spec_label: "DEMO-BA03-2-280cm",
+        name: "Vải Linen Chống Nắng Demo – Be Sáng",
+        item_type: "FABRIC",
+        category: "Vải Linen tự nhiên",
+        color_code: "2",
+        color_name: "Be sáng",
+        color_hex: "#e7dcc8",
+        composition: "Linen pha Polyester",
+        description: "Dữ liệu mẫu demo: vải linen khổ 280cm có mẫu khúc chờ hủy < 1m.",
+        pack_spec: "Cây 50m",
+        unit: "m",
+        conversion_factor: 1,
+        default_location_id: "demo-loc-ba03",
+        location_code: "DEMO-BA03-2-280",
+        min_stock_qty: 15,
+        default_cost: 115000,
+        avg_cost_price: 115000,
+        sale_price: 155000,
+        on_hand_qty: 79.35,
+        reserved_qty: 0,
+        damaged_qty: 0.65,
+        unit_conversions: [],
+        attributes: {},
+        supports_odd_lot_disposal: true,
+        status: "ACTIVE",
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      },
+      {
+        id: "demo-prod-ba04-5",
+        sku_code: "DEMO-BA04-5",
+        width_cm: 320,
+        raw_spec_label: "DEMO-BA04-5-320cm",
+        name: "Vải Voan Mịn Demo – Trắng Sữa",
+        item_type: "FABRIC",
+        category: "Vải voan trang trí",
+        color_code: "5",
+        color_name: "Trắng sữa",
+        color_hex: "#f8fafc",
+        composition: "100% Voan mềm",
+        description: "Dữ liệu mẫu demo: vải voan khổ 320cm cho phiếu nhập nháp.",
+        pack_spec: "Cây 50m",
+        unit: "m",
+        conversion_factor: 1,
+        default_location_id: "demo-loc-ba04",
+        location_code: "DEMO-BA04-5-320",
+        min_stock_qty: 15,
+        default_cost: 65000,
+        avg_cost_price: 65000,
+        sale_price: 95000,
+        on_hand_qty: 80,
+        reserved_qty: 0,
+        damaged_qty: 0,
+        unit_conversions: [],
+        attributes: {},
+        supports_odd_lot_disposal: true,
+        status: "ACTIVE",
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      },
+      {
+        id: "demo-prod-pk01",
+        sku_code: "DEMO-PK01",
+        width_cm: null,
+        raw_spec_label: null,
+        name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+        item_type: "ACCESSORY",
+        category: "Thanh ray & phụ kiện treo",
+        color_code: null,
+        color_name: "Trắng sơn tĩnh điện",
+        color_hex: "#cbd5e1",
+        composition: "Nhôm định hình",
+        description: "Dữ liệu mẫu demo: phụ kiện không hỗ trợ xuất hủy vải lẻ.",
+        pack_spec: "Hộp 10 cây",
+        unit: "cây",
+        conversion_factor: 10,
+        default_location_id: defaultLoc?.location_id ?? null,
+        location_code: defaultLoc?.location_code ?? "DEFAULT",
+        min_stock_qty: 10,
+        default_cost: 110000,
+        avg_cost_price: 110000,
+        sale_price: 160000,
+        on_hand_qty: 60,
+        reserved_qty: 6,
+        damaged_qty: 0,
+        unit_conversions: [],
+        attributes: { length_m: 2.4, box_qty: 10 },
+        supports_odd_lot_disposal: false,
+        status: "ACTIVE",
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      },
+    ];
+
+    for (const p of demoProductsSpec) {
+      const exists = this.products.some(
+        (cur) => cur.sku_code === p.sku_code && (cur.width_cm ?? 0) === (p.width_cm ?? 0),
+      );
+      if (!exists) {
+        this.products.push(structuredClone(p));
+        inserted.products += 1;
+        inserted.stock_balances += 1;
+      }
+    }
+
+    // 3. Scenario 2: GRN 1 (CONFIRMED) & GRN 2 (DRAFT)
+    if (!this.documents.some((d) => d.document_no === "DEMO-PN001")) {
+      const grnConf: InventoryDocumentRecord = {
+        id: "demo-grn-001",
+        document_no: "DEMO-PN001",
+        doc_type: "INBOUND",
+        doc_status: "CONFIRMED",
+        outbound_reason: null,
+        doc_date: dMinus3,
+        ref_order_code: null,
+        supplier_code: "NCC-01",
+        supplier_name: "Nhà máy Dệt Minh Khai (Demo)",
+        external_doc_no: "DEMO-HD001",
+        receiver_name: null,
+        pickup_address: null,
+        is_disposal: false,
+        is_leftover_return: false,
+        allow_overdraft: false,
+        override_reason: null,
+        note: "Phiếu nhập đầu kỳ demo tạo tồn kho ban đầu cho 5 SKU DEMO.",
+        items: [
+          {
+            id: "demo-grn-001-i1",
+            product_id: "demo-prod-ba01-1",
+            sku_code: "DEMO-BA01-1",
+            product_name: "Vải Cotton Cản Sáng Demo – Trắng Kem",
+            color_name: "Trắng kem",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            qty: 150,
+            unit_cost: 85000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: true,
+            note: "3 cây nguyên",
+            is_demo: true,
+          },
+          {
+            id: "demo-grn-001-i2",
+            product_id: "demo-prod-ba02-12",
+            sku_code: "DEMO-BA02-12",
+            product_name: "Vải Gấm Rèm Demo – Xám Ghi",
+            color_name: "Xám ghi",
+            pack_spec: "Cây 40m",
+            unit: "m",
+            qty: 120,
+            unit_cost: 130000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: true,
+            note: "3 cây nguyên",
+            is_demo: true,
+          },
+          {
+            id: "demo-grn-001-i3",
+            product_id: "demo-prod-ba03-2",
+            sku_code: "DEMO-BA03-2",
+            product_name: "Vải Linen Chống Nắng Demo – Be Sáng",
+            color_name: "Be sáng",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            qty: 100,
+            unit_cost: 115000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: true,
+            note: "2 cây nguyên",
+            is_demo: true,
+          },
+          {
+            id: "demo-grn-001-i4",
+            product_id: "demo-prod-ba04-5",
+            sku_code: "DEMO-BA04-5",
+            product_name: "Vải Voan Mịn Demo – Trắng Sữa",
+            color_name: "Trắng sữa",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            qty: 80,
+            unit_cost: 65000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: true,
+            note: "Nhập đầu kỳ",
+            is_demo: true,
+          },
+          {
+            id: "demo-grn-001-i5",
+            product_id: "demo-prod-pk01",
+            sku_code: "DEMO-PK01",
+            product_name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+            color_name: "Trắng sơn tĩnh điện",
+            pack_spec: "Hộp 10 cây",
+            unit: "cây",
+            qty: 60,
+            unit_cost: 110000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: false,
+            note: "6 hộp",
+            is_demo: true,
+          },
+        ],
+        created_by: uStaff,
+        confirmed_by: uMgr,
+        approved_by: uMgr,
+        approved_at: nowIso,
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      };
+      this.documents.unshift(grnConf);
+      inserted.inventory_documents += 1;
+      inserted.inventory_document_items += grnConf.items.length;
+
+      for (const it of grnConf.items) {
+        this.movements.push({
+          id: randomUUID(),
+          product_id: it.product_id,
+          sku_code: it.sku_code,
+          document_id: grnConf.id,
+          order_id: null,
+          movement_type: "INBOUND",
+          bucket: "ON_HAND",
+          qty_delta: it.qty,
+          unit_cost: it.unit_cost ?? null,
+          balance_after: it.qty,
+          created_by: uMgr,
+          created_at: nowIso,
+          is_demo: true,
+        });
+        inserted.stock_movements += 1;
+      }
+    }
+
+    if (!this.documents.some((d) => d.document_no === "DEMO-PN002")) {
+      const grnDraft: InventoryDocumentRecord = {
+        id: "demo-grn-002",
+        document_no: "DEMO-PN002",
+        doc_type: "INBOUND",
+        doc_status: "DRAFT",
+        outbound_reason: null,
+        doc_date: today,
+        ref_order_code: null,
+        supplier_code: "NCC-02",
+        supplier_name: "Công ty Vải Á Châu (Demo)",
+        external_doc_no: "DEMO-HD002",
+        receiver_name: null,
+        pickup_address: null,
+        is_disposal: false,
+        is_leftover_return: false,
+        allow_overdraft: false,
+        override_reason: null,
+        note: "Phiếu nhập nháp (DRAFT) — sẵn sàng demo sửa, xóa hoặc xác nhận nhập kho.",
+        items: [
+          {
+            id: "demo-grn-002-i1",
+            product_id: "demo-prod-ba04-5",
+            sku_code: "DEMO-BA04-5",
+            product_name: "Vải Voan Mịn Demo – Trắng Sữa",
+            color_name: "Trắng sữa",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            qty: 40,
+            unit_cost: 68000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: true,
+            note: "Lô nhập bổ sung",
+            is_demo: true,
+          },
+          {
+            id: "demo-grn-002-i2",
+            product_id: "demo-prod-pk01",
+            sku_code: "DEMO-PK01",
+            product_name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+            color_name: "Trắng sơn tĩnh điện",
+            pack_spec: "Hộp 10 cây",
+            unit: "cây",
+            qty: 20,
+            unit_cost: 112000,
+            condition: "GOOD",
+            supports_odd_lot_disposal: false,
+            note: "2 hộp phụ kiện",
+            is_demo: true,
+          },
+        ],
+        created_by: uStaff,
+        confirmed_by: null,
+        approved_by: null,
+        approved_at: null,
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      };
+      this.documents.unshift(grnDraft);
+      inserted.inventory_documents += 1;
+      inserted.inventory_document_items += grnDraft.items.length;
+    }
+
+    // 4. Scenario 3: Order DRAFT (DEMO-DH001)
+    if (!this.orders.some((o) => o.order_no === "DEMO-DH001")) {
+      const ordDraft: OrderRecord = {
+        id: "demo-ord-001",
+        order_no: "DEMO-DH001",
+        order_date: today,
+        delivery_date: null,
+        payment_date: null,
+        order_status: "DRAFT",
+        fulfillment_status: "UNFULFILLED",
+        payment_status: "UNPAID",
+        customer_name: "Công ty Nội Thất Hoàng Gia (Demo)",
+        customer_phone: "0908 100 201",
+        customer_email: "demo.hoanggia@example.com",
+        delivery_address: "18 Thảo Điền, TP. Thủ Đức, TP.HCM",
+        pickup_address: "199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM",
+        salesperson_name: "Nguyễn Ngọc Anh Tuấn",
+        bank_account_info: "5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng",
+        payment_method: "BANK_TRANSFER",
+        discount_pct: 0,
+        vat_pct: 0,
+        shipping_fee: 50000,
+        subtotal_amount: 3640000,
+        discount_amount: 0,
+        vat_amount: 0,
+        total_amount: 3690000,
+        cancel_reason: null,
+        has_outbound: false,
+        linked_outbound_id: null,
+        linked_outbound_no: null,
+        items: [
+          {
+            id: "demo-ord-001-i1",
+            product_id: "demo-prod-ba01-1",
+            sku_code: "DEMO-BA01-1",
+            product_name: "Vải Cotton Cản Sáng Demo – Trắng Kem",
+            color_name: "Trắng kem",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            sets_qty: 4,
+            qty: 25,
+            unit_price: 120000,
+            total_price: 3000000,
+            note: "Sẵn sàng bấm Xác nhận đơn để kiểm tra FLOOR_METER & sinh phiếu xuất DRAFT",
+            is_demo: true,
+          },
+          {
+            id: "demo-ord-001-i2",
+            product_id: "demo-prod-pk01",
+            sku_code: "DEMO-PK01",
+            product_name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+            color_name: "Trắng sơn tĩnh điện",
+            pack_spec: "Hộp 10 cây",
+            unit: "cây",
+            sets_qty: 0,
+            qty: 4,
+            unit_price: 160000,
+            total_price: 640000,
+            note: "Kèm bát treo tiêu chuẩn",
+            is_demo: true,
+          },
+        ],
+        created_by: uSales,
+        confirmed_by: null,
+        confirmed_at: null,
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      };
+      this.orders.unshift(ordDraft);
+      inserted.orders += 1;
+      inserted.order_items += ordDraft.items.length;
+    }
+
+    // 5. Scenario 4: Order CONFIRMED (DEMO-DH002) + linked DRAFT SALE Outbound Slip (DEMO-PX001)
+    if (!this.orders.some((o) => o.order_no === "DEMO-DH002")) {
+      const ordConf: OrderRecord = {
+        id: "demo-ord-002",
+        order_no: "DEMO-DH002",
+        order_date: today,
+        delivery_date: null,
+        payment_date: null,
+        order_status: "CONFIRMED",
+        fulfillment_status: "UNFULFILLED",
+        payment_status: "UNPAID",
+        customer_name: "Rèm Cửa Minh Khang (Demo)",
+        customer_phone: "0912 200 302",
+        customer_email: "demo.minhkhang@example.com",
+        delivery_address: "45 Nguyễn Văn Trỗi, Phú Nhuận, TP.HCM",
+        pickup_address: "199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM",
+        salesperson_name: "Nguyễn Ngọc Anh Tuấn",
+        bank_account_info: "5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng",
+        payment_method: "BANK_TRANSFER",
+        discount_pct: 0,
+        vat_pct: 0,
+        shipping_fee: 0,
+        subtotal_amount: 6210000,
+        discount_amount: 0,
+        vat_amount: 0,
+        total_amount: 6210000,
+        cancel_reason: null,
+        has_outbound: true,
+        linked_outbound_id: "demo-gin-001",
+        linked_outbound_no: "DEMO-PX001",
+        items: [
+          {
+            id: "demo-ord-002-i1",
+            product_id: "demo-prod-ba02-12",
+            sku_code: "DEMO-BA02-12",
+            product_name: "Vải Gấm Rèm Demo – Xám Ghi",
+            color_name: "Xám ghi",
+            pack_spec: "Cây 40m",
+            unit: "m",
+            sets_qty: 5,
+            qty: 30,
+            unit_price: 175000,
+            total_price: 5250000,
+            note: "Có thể tick khúc dư chờ hủy khi xác nhận xuất kho",
+            is_demo: true,
+          },
+          {
+            id: "demo-ord-002-i2",
+            product_id: "demo-prod-pk01",
+            sku_code: "DEMO-PK01",
+            product_name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+            color_name: "Trắng sơn tĩnh điện",
+            pack_spec: "Hộp 10 cây",
+            unit: "cây",
+            sets_qty: 0,
+            qty: 6,
+            unit_price: 160000,
+            total_price: 960000,
+            note: "Phụ kiện không bật checkbox khúc dư hủy",
+            is_demo: true,
+          },
+        ],
+        created_by: uSales,
+        confirmed_by: uOwner,
+        confirmed_at: nowIso,
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      };
+      this.orders.unshift(ordConf);
+      inserted.orders += 1;
+      inserted.order_items += ordConf.items.length;
+
+      this.movements.push(
+        {
+          id: randomUUID(),
+          product_id: "demo-prod-ba02-12",
+          sku_code: "DEMO-BA02-12",
+          document_id: null,
+          order_id: ordConf.id,
+          movement_type: "ORDER_CONFIRMED_RESERVE",
+          bucket: "RESERVED",
+          qty_delta: 30,
+          unit_cost: 130000,
+          balance_after: 30,
+          created_by: uOwner,
+          created_at: nowIso,
+          is_demo: true,
+        },
+        {
+          id: randomUUID(),
+          product_id: "demo-prod-pk01",
+          sku_code: "DEMO-PK01",
+          document_id: null,
+          order_id: ordConf.id,
+          movement_type: "ORDER_CONFIRMED_RESERVE",
+          bucket: "RESERVED",
+          qty_delta: 6,
+          unit_cost: 110000,
+          balance_after: 6,
+          created_by: uOwner,
+          created_at: nowIso,
+          is_demo: true,
+        },
+      );
+      inserted.stock_movements += 2;
+
+      if (!this.documents.some((d) => d.document_no === "DEMO-PX001")) {
+        const ginDraft: InventoryDocumentRecord = {
+          id: "demo-gin-001",
+          document_no: "DEMO-PX001",
+          doc_type: "OUTBOUND",
+          doc_status: "DRAFT",
+          outbound_reason: "SALE",
+          doc_date: today,
+          source_order_id: ordConf.id,
+          source_order_code: ordConf.order_no,
+          ref_order_code: ordConf.order_no,
+          supplier_code: null,
+          supplier_name: null,
+          external_doc_no: null,
+          receiver_name: ordConf.customer_name,
+          pickup_address: "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+          is_disposal: false,
+          is_leftover_return: false,
+          allow_overdraft: false,
+          override_reason: null,
+          note: "Phiếu xuất bán DRAFT liên kết đơn DEMO-DH002 — sẵn sàng demo Xác nhận xuất kho.",
+          items: [
+            {
+              id: "demo-gin-001-i1",
+              product_id: "demo-prod-ba02-12",
+              sku_code: "DEMO-BA02-12",
+              product_name: "Vải Gấm Rèm Demo – Xám Ghi",
+              color_name: "Xám ghi",
+              pack_spec: "Cây 40m",
+              unit: "m",
+              qty: 30,
+              unit_cost: null,
+              condition: "GOOD",
+              supports_odd_lot_disposal: true,
+              note: "Cắt theo đơn DEMO-DH002",
+              is_demo: true,
+            },
+            {
+              id: "demo-gin-001-i2",
+              product_id: "demo-prod-pk01",
+              sku_code: "DEMO-PK01",
+              product_name: "Thanh Ray Nhôm Trắng 2.4m (Demo)",
+              color_name: "Trắng sơn tĩnh điện",
+              pack_spec: "Hộp 10 cây",
+              unit: "cây",
+              qty: 6,
+              unit_cost: null,
+              condition: "GOOD",
+              supports_odd_lot_disposal: false,
+              note: "Phụ kiện đi kèm",
+              is_demo: true,
+            },
+          ],
+          created_by: uOwner,
+          confirmed_by: null,
+          approved_by: null,
+          approved_at: null,
+          version: 1,
+          updated_at: nowIso,
+          is_demo: true,
+        };
+        this.documents.unshift(ginDraft);
+        inserted.inventory_documents += 1;
+        inserted.inventory_document_items += ginDraft.items.length;
+      }
+    }
+
+    // 6. Scenario 5: Order DISPATCHED (DEMO-DH003) + CONFIRMED GIN (DEMO-PX002) + Disposal Hold (DEMO-HUY001)
+    if (!this.orders.some((o) => o.order_no === "DEMO-DH003")) {
+      const ordDisp: OrderRecord = {
+        id: "demo-ord-003",
+        order_no: "DEMO-DH003",
+        order_date: dMinus1,
+        delivery_date: today,
+        payment_date: dMinus1,
+        order_status: "CONFIRMED",
+        fulfillment_status: "DISPATCHED",
+        payment_status: "PAID",
+        customer_name: "Studio Kiến Trúc An Phú (Demo)",
+        customer_phone: "0933 300 403",
+        customer_email: "demo.anphu@example.com",
+        delivery_address: "88 Song Hành, An Phú, TP. Thủ Đức, TP.HCM",
+        pickup_address: "199A Song Hành, Khu Phố 4, Phường Đông Hưng Thuận, TP.HCM",
+        salesperson_name: "Nguyễn Ngọc Anh Tuấn",
+        bank_account_info: "5601976 (ACB) - Chủ TK: Nguyễn Văn Dũng",
+        payment_method: "BANK_TRANSFER",
+        discount_pct: 0,
+        vat_pct: 0,
+        shipping_fee: 0,
+        subtotal_amount: 3100000,
+        discount_amount: 0,
+        vat_amount: 0,
+        total_amount: 3100000,
+        cancel_reason: null,
+        has_outbound: true,
+        linked_outbound_id: "demo-gin-002",
+        linked_outbound_no: "DEMO-PX002",
+        items: [
+          {
+            id: "demo-ord-003-i1",
+            product_id: "demo-prod-ba03-2",
+            sku_code: "DEMO-BA03-2",
+            product_name: "Vải Linen Chống Nắng Demo – Be Sáng",
+            color_name: "Be sáng",
+            pack_spec: "Cây 50m",
+            unit: "m",
+            sets_qty: 3,
+            qty: 20,
+            unit_price: 155000,
+            total_price: 3100000,
+            note: "Đã xuất kho & ghi nhận khúc dư 0.65m vào Khu chờ hủy",
+            is_demo: true,
+          },
+        ],
+        created_by: uSales,
+        confirmed_by: uOwner,
+        confirmed_at: nowIso,
+        version: 1,
+        updated_at: nowIso,
+        is_demo: true,
+      };
+      this.orders.unshift(ordDisp);
+      inserted.orders += 1;
+      inserted.order_items += ordDisp.items.length;
+
+      if (!this.documents.some((d) => d.document_no === "DEMO-PX002")) {
+        const ginConf: InventoryDocumentRecord = {
+          id: "demo-gin-002",
+          document_no: "DEMO-PX002",
+          doc_type: "OUTBOUND",
+          doc_status: "CONFIRMED",
+          outbound_reason: "SALE",
+          doc_date: today,
+          source_order_id: ordDisp.id,
+          source_order_code: ordDisp.order_no,
+          ref_order_code: ordDisp.order_no,
+          supplier_code: null,
+          supplier_name: null,
+          external_doc_no: null,
+          receiver_name: ordDisp.customer_name,
+          pickup_address: "Kho Xưởng Bình An – 199A Song Hành, Đông Hưng Thuận, TP.HCM",
+          is_disposal: false,
+          is_leftover_return: false,
+          allow_overdraft: false,
+          override_reason: null,
+          note: "Đã xuất bán 20m DEMO-BA03-2 và đưa khúc dư 0.65m vào Khu chờ hủy.",
+          items: [
+            {
+              id: "demo-gin-002-i1",
+              product_id: "demo-prod-ba03-2",
+              sku_code: "DEMO-BA03-2",
+              product_name: "Vải Linen Chống Nắng Demo – Be Sáng",
+              color_name: "Be sáng",
+              pack_spec: "Cây 50m",
+              unit: "m",
+              qty: 20,
+              unit_cost: 115000,
+              condition: "GOOD",
+              supports_odd_lot_disposal: true,
+              note: "Giao đủ 20m theo đơn DEMO-DH003",
+              is_demo: true,
+            },
+          ],
+          created_by: uOwner,
+          confirmed_by: uMgr,
+          approved_by: uMgr,
+          approved_at: nowIso,
+          version: 1,
+          updated_at: nowIso,
+          is_demo: true,
+        };
+        this.documents.unshift(ginConf);
+        inserted.inventory_documents += 1;
+        inserted.inventory_document_items += ginConf.items.length;
+
+        this.movements.push(
+          {
+            id: randomUUID(),
+            product_id: "demo-prod-ba03-2",
+            sku_code: "DEMO-BA03-2",
+            document_id: ginConf.id,
+            order_id: ordDisp.id,
+            movement_type: "OUTBOUND_SALE",
+            bucket: "ON_HAND",
+            qty_delta: -20,
+            unit_cost: 115000,
+            balance_after: 80,
+            created_by: uMgr,
+            created_at: nowIso,
+            is_demo: true,
+          },
+          {
+            id: randomUUID(),
+            product_id: "demo-prod-ba03-2",
+            sku_code: "DEMO-BA03-2",
+            document_id: ginConf.id,
+            order_id: ordDisp.id,
+            movement_type: "OUTBOUND_DISPOSAL_HOLD",
+            bucket: "ON_HAND",
+            qty_delta: -0.65,
+            unit_cost: 115000,
+            balance_after: 79.35,
+            created_by: uMgr,
+            created_at: nowIso,
+            is_demo: true,
+          },
+          {
+            id: randomUUID(),
+            product_id: "demo-prod-ba03-2",
+            sku_code: "DEMO-BA03-2",
+            document_id: ginConf.id,
+            order_id: ordDisp.id,
+            movement_type: "DISPOSAL_HOLD_IN",
+            bucket: "DAMAGED",
+            qty_delta: 0.65,
+            unit_cost: 115000,
+            balance_after: 0.65,
+            created_by: uMgr,
+            created_at: nowIso,
+            is_demo: true,
+          },
+        );
+        inserted.stock_movements += 3;
+      }
+
+      if (!this.disposalHoldLots.some((h) => h.label_code === "DEMO-HUY001")) {
+        this.disposalHoldLots.unshift({
+          id: "demo-hold-001",
+          label_code: "DEMO-HUY001",
+          source_outbound_id: "demo-gin-002",
+          source_outbound_no: "DEMO-PX002",
+          product_id: "demo-prod-ba03-2",
+          sku_code: "DEMO-BA03-2",
+          width_cm: 280,
+          product_name: "Vải Linen Chống Nắng Demo – Be Sáng",
+          color_hex: "#e7dcc8",
+          unit: "m",
+          location_code: "DEMO-BA03-2-280",
+          qty: 0.65,
+          reason: "SHORT_END_LT_1M",
+          photo_url: null,
+          note: "Khúc đầu/cuối cây < 1m phát sinh khi cắt đơn DEMO-DH003 (sẵn sàng duyệt gộp xuất hủy 2 bước).",
+          status: "PENDING_DISPOSAL",
+          disposal_document_id: null,
+          disposal_document_no: null,
+          created_at: nowIso,
+          unit_cost: 115000,
+          hold_value: roundMoney(0.65 * 115000),
+          is_demo: true,
+        });
+        inserted.disposal_hold_lots += 1;
+      }
+    }
+
+    // 7. Sample In-App Notifications (/notifications demo)
+    const sampleNotis: Array<{
+      id: string;
+      recipient: string;
+      event_type: NotificationEventType;
+      title: string;
+      body: string;
+      entity_type: NotificationEntityType;
+      entity_id: string;
+    }> = [
+      {
+        id: "demo-noti-001",
+        recipient: uOwner,
+        event_type: "ORDER_CREATED",
+        title: "[DEMO] Đơn hàng mới DEMO-DH001",
+        body: "Khách hàng Công ty Nội Thất Hoàng Gia (Demo) • 3.690.000 đ — sẵn sàng xác nhận đơn.",
+        entity_type: "ORDER",
+        entity_id: "DEMO-DH001",
+      },
+      {
+        id: "demo-noti-002",
+        recipient: uMgr,
+        event_type: "ORDER_CONFIRMED",
+        title: "[DEMO] Đơn DEMO-DH002 đã xác nhận & sinh phiếu DEMO-PX001",
+        body: "Phiếu xuất bán DEMO-PX001 (DRAFT) cho Rèm Cửa Minh Khang (Demo) đang chờ kho xác nhận xuất.",
+        entity_type: "OUTBOUND",
+        entity_id: "DEMO-PX001",
+      },
+      {
+        id: "demo-noti-003",
+        recipient: uOwner,
+        event_type: "GRN_CREATED",
+        title: "[DEMO] Phiếu nhập nháp DEMO-PN002 chờ duyệt",
+        body: "Công ty Vải Á Châu (Demo) • 2 dòng hàng — có thể sửa, xóa hoặc xác nhận nhập kho.",
+        entity_type: "INBOUND",
+        entity_id: "DEMO-PN002",
+      },
+      {
+        id: "demo-noti-004",
+        recipient: uOwner,
+        event_type: "DISPOSAL_REQUESTED",
+        title: "[DEMO] Khúc vải lẻ DEMO-HUY001 (0.65m) vào Khu chờ hủy",
+        body: "Phát sinh từ phiếu xuất DEMO-PX002 (DEMO-BA03-2) — kiểm tra và gộp duyệt tại /disposal.",
+        entity_type: "DISPOSAL",
+        entity_id: "DEMO-HUY001",
+      },
+    ];
+    for (const n of sampleNotis) {
+      if (!this.notifications.some((cur) => cur.is_demo === true && cur.entity_id === n.entity_id)) {
+        this.notifications.unshift({
+          id: n.id,
+          recipient_user_id: n.recipient,
+          event_type: n.event_type,
+          title: n.title,
+          body: n.body,
+          entity_type: n.entity_type,
+          entity_id: n.entity_id,
+          is_read: false,
+          read_at: null,
+          created_at: nowIso,
+          is_demo: true,
+        });
+        inserted.notifications += 1;
+      }
+    }
+
+    this.recordAudit({
+      actor,
+      action_type: "DEMO_DATA_SEEDED",
+      entity_table: "demo_data",
+      entity_id: this.tenantId,
+      old_values: null,
+      new_values: {
+        actor: actor.sysAdminUsername ?? actor.userId,
+        tenant_id: this.tenantId,
+        inserted_counts: inserted,
+      },
+      reason: reason?.trim() || "Khởi tạo dữ liệu mẫu Demo (FR-SYS-DEMO)",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.seeded",
+      entityId: this.tenantId,
+      entityKey: "demo_data",
+      prefixes: ["products", "orders", "inbound", "outbound", "nxt", "availability", "disposals", "notifications"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return {
+      tenant_id: this.tenantId,
+      seeded: true,
+      inserted_counts: inserted,
+      total_inserted: this.sumDemoCounts(inserted),
+      current_preview: this.previewDemoData(actor),
+    };
+  }
+
+  public cleanupDemoData(
+    actor: ActorContext,
+    confirmCode: string,
+    reason?: string | null,
+  ): DemoCleanupResult {
+    this.assertStrictSysAdmin(actor);
+    if (this.isDemoToolsLocked()) {
+      throw new InventoryError(
+        "DEMO_TOOLS_LOCKED",
+        "Công cụ dữ liệu Demo đang bị khóa (demo_tools_locked = TRUE). Không thể xóa dữ liệu demo khi đã khóa Go-live.",
+        409,
+      );
+    }
+    if (confirmCode.trim() !== DEMO_CLEANUP_CONFIRM_CODE) {
+      throw new InventoryError(
+        "DEMO_CLEANUP_CONFIRM_MISMATCH",
+        `Mã xác nhận không khớp. Vui lòng nhập chính xác ${DEMO_CLEANUP_CONFIRM_CODE} để xóa dữ liệu demo.`,
+        400,
+      );
+    }
+
+    const demoProductIds = new Set(this.products.filter((p) => p.is_demo === true).map((p) => p.id));
+    const demoOrderIds = new Set(this.orders.filter((o) => o.is_demo === true).map((o) => o.id));
+    const demoDocIds = new Set(this.documents.filter((d) => d.is_demo === true).map((d) => d.id));
+
+    const deleted: DemoTableCounts = {
+      products: 0,
+      storage_locations: 0,
+      stock_balances: 0,
+      orders: 0,
+      order_items: 0,
+      inventory_documents: 0,
+      inventory_document_items: 0,
+      stock_movements: 0,
+      disposal_hold_lots: 0,
+      notifications: 0,
+      daily_inventory_snapshots: 0,
+      refunds: 0,
+    };
+
+    // Child -> Parent surgical deletion strictly for is_demo === true
+    const beforeNoti = this.notifications.length;
+    this.notifications = this.notifications.filter((n) => n.is_demo !== true);
+    deleted.notifications = beforeNoti - this.notifications.length;
+
+    const beforeHolds = this.disposalHoldLots.length;
+    this.disposalHoldLots = this.disposalHoldLots.filter(
+      (h) => h.is_demo !== true && !demoProductIds.has(h.product_id) && !demoDocIds.has(h.source_outbound_id),
+    );
+    deleted.disposal_hold_lots = beforeHolds - this.disposalHoldLots.length;
+
+    const beforeRefunds = this.refunds.length;
+    this.refunds = this.refunds.filter((r) => !demoOrderIds.has(r.order_id));
+    deleted.refunds = beforeRefunds - this.refunds.length;
+
+    const beforeMoves = this.movements.length;
+    this.movements = this.movements.filter(
+      (m) =>
+        m.is_demo !== true &&
+        !demoProductIds.has(m.product_id) &&
+        !(m.document_id !== null && demoDocIds.has(m.document_id)) &&
+        !(m.order_id !== null && demoOrderIds.has(m.order_id)),
+    );
+    deleted.stock_movements = beforeMoves - this.movements.length;
+
+    const beforeSnaps = this.dailySnapshots.length;
+    this.dailySnapshots = this.dailySnapshots.filter((s) => !demoProductIds.has(s.product_id));
+    deleted.daily_inventory_snapshots = beforeSnaps - this.dailySnapshots.length;
+
+    for (const d of this.documents) {
+      if (d.is_demo === true) {
+        deleted.inventory_documents += 1;
+        deleted.inventory_document_items += d.items.length;
+      }
+    }
+    this.documents = this.documents.filter((d) => d.is_demo !== true);
+
+    for (const o of this.orders) {
+      if (o.is_demo === true) {
+        deleted.orders += 1;
+        deleted.order_items += o.items.length;
+      }
+    }
+    this.orders = this.orders.filter((o) => o.is_demo !== true);
+
+    const beforeProds = this.products.length;
+    this.products = this.products.filter((p) => p.is_demo !== true);
+    deleted.products = beforeProds - this.products.length;
+    deleted.stock_balances = deleted.products;
+
+    const beforeLocs = this.locations.length;
+    this.locations = this.locations.filter((l) => l.is_demo !== true);
+    deleted.storage_locations = beforeLocs - this.locations.length;
+
+    const nowIso = new Date().toISOString();
+    this.recordAudit({
+      actor,
+      action_type: "DEMO_DATA_CLEANED",
+      entity_table: "demo_data",
+      entity_id: this.tenantId,
+      old_values: {
+        actor: actor.sysAdminUsername ?? actor.userId,
+        tenant_id: this.tenantId,
+        deleted_counts: deleted,
+      },
+      new_values: { confirm_code: DEMO_CLEANUP_CONFIRM_CODE, cleaned: true },
+      reason: reason?.trim() || "Xóa toàn bộ dữ liệu Demo (FR-SYS-DEMO, xác nhận XOA-DEMO)",
+    });
+
+    this.cache.invalidateOnMutation({
+      type: "demo.cleaned",
+      entityId: this.tenantId,
+      entityKey: "demo_data",
+      prefixes: ["products", "orders", "inbound", "outbound", "nxt", "availability", "disposals", "notifications"],
+      version: Date.now(),
+      updated_at: nowIso,
+    });
+
+    return {
+      tenant_id: this.tenantId,
+      cleaned: true,
+      deleted_counts: deleted,
+      total_deleted: this.sumDemoCounts(deleted),
+      current_preview: this.previewDemoData(actor),
+    };
   }
 
   private maskDocumentCost(

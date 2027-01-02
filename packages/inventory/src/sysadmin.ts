@@ -19,6 +19,9 @@ export const FR_PROD_EDIT_LOCKED_MESSAGE =
 export const FR_PROD_DELETE_LOCKED_MESSAGE =
   "Không thể xóa sản phẩm đã phát sinh giao dịch nhập/xuất/tồn để đảm bảo tính chính xác của báo cáo. Vui lòng chuyển sang trạng thái Ngừng kinh doanh.";
 
+/** Exact BRD Section 14.2 (FR-SYS-DEMO) 2-step cleanup confirmation code. */
+export const DEMO_CLEANUP_CONFIRM_CODE = "XOA-DEMO";
+
 export interface MenuDefinition {
   key: MenuKey;
   labelVi: string;
@@ -355,6 +358,11 @@ export const DEFAULT_SYS_CONFIG_ENTRIES: readonly Omit<SysConfigEntry, "updated_
     config_value: "REALTIME",
     description: "Chu kỳ tính giá vốn bình quân gia quyền",
   },
+  {
+    config_key: "demo_tools_locked",
+    config_value: "false",
+    description: "Khóa công cụ khởi tạo & xóa dữ liệu demo sau khi Go-live (true/false)",
+  },
 ] as const;
 
 export const EDITABLE_SYS_CONFIG_KEYS = new Set<string>([
@@ -365,6 +373,7 @@ export const EDITABLE_SYS_CONFIG_KEYS = new Set<string>([
   "eod_job_window_end",
   "eod_job_timezone",
   "eod_job_cron",
+  "demo_tools_locked",
 ]);
 
 /**
@@ -539,6 +548,25 @@ export function normalizeAndValidateSysConfigUpdates(
       );
     }
     normalized.push({ key: "eod_job_cron", value: cron });
+  }
+
+  if (input.demo_tools_locked !== undefined) {
+    const raw =
+      typeof input.demo_tools_locked === "boolean"
+        ? input.demo_tools_locked
+        : String(input.demo_tools_locked).trim().toLowerCase() === "true"
+          ? true
+          : String(input.demo_tools_locked).trim().toLowerCase() === "false"
+            ? false
+            : null;
+    if (raw === null) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        "demo_tools_locked phải là giá trị boolean (true hoặc false).",
+        400,
+      );
+    }
+    normalized.push({ key: "demo_tools_locked", value: raw ? "true" : "false" });
   }
 
   if (normalized.length === 0) {

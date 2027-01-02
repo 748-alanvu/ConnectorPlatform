@@ -4,6 +4,11 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AuditActorType,
   AuditLogEntry,
+  DemoCleanupResult,
+  DemoDataPreview,
+  DemoLockUpdateResult,
+  DemoSeedResult,
+  DemoTableCounts,
   EodJobScheduleConfig,
   InventoryJobRun,
   MenuKey,
@@ -20,7 +25,22 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 
-type SysAdminSection = "users" | "menu" | "config" | "audit" | "security";
+type SysAdminSection = "users" | "menu" | "config" | "demo" | "audit" | "security";
+
+const DEMO_TABLE_LABELS: ReadonlyArray<{ key: keyof DemoTableCounts; label: string; table: string }> = [
+  { key: "products", label: "Sản phẩm (SKU)", table: "products" },
+  { key: "storage_locations", label: "Vị trí kho", table: "storage_locations" },
+  { key: "stock_balances", label: "Tồn kho theo vị trí", table: "stock_balances" },
+  { key: "orders", label: "Đơn hàng", table: "orders" },
+  { key: "order_items", label: "Dòng sản phẩm đơn hàng", table: "order_items" },
+  { key: "inventory_documents", label: "Phiếu nhập / xuất kho (GRN/GIN)", table: "inventory_documents" },
+  { key: "inventory_document_items", label: "Dòng chi tiết phiếu kho", table: "inventory_document_items" },
+  { key: "stock_movements", label: "Sổ cái biến động kho", table: "stock_movements" },
+  { key: "disposal_hold_lots", label: "Khu chờ hủy vải lẻ (DISPOSAL_HOLD)", table: "disposal_hold_lots" },
+  { key: "notifications", label: "Thông báo trong ứng dụng", table: "notifications" },
+  { key: "daily_inventory_snapshots", label: "Snapshot tồn cuối ngày", table: "daily_inventory_snapshots" },
+  { key: "refunds", label: "Phiếu hoàn tiền", table: "refunds" },
+];
 
 interface InitialSysAdminActor {
   kind: "SYSADMIN" | "USERS_MANAGE";
@@ -152,6 +172,16 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   });
   const [savingPw, setSavingPw] = useState(false);
 
+  // FR-SYS-DEMO: Demo data management & safe cleanup state (sysadmin only)
+  const isStrictSysAdmin = initialActor.kind === "SYSADMIN";
+  const [demoPreview, setDemoPreview] = useState<DemoDataPreview | null>(null);
+  const [loadingDemoPreview, setLoadingDemoPreview] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [togglingDemoLock, setTogglingDemoLock] = useState(false);
+  const [showCleanupModal, setShowCleanupModal] = useState(false);
+  const [cleanupConfirmCode, setCleanupConfirmCode] = useState("");
+  const [cleaningDemo, setCleaningDemo] = useState(false);
+
   const showNotice = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToast({ text, kind });
     setTimeout(() => {
@@ -272,9 +302,30 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   }, [auditFilter, showNotice, sysFetch]);
 
+  const loadDemoPreview = useCallback(async (): Promise<DemoDataPreview | null> => {
+    if (!isStrictSysAdmin) return null;
+    setLoadingDemoPreview(true);
+    try {
+      const data = await sysFetch<DemoDataPreview>("demo/preview");
+      setDemoPreview(data);
+      return data;
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Không thể tải thống kê dữ liệu Demo.", "err");
+      return null;
+    } finally {
+      setLoadingDemoPreview(false);
+    }
+  }, [isStrictSysAdmin, showNotice, sysFetch]);
+
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (isStrictSysAdmin) {
+      void loadDemoPreview();
+    }
+  }, [isStrictSysAdmin, loadDemoPreview]);
 
   useEffect(() => {
     void loadAuditLogs();
@@ -687,6 +738,99 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   };
 
+  const handleSeedDemoData = async () => {
+    if (!isStrictSysAdmin) return;
+    setSeedingDemo(true);
+    try {
+      const res = await sysFetch<DemoSeedResult>("demo/seed", {
+        method: "POST",
+        body: JSON.stringify({ reason: "Khởi tạo dữ liệu mẫu Demo từ /sysadmin" }),
+      });
+      setDemoPreview(res.current_preview);
+      if (res.total_inserted > 0) {
+        showNotice(
+          `Đã khởi tạo dữ liệu mẫu thành công: +${res.inserted_counts.products} SP, +${res.inserted_counts.orders} đơn hàng, +${res.inserted_counts.inventory_documents} phiếu kho, +${res.inserted_counts.disposal_hold_lots} khu chờ hủy, +${res.inserted_counts.notifications} thông báo (tổng +${res.total_inserted} dòng).`,
+        );
+      } else {
+        showNotice(
+          `Dữ liệu mẫu Demo đã tồn tại đầy đủ (${res.current_preview.total_rows} dòng) — không tạo trùng lặp (idempotent).`,
+        );
+      }
+      await loadAuditLogs();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Khởi tạo dữ liệu mẫu thất bại.", "err");
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
+
+  const handleOpenCleanupModal = async () => {
+    if (!isStrictSysAdmin) return;
+    setCleanupConfirmCode("");
+    setShowCleanupModal(true);
+    await loadDemoPreview();
+  };
+
+  const handleConfirmCleanupDemo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isStrictSysAdmin) return;
+    if (cleanupConfirmCode.trim() !== "XOA-DEMO") {
+      showNotice("Vui lòng nhập chính xác mã xác nhận XOA-DEMO.", "err");
+      return;
+    }
+    setCleaningDemo(true);
+    try {
+      const res = await sysFetch<DemoCleanupResult>("demo/cleanup", {
+        method: "POST",
+        body: JSON.stringify({
+          confirm_code: cleanupConfirmCode.trim(),
+          reason: "Xóa toàn bộ dữ liệu Demo từ /sysadmin (xác nhận XOA-DEMO)",
+        }),
+      });
+      setDemoPreview(res.current_preview);
+      setShowCleanupModal(false);
+      setCleanupConfirmCode("");
+      showNotice(
+        `Đã xóa sạch ${res.total_deleted} dòng dữ liệu Demo (SP: ${res.deleted_counts.products}, Đơn: ${res.deleted_counts.orders}, Phiếu kho: ${res.deleted_counts.inventory_documents}, Thông báo: ${res.deleted_counts.notifications}). Dữ liệu thật được bảo toàn 100%.`,
+      );
+      await loadAuditLogs();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Xóa dữ liệu Demo thất bại.", "err");
+    } finally {
+      setCleaningDemo(false);
+    }
+  };
+
+  const handleToggleDemoLock = async () => {
+    if (!isStrictSysAdmin || !demoPreview) return;
+    const nextLocked = !demoPreview.demo_tools_locked;
+    setTogglingDemoLock(true);
+    try {
+      const res = await sysFetch<DemoLockUpdateResult>("demo/lock", {
+        method: "PATCH",
+        body: JSON.stringify({
+          locked: nextLocked,
+          reason: nextLocked
+            ? "Khóa công cụ dữ liệu Demo sau Go-live từ /sysadmin"
+            : "Mở khóa công cụ dữ liệu Demo từ /sysadmin",
+        }),
+      });
+      setDemoPreview((prev) =>
+        prev ? { ...prev, demo_tools_locked: res.demo_tools_locked } : prev,
+      );
+      showNotice(
+        res.demo_tools_locked
+          ? "Đã khóa công cụ dữ liệu Demo (demo_tools_locked = TRUE). Không thể khởi tạo hoặc xóa Demo cho tới khi mở khóa."
+          : "Đã mở khóa công cụ dữ liệu Demo (demo_tools_locked = FALSE).",
+      );
+      await Promise.all([loadAll(), loadAuditLogs()]);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Cập nhật khóa công cụ Demo thất bại.", "err");
+    } finally {
+      setTogglingDemoLock(false);
+    }
+  };
+
   const handleLogout = async () => {
     await fetch("/api/sysadmin/auth/logout", { method: "POST" });
     window.location.replace("/sysadmin");
@@ -796,6 +940,42 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             >
               <span>Tham số sys_config</span>
             </button>
+
+            {isStrictSysAdmin && (
+              <button
+                type="button"
+                className={`nav-btn ${section === "demo" ? "active" : ""}`}
+                onClick={() => {
+                  setSection("demo");
+                  void loadDemoPreview();
+                }}
+              >
+                <span>Quản lý dữ liệu Demo</span>
+                {demoPreview && (
+                  <span
+                    className="tabular"
+                    style={{
+                      marginLeft: "auto",
+                      background: demoPreview.demo_tools_locked
+                        ? "rgba(255,255,255,0.22)"
+                        : demoPreview.total_rows > 0
+                          ? "#eab308"
+                          : "rgba(255,255,255,0.16)",
+                      color:
+                        !demoPreview.demo_tools_locked && demoPreview.total_rows > 0
+                          ? "#111827"
+                          : "#ffffff",
+                      borderRadius: 999,
+                      padding: "1px 8px",
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                    }}
+                  >
+                    {demoPreview.demo_tools_locked ? "Đã khóa" : demoPreview.total_rows}
+                  </span>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -2168,6 +2348,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       <option value="inbound">inbound</option>
                       <option value="outbound">outbound</option>
                       <option value="inventory_documents">inventory_documents</option>
+                      <option value="demo_data">demo_data</option>
                     </select>
                     <button type="button" className="btn-secondary" onClick={() => void loadAuditLogs()}>
                       Lọc nhật ký
@@ -2340,6 +2521,227 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           )}
 
+          {/* SECTION 3.5: FR-SYS-DEMO — DEMO DATA MANAGEMENT & SAFE CLEANUP (SYSADMIN ONLY) */}
+          {section === "demo" && isStrictSysAdmin && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <section
+                style={{
+                  background: "#fff",
+                  border: "1px solid var(--border)",
+                  borderRadius: 12,
+                  padding: 18,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 14,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    gap: 12,
+                  }}
+                >
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 16, color: "var(--navy)" }}>
+                      Quản lý dữ liệu Demo &amp; Dọn sạch an toàn (<code>FR-SYS-DEMO</code>)
+                    </h2>
+                    <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+                      Mọi bản ghi Demo đều là dòng DB thật có cờ <code>is_demo = TRUE</code> và tiền tố <code>DEMO-</code> để chạy đúng 100% trigger, <code>FLOOR_METER</code>, tự động sinh phiếu xuất <code>DRAFT</code>, RBAC/RLS và Audit Log. Lệnh xóa chỉ thực thi <code>WHERE tenant_id = $1 AND is_demo = TRUE</code> theo thứ tự khóa ngoại, tuyệt đối không ảnh hưởng dữ liệu thật.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={loadingDemoPreview}
+                    onClick={() => void loadDemoPreview()}
+                  >
+                    {loadingDemoPreview ? "Đang tải..." : "Làm mới số liệu"}
+                  </button>
+                </div>
+
+                {/* Lock Status Banner (demo_tools_locked) */}
+                <div
+                  style={{
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    border: `1px solid ${demoPreview?.demo_tools_locked ? "#fca5a5" : "#bbf7d0"}`,
+                    background: demoPreview?.demo_tools_locked ? "#fef2f2" : "#f0fdf4",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ fontSize: 13 }}>
+                    <div style={{ fontWeight: 700, color: demoPreview?.demo_tools_locked ? "#991b1b" : "#166534" }}>
+                      Trạng thái khóa Go-live (<code>sys_config.demo_tools_locked</code>):{" "}
+                      {demoPreview?.demo_tools_locked ? "ĐÃ KHÓA (TRUE)" : "ĐANG MỞ (FALSE)"}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                      {demoPreview?.demo_tools_locked
+                        ? "Cả hai chức năng Khởi tạo & Xóa dữ liệu Demo đều bị chặn (HTTP 409 Conflict) để bảo vệ môi trường vận hành chính thức."
+                        : "Sau khi nghiệm thu và bàn giao Go-live, hãy bật khóa để vô hiệu hóa thao tác khởi tạo/xóa Demo."}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={demoPreview?.demo_tools_locked ? "btn-secondary" : "btn-primary"}
+                    disabled={togglingDemoLock || !demoPreview}
+                    onClick={() => void handleToggleDemoLock()}
+                  >
+                    {togglingDemoLock
+                      ? "Đang cập nhật..."
+                      : demoPreview?.demo_tools_locked
+                        ? "Mở khóa công cụ Demo"
+                        : "Khóa công cụ Demo (Go-live)"}
+                  </button>
+                </div>
+
+                {/* Primary Seed & Safe Cleanup Action Controls */}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={seedingDemo || Boolean(demoPreview?.demo_tools_locked)}
+                    onClick={() => void handleSeedDemoData()}
+                  >
+                    {seedingDemo ? "Đang khởi tạo dữ liệu mẫu..." : "Khởi tạo dữ liệu mẫu"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      cleaningDemo ||
+                      Boolean(demoPreview?.demo_tools_locked) ||
+                      (demoPreview?.total_rows ?? 0) === 0
+                    }
+                    onClick={() => void handleOpenCleanupModal()}
+                    style={{
+                      padding: "8px 14px",
+                      borderRadius: 8,
+                      border: "1px solid #dc2626",
+                      background:
+                        Boolean(demoPreview?.demo_tools_locked) || (demoPreview?.total_rows ?? 0) === 0
+                          ? "#f3f4f6"
+                          : "#dc2626",
+                      color:
+                        Boolean(demoPreview?.demo_tools_locked) || (demoPreview?.total_rows ?? 0) === 0
+                          ? "#9ca3af"
+                          : "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 13,
+                      cursor:
+                        Boolean(demoPreview?.demo_tools_locked) || (demoPreview?.total_rows ?? 0) === 0
+                          ? "not-allowed"
+                          : "pointer",
+                    }}
+                  >
+                    Xóa toàn bộ dữ liệu Demo
+                  </button>
+
+                  <span className="tabular" style={{ fontSize: 12.5, color: "var(--muted)", marginLeft: "auto" }}>
+                    Tổng bản ghi Demo hiện có:{" "}
+                    <strong style={{ color: "var(--navy)" }}>{demoPreview?.total_rows ?? 0}</strong> dòng
+                  </span>
+                </div>
+
+                {/* 5 Representative Demo Scenarios Summary */}
+                <div
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid var(--border)",
+                    borderRadius: 10,
+                    padding: "12px 14px",
+                    fontSize: 12.5,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: "var(--navy)", marginBottom: 6 }}>
+                    5 kịch bản nghiệp vụ được khởi tạo idempotent (tiền tố <code>DEMO-</code>):
+                  </div>
+                  <ol style={{ margin: 0, paddingLeft: 18, color: "#334155" }}>
+                    <li>
+                      <strong>5 sản phẩm:</strong> 4 mã vải <code>FABRIC</code> (<code>DEMO-BA01-1</code>, <code>DEMO-BA02-12</code>, <code>DEMO-BA03-2</code>, <code>DEMO-BA04-5</code> — khổ 280/320cm, bật xuất hủy vải lẻ) + 1 phụ kiện <code>DEMO-PK01</code> (<code>ACCESSORY</code>, tắt xuất hủy vải lẻ).
+                    </li>
+                    <li>
+                      <strong>Nhập kho (GRN):</strong> <code>DEMO-PN001</code> (<code>CONFIRMED</code> tạo tồn đầu kỳ) + <code>DEMO-PN002</code> (<code>DRAFT</code> sửa/xóa/xác nhận).
+                    </li>
+                    <li>
+                      <strong>Đơn hàng mới (<code>DRAFT</code>):</strong> <code>DEMO-DH001</code> — sẵn sàng bấm <strong>Xác nhận đơn</strong> để kiểm tra <code>FLOOR_METER</code> và tự sinh phiếu xuất bán <code>DRAFT</code>.
+                    </li>
+                    <li>
+                      <strong>Đơn đã xác nhận + Phiếu xuất liên kết:</strong> <code>DEMO-DH002</code> (<code>CONFIRMED</code>) + <code>DEMO-PX001</code> (<code>DRAFT</code>) — sẵn sàng để Thủ kho xác nhận xuất kho (<code>DISPATCHED</code>).
+                    </li>
+                    <li>
+                      <strong>Đơn đã xuất + Khu chờ hủy &amp; Thông báo:</strong> <code>DEMO-DH003</code> (<code>DISPATCHED</code>) + <code>DEMO-PX002</code> + mẫu khúc vải lẻ <code>DEMO-HUY001</code> (<code>0.65m</code>) tại <code>/disposal</code> cùng 4 thông báo mẫu tại <code>/notifications</code>.
+                    </li>
+                  </ol>
+                </div>
+
+                {/* Live Demo Counts Table */}
+                <div style={{ overflowX: "auto" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr style={{ background: "var(--table-head-bg)", color: "var(--navy)", textAlign: "left" }}>
+                        <th style={{ padding: "10px 12px" }}>Nhóm dữ liệu</th>
+                        <th style={{ padding: "10px 12px" }}>Bảng CSDL</th>
+                        <th style={{ padding: "10px 12px", textAlign: "right" }}>
+                          Số dòng Demo (<code>is_demo = TRUE</code>)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {DEMO_TABLE_LABELS.map((row, idx) => {
+                        const count = demoPreview?.counts[row.key] ?? 0;
+                        return (
+                          <tr
+                            key={row.key}
+                            style={{
+                              borderTop: "1px solid var(--border)",
+                              background: idx % 2 === 1 ? "var(--zebra-bg)" : "#fff",
+                            }}
+                          >
+                            <td style={{ padding: "9px 12px", fontWeight: 600, fontSize: 13 }}>{row.label}</td>
+                            <td style={{ padding: "9px 12px", fontSize: 12.5 }}>
+                              <code>{row.table}</code>
+                            </td>
+                            <td
+                              className="tabular"
+                              style={{
+                                padding: "9px 12px",
+                                textAlign: "right",
+                                fontWeight: 700,
+                                color: count > 0 ? "#b45309" : "var(--muted)",
+                              }}
+                            >
+                              {count}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      <tr style={{ borderTop: "2px solid var(--border-strong)", background: "#eef2f7" }}>
+                        <td colSpan={2} style={{ padding: "10px 12px", fontWeight: 800, color: "var(--navy)" }}>
+                          TỔNG CỘNG BẢN GHI DEMO
+                        </td>
+                        <td
+                          className="tabular"
+                          style={{ padding: "10px 12px", textAlign: "right", fontWeight: 800, color: "var(--navy)" }}
+                        >
+                          {demoPreview?.total_rows ?? 0}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          )}
+
           {/* SECTION 4: CHANGE SYSADMIN PASSWORD */}
           {section === "security" && (
             <section
@@ -2414,6 +2816,141 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
         </main>
       </div>
+
+      {/* 2-Step Confirmation Modal for Safe Demo Cleanup (XOA-DEMO) */}
+      {showCleanupModal && isStrictSysAdmin && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cleanup-demo-modal-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+            zIndex: 1000,
+          }}
+        >
+          <div
+            style={{
+              background: "#fff",
+              borderRadius: 14,
+              border: "1px solid #fecaca",
+              maxWidth: 540,
+              width: "100%",
+              padding: 20,
+              boxShadow: "0 20px 45px rgba(15, 23, 42, 0.25)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
+            }}
+          >
+            <div>
+              <h3 id="cleanup-demo-modal-title" style={{ margin: 0, fontSize: 16, color: "#991b1b" }}>
+                Xác nhận xóa toàn bộ dữ liệu Demo
+              </h3>
+              <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+                Hệ thống sẽ chỉ xóa các dòng có <code>is_demo = TRUE</code> thuộc tenant hiện tại theo đúng thứ tự khóa ngoại (con → cha) và ghi nhật ký <code>inventory_audit_logs</code>. Toàn bộ dữ liệu thật (<code>is_demo = FALSE</code>) được giữ nguyên 100%.
+              </p>
+            </div>
+
+            <div
+              style={{
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                borderRadius: 10,
+                padding: 12,
+                maxHeight: 210,
+                overflowY: "auto",
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "#991b1b", marginBottom: 6 }}>
+                Số bản ghi sẽ bị xóa ({demoPreview?.total_rows ?? 0} dòng):
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr auto",
+                  gap: "4px 12px",
+                  fontSize: 12.5,
+                }}
+              >
+                {DEMO_TABLE_LABELS.filter((row) => (demoPreview?.counts[row.key] ?? 0) > 0).map((row) => (
+                  <React.Fragment key={row.key}>
+                    <span>
+                      {row.label} (<code>{row.table}</code>)
+                    </span>
+                    <strong className="tabular" style={{ color: "#991b1b" }}>
+                      {demoPreview?.counts[row.key] ?? 0}
+                    </strong>
+                  </React.Fragment>
+                ))}
+                {(demoPreview?.total_rows ?? 0) === 0 && (
+                  <span style={{ color: "var(--muted)" }}>Không có bản ghi Demo nào để xóa.</span>
+                )}
+              </div>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmCleanupDemo(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                <span>
+                  Nhập chính xác mã xác nhận <code style={{ color: "#991b1b", fontWeight: 800 }}>XOA-DEMO</code> để tiếp tục:
+                </span>
+                <input
+                  type="text"
+                  autoFocus
+                  value={cleanupConfirmCode}
+                  onChange={(e) => setCleanupConfirmCode(e.target.value)}
+                  placeholder="XOA-DEMO"
+                  style={{
+                    padding: "9px 11px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border-strong)",
+                    fontFamily: "monospace",
+                    fontWeight: 700,
+                  }}
+                />
+              </label>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={cleaningDemo}
+                  onClick={() => {
+                    setShowCleanupModal(false);
+                    setCleanupConfirmCode("");
+                  }}
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={cleaningDemo || cleanupConfirmCode.trim() !== "XOA-DEMO"}
+                  style={{
+                    padding: "8px 14px",
+                    borderRadius: 8,
+                    border: "1px solid #dc2626",
+                    background:
+                      cleaningDemo || cleanupConfirmCode.trim() !== "XOA-DEMO" ? "#f3f4f6" : "#dc2626",
+                    color:
+                      cleaningDemo || cleanupConfirmCode.trim() !== "XOA-DEMO" ? "#9ca3af" : "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 13,
+                    cursor:
+                      cleaningDemo || cleanupConfirmCode.trim() !== "XOA-DEMO" ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {cleaningDemo ? "Đang xóa dữ liệu Demo..." : "Xác nhận xóa Demo"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

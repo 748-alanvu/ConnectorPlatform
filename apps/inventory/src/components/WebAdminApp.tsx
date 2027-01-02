@@ -105,6 +105,15 @@ function fmtMoney(v: number | undefined | null, lang: Lang): string {
   return v.toLocaleString(lang === "vi" ? "vi-VN" : "en-US") + (lang === "vi" ? " đ" : " VND");
 }
 
+function getVietnamCurrentMonthRange(): { from: string; to: string } {
+  const vnMs = Date.now() + 7 * 60 * 60 * 1000;
+  const todayIso = new Date(vnMs).toISOString().slice(0, 10);
+  return {
+    from: `${todayIso.slice(0, 7)}-01`,
+    to: todayIso,
+  };
+}
+
 function isWithinOneMonthClient(docDateIso: string): boolean {
   const vnMs = Date.now() + 7 * 60 * 60 * 1000;
   const todayIso = new Date(vnMs).toISOString().slice(0, 10);
@@ -288,7 +297,10 @@ export function WebAdminApp({
   } | null>(null);
 
   // Filters
-  const [nxtFilter, setNxtFilter] = useState({ skuQ: "", orderQ: "", from: "2026-12-01", to: "2026-12-31" });
+  const [nxtFilter, setNxtFilter] = useState(() => {
+    const range = getVietnamCurrentMonthRange();
+    return { skuQ: "", orderQ: "", from: range.from, to: range.to };
+  });
   const [availFilter, setAvailFilter] = useState<{
     q: string;
     item_type: string;
