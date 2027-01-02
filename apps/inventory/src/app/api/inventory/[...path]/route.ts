@@ -73,17 +73,20 @@ export async function GET(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "nxt" && id === "export.csv") {
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
       const csv = await service.exportNxtCsv(actor, {
         sku_q: sp.get("sku_q") ?? undefined,
         order_q: sp.get("order_q") ?? undefined,
         from: sp.get("from") ?? undefined,
         to: sp.get("to") ?? undefined,
+        format,
       });
       return new NextResponse(csv, {
         status: 200,
         headers: {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": 'attachment; filename="nhap_xuat_ton_binh_an.csv"',
+          "cache-control": "no-store",
         },
       });
     }
@@ -107,17 +110,20 @@ export async function GET(req: NextRequest, context: RouteContext) {
         rawStatus === "RESERVED"
           ? rawStatus
           : "ALL";
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
       const csv = await service.exportAvailableStockCsv(actor, {
         q: sp.get("q") ?? undefined,
         item_type: sp.get("item_type") ?? undefined,
         location_code: sp.get("location_code") ?? undefined,
         stock_status: stockStatus,
+        format,
       });
       return new NextResponse(csv, {
         status: 200,
         headers: {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": 'attachment; filename="ton_kha_dung_kho_xuong_binh_an.csv"',
+          "cache-control": "no-store",
         },
       });
     }
@@ -159,15 +165,18 @@ export async function GET(req: NextRequest, context: RouteContext) {
     }
 
     if (resource === "products" && id === "export.csv") {
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
       const csv = await service.exportProductsCsv(actor, {
         q: sp.get("q") ?? undefined,
         item_type: sp.get("item_type") ?? undefined,
+        format,
       });
       return new NextResponse(csv, {
         status: 200,
         headers: {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": 'attachment; filename="ton_kho_kho_xuong_binh_an.csv"',
+          "cache-control": "no-store",
         },
       });
     }
@@ -197,6 +206,27 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data: await service.listSuppliers(actor) });
     }
 
+    if (resource === "orders" && id === "export.csv") {
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
+      const csv = await service.exportOrdersCsv(actor, {
+        q: sp.get("q") ?? undefined,
+        order_status: sp.get("order_status") ?? undefined,
+        fulfillment_status: sp.get("fulfillment_status") ?? undefined,
+        payment_status: sp.get("payment_status") ?? undefined,
+        from: sp.get("from") ?? undefined,
+        to: sp.get("to") ?? undefined,
+        format,
+      });
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="don_hang_kho_xuong_binh_an.csv"',
+          "cache-control": "no-store",
+        },
+      });
+    }
+
     if (resource === "orders") {
       if (id && sub === "provisional-slip") {
         return NextResponse.json({ data: await service.getProvisionalSlip(actor, id) });
@@ -219,6 +249,25 @@ export async function GET(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ data });
     }
 
+    if (resource === "inbound" && id === "export.csv") {
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
+      const csv = await service.exportInboundCsv(actor, {
+        q: sp.get("q") ?? undefined,
+        status: sp.get("status") ?? undefined,
+        from: sp.get("from") ?? undefined,
+        to: sp.get("to") ?? undefined,
+        format,
+      });
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="phieu_nhap_kho_xuong_binh_an.csv"',
+          "cache-control": "no-store",
+        },
+      });
+    }
+
     if (resource === "inbound") {
       if (id) {
         return NextResponse.json({ data: await service.getInboundReceiptById(actor, id) });
@@ -235,6 +284,26 @@ export async function GET(req: NextRequest, context: RouteContext) {
         include_items: sp.get("include_items") === "true",
       });
       return NextResponse.json({ data });
+    }
+
+    if (resource === "outbound" && id === "export.csv") {
+      const format = sp.get("format")?.toLowerCase() === "xlsx" ? "xlsx" : "csv";
+      const csv = await service.exportOutboundCsv(actor, {
+        q: sp.get("q") ?? undefined,
+        reason: sp.get("reason") ?? undefined,
+        status: sp.get("status") ?? undefined,
+        from: sp.get("from") ?? undefined,
+        to: sp.get("to") ?? undefined,
+        format,
+      });
+      return new NextResponse(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="phieu_xuat_kho_xuong_binh_an.csv"',
+          "cache-control": "no-store",
+        },
+      });
     }
 
     if (resource === "outbound") {

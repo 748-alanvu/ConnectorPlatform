@@ -36,6 +36,12 @@ import type {
 import type { SlipPreviewState } from "./sections/SlipPreviewModal";
 import type { RbacMetadataPayload } from "./sections/UsersRbacSection";
 import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
+import {
+  CLIENT_CACHE_WIPE_STORAGE_KEY,
+  buildClientCacheKey,
+  inventoryListCache,
+  type ClientCacheScope,
+} from "@/lib/client-list-cache";
 
 function SectionSkeleton({ label }: { label: string }) {
   return <TableSkeleton title={label} columns={8} rows={6} showHeader showToolbar={false} />;
@@ -272,9 +278,13 @@ export function WebAdminApp({
   const [unreadNotiCount, setUnreadNotiCount] = useState(0);
   const [notiUnreadOnly, setNotiUnreadOnly] = useState(false);
 
-  // Selected detail views
+  // Selected detail views (always hydrated fresh from DB, bypassing client list cache)
   const [selectedOrderNo, setSelectedOrderNo] = useState<string | null>(null);
+  const [freshOrderDetail, setFreshOrderDetail] = useState<OrderRecord | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [freshProductDetail, setFreshProductDetail] = useState<ProductMasterDto | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
   const [usersTab, setUsersTab] = useState<"list" | "matrix">("list");
 
   // FR-ORD-GIN: Order confirmation shortage override, clone review, and draft editing state
@@ -453,6 +463,7 @@ export function WebAdminApp({
   }, [hasInitialSsrAuth, loadAuthSession]);
 
   const handleLogout = useCallback(async () => {
+    inventoryListCache.clearAll(true);
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } finally {
@@ -462,8 +473,29 @@ export function WebAdminApp({
 
   const isPreviewHeadersEnabled = !authUser || previewMode;
 
+  const cacheScope = useMemo<ClientCacheScope>(
+    () => ({
+      tenantId: "binh-an-tenant",
+      warehouseId: authUser?.default_warehouse_id ?? "default-wh",
+      userId: `${authUser?.id ?? "guest"}:${role}`,
+    }),
+    [authUser?.default_warehouse_id, authUser?.id, role],
+  );
+
+  // Sync full cache wipe across tabs (e.g., on Demo seed/cleanup or Logout)
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === CLIENT_CACHE_WIPE_STORAGE_KEY) {
+        inventoryListCache.clearAll(false);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   const apiFetch = useCallback(
     async <T,>(url: string, init?: RequestInit): Promise<T> => {
+      const method = (init?.method ?? "GET").toUpperCase();
       const headers: Record<string, string> = {
         "content-type": "application/json",
         "x-inventory-role": role,
@@ -482,14 +514,19 @@ export function WebAdminApp({
       const json = (await res.json()) as { data?: T; error?: { code: string; message: string } };
       if (!res.ok) {
         if (
+          res.status === 401 ||
           json.error?.code === "SESSION_REVOKED" ||
           json.error?.code === "ACCOUNT_PENDING_APPROVAL" ||
           json.error?.code === "ACCOUNT_LOCKED" ||
           json.error?.code === "ACCOUNT_REJECTED"
         ) {
+          inventoryListCache.clearAll(true);
           void loadAuthSession();
         }
         throw new Error(json.error?.message || `HTTP ${res.status}`);
+      }
+      if (method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE") {
+        inventoryListCache.invalidateForApiPath(url);
       }
       return json.data as T;
     },
@@ -561,13 +598,20 @@ export function WebAdminApp({
     [fetchingTabs, loadedTabs],
   );
 
-  // Per-tab isolated loaders (eliminates 14-request mount burst & cross-tab filter re-fetches)
-  const loadNxt = useCallback(async () => {
+  // Per-tab isolated SWR loaders (instant cached tab switches + background revalidation when stale)
+  const loadNxt = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("nxt.view_qty")) {
       setNxtRows([]);
       endTabFetch("nxt");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "nxt", nxtFilter);
+    const cached = inventoryListCache.get<NxtRow[]>(cacheKey);
+    if (cached) {
+      setNxtRows(cached.data);
+      setLoadedTabs((prev) => (prev.nxt ? prev : { ...prev, nxt: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("nxt");
     try {
@@ -576,20 +620,33 @@ export function WebAdminApp({
       if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
       if (nxtFilter.from) qs.set("from", nxtFilter.from);
       if (nxtFilter.to) qs.set("to", nxtFilter.to);
-      setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
+      const fresh = await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`);
+      setNxtRows(fresh);
+      inventoryListCache.set(cacheKey, fresh, "nxt");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải báo cáo NXT");
     } finally {
       endTabFetch("nxt");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, nxtFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, nxtFilter, perms, permsLoaded, showToast]);
 
-  const loadProducts = useCallback(async () => {
+  const loadProducts = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("products.view")) {
       setProducts([]);
       endTabFetch("products");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "products", {
+      q: productFilter.q,
+      itemType: productFilter.itemType,
+      include_archived: true,
+    });
+    const cached = inventoryListCache.get<ProductMasterDto[]>(cacheKey);
+    if (cached) {
+      setProducts(cached.data);
+      setLoadedTabs((prev) => (prev.products ? prev : { ...prev, products: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("products");
     try {
@@ -597,20 +654,29 @@ export function WebAdminApp({
       qs.set("include_archived", "true");
       if (productFilter.q) qs.set("q", productFilter.q);
       if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
-      setProducts(await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`));
+      const fresh = await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`);
+      setProducts(fresh);
+      inventoryListCache.set(cacheKey, fresh, "products");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh mục sản phẩm");
     } finally {
       endTabFetch("products");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, productFilter, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, perms, permsLoaded, productFilter, showToast]);
 
-  const loadOrders = useCallback(async () => {
+  const loadOrders = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("orders.view")) {
       setOrders([]);
       endTabFetch("orders");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "orders", orderFilter);
+    const cached = inventoryListCache.get<OrderRecord[]>(cacheKey);
+    if (cached) {
+      setOrders(cached.data);
+      setLoadedTabs((prev) => (prev.orders ? prev : { ...prev, orders: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("orders");
     try {
@@ -621,20 +687,29 @@ export function WebAdminApp({
       if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
       if (orderFilter.from) qs.set("from", orderFilter.from);
       if (orderFilter.to) qs.set("to", orderFilter.to);
-      setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
+      const fresh = await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`);
+      setOrders(fresh);
+      inventoryListCache.set(cacheKey, fresh, "orders");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách đơn hàng");
     } finally {
       endTabFetch("orders");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, orderFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, orderFilter, perms, permsLoaded, showToast]);
 
-  const loadInbound = useCallback(async () => {
+  const loadInbound = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("inbound.view")) {
       setInboundList([]);
       endTabFetch("inbound");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "inbound", inboundFilter);
+    const cached = inventoryListCache.get<InventoryDocumentRecord[]>(cacheKey);
+    if (cached) {
+      setInboundList(cached.data);
+      setLoadedTabs((prev) => (prev.inbound ? prev : { ...prev, inbound: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("inbound");
     try {
@@ -643,20 +718,29 @@ export function WebAdminApp({
       if (inboundFilter.status) qs.set("status", inboundFilter.status);
       if (inboundFilter.from) qs.set("from", inboundFilter.from);
       if (inboundFilter.to) qs.set("to", inboundFilter.to);
-      setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
+      const fresh = await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`);
+      setInboundList(fresh);
+      inventoryListCache.set(cacheKey, fresh, "inbound");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải phiếu nhập kho");
     } finally {
       endTabFetch("inbound");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, inboundFilter, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, inboundFilter, isActorReady, perms, permsLoaded, showToast]);
 
-  const loadOutbound = useCallback(async () => {
+  const loadOutbound = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("outbound.view")) {
       setOutboundList([]);
       endTabFetch("outbound");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "outbound", outboundFilter);
+    const cached = inventoryListCache.get<InventoryDocumentRecord[]>(cacheKey);
+    if (cached) {
+      setOutboundList(cached.data);
+      setLoadedTabs((prev) => (prev.outbound ? prev : { ...prev, outbound: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("outbound");
     try {
@@ -666,21 +750,34 @@ export function WebAdminApp({
       if (outboundFilter.status) qs.set("status", outboundFilter.status);
       if (outboundFilter.from) qs.set("from", outboundFilter.from);
       if (outboundFilter.to) qs.set("to", outboundFilter.to);
-      setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
+      const fresh = await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`);
+      setOutboundList(fresh);
+      inventoryListCache.set(cacheKey, fresh, "outbound");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải phiếu xuất kho");
     } finally {
       endTabFetch("outbound");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, outboundFilter, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, outboundFilter, perms, permsLoaded, showToast]);
 
-  const loadDisposal = useCallback(async () => {
+  const loadDisposal = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("outbound.view") && !perms.has("products.view")) {
       setOddLotOverview(null);
       setDisposalHoldReport(null);
       endTabFetch("disposal");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "disposal", holdFilter);
+    const cached = inventoryListCache.get<{
+      oddLots: OddLotDisposalOverview;
+      holds: DisposalHoldReport;
+    }>(cacheKey);
+    if (cached) {
+      setOddLotOverview(cached.data.oddLots);
+      setDisposalHoldReport(cached.data.holds);
+      setLoadedTabs((prev) => (prev.disposal ? prev : { ...prev, disposal: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("disposal");
     const hqs = new URLSearchParams();
@@ -694,15 +791,29 @@ export function WebAdminApp({
       ]);
       setOddLotOverview(oddLots);
       setDisposalHoldReport(holds);
+      inventoryListCache.set(cacheKey, { oddLots, holds }, "disposal");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu khu chờ hủy");
     } finally {
       endTabFetch("disposal");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, holdFilter, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, holdFilter, isActorReady, perms, permsLoaded, showToast]);
 
-  const loadEod = useCallback(async () => {
+  const loadEod = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
+    const cacheKey = buildClientCacheKey(cacheScope, "eod", {});
+    const cached = inventoryListCache.get<{
+      snaps: DailyInventorySnapshot[];
+      jobs: InventoryJobRun[];
+      retros: RetroactiveApprovalRequest[];
+    }>(cacheKey);
+    if (cached) {
+      setDailySnapshots(cached.data.snaps);
+      setJobRuns(cached.data.jobs);
+      setRetroRequests(cached.data.retros);
+      setLoadedTabs((prev) => (prev.eod ? prev : { ...prev, eod: true }));
+      if (!cached.isStale && !opts?.force) return;
+    }
     beginTabFetch("eod");
     try {
       const [snaps, jobs, retros] = await Promise.all([
@@ -717,43 +828,62 @@ export function WebAdminApp({
       setDailySnapshots(snaps);
       setJobRuns(jobs);
       setRetroRequests(retros);
+      inventoryListCache.set(cacheKey, { snaps, jobs, retros }, "eod");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu chốt sổ & hồi tố");
     } finally {
       endTabFetch("eod");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
 
-  const loadUsersRbac = useCallback(async () => {
+  const loadUsersRbac = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("users.manage")) {
       setRbacMeta(null);
       endTabFetch("users");
       return;
     }
+    const cacheKey = buildClientCacheKey(cacheScope, "users", {});
+    const cached = inventoryListCache.get<RbacMetadataPayload>(cacheKey);
+    if (cached) {
+      setRbacMeta(cached.data);
+      setLoadedTabs((prev) => (prev.users ? prev : { ...prev, users: true }));
+      if (!cached.isStale && !opts?.force) return;
+    }
     beginTabFetch("users");
     try {
-      setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
+      const fresh = await apiFetch<RbacMetadataPayload>("/api/inventory/users");
+      setRbacMeta(fresh);
+      inventoryListCache.set(cacheKey, fresh, "users");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tài khoản");
     } finally {
       endTabFetch("users");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, perms, permsLoaded, showToast]);
 
-  const loadNotifications = useCallback(async () => {
+  const loadNotifications = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
+    const cacheKey = buildClientCacheKey(cacheScope, "notifications", { limit: 100 });
+    const cached = inventoryListCache.get<NotificationListPayload>(cacheKey);
+    if (cached) {
+      setNotificationsList(cached.data.items ?? []);
+      setUnreadNotiCount(Number(cached.data.unread_count ?? 0));
+      setLoadedTabs((prev) => (prev.notifications ? prev : { ...prev, notifications: true }));
+      if (!cached.isStale && !opts?.force) return;
+    }
     beginTabFetch("notifications");
     try {
       const data = await apiFetch<NotificationListPayload>("/api/inventory/notifications?limit=100");
       setNotificationsList(data.items ?? []);
       setUnreadNotiCount(Number(data.unread_count ?? 0));
+      inventoryListCache.set(cacheKey, data, "notifications");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải thông báo");
     } finally {
       endTabFetch("notifications");
     }
-  }, [apiFetch, beginTabFetch, endTabFetch, isActorReady, permsLoaded, showToast]);
+  }, [apiFetch, beginTabFetch, cacheScope, endTabFetch, isActorReady, permsLoaded, showToast]);
 
   // Trigger ONLY the active tab's loader when section or its own filters change
   useEffect(() => {
@@ -803,13 +933,27 @@ export function WebAdminApp({
     }
   }, [loadProducts, perms, products.length, selectedOrderNo, showInboundModal, showOrderModal, showOutboundModal]);
 
-  // FR-AVAIL: Server-side paginated Available Stock query (no N+1)
-  const loadAvailableStock = useCallback(async () => {
+  // FR-AVAIL: Server-side paginated Available Stock query with SWR list cache (no N+1)
+  const loadAvailableStock = useCallback(async (opts?: { force?: boolean }) => {
     if (!isActorReady || !permsLoaded) return;
     if (!perms.has("products.view") && !perms.has("nxt.view_qty")) {
       setAvailableStockPage(null);
       endTabFetch("available_stock");
       return;
+    }
+    const cacheKey = buildClientCacheKey(cacheScope, "available-stock", {
+      q: debouncedAvailQ.trim(),
+      item_type: availFilter.item_type,
+      location_code: availFilter.location_code,
+      stock_status: availFilter.stock_status,
+      page: availFilter.page,
+      page_size: availFilter.page_size,
+    });
+    const cached = inventoryListCache.get<AvailableStockPage>(cacheKey);
+    if (cached) {
+      setAvailableStockPage(cached.data);
+      setLoadedTabs((prev) => (prev.available_stock ? prev : { ...prev, available_stock: true }));
+      if (!cached.isStale && !opts?.force) return;
     }
     setAvailableStockLoading(true);
     beginTabFetch("available_stock");
@@ -825,6 +969,7 @@ export function WebAdminApp({
       qs.set("page_size", String(availFilter.page_size));
       const data = await apiFetch<AvailableStockPage>(`/api/inventory/available-stock?${qs.toString()}`);
       setAvailableStockPage(data);
+      inventoryListCache.set(cacheKey, data, "available-stock");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tồn khả dụng.");
     } finally {
@@ -839,6 +984,7 @@ export function WebAdminApp({
     availFilter.page_size,
     availFilter.stock_status,
     beginTabFetch,
+    cacheScope,
     debouncedAvailQ,
     endTabFetch,
     isActorReady,
@@ -853,20 +999,53 @@ export function WebAdminApp({
     }
   }, [loadAvailableStock, section]);
 
-  // Mutation refresh: refreshes ONLY the active tab (+ unread badge & products if loaded)
+  // SWR window focus revalidation: revalidate active tab in background ONLY if stale (no blank flash)
+  useEffect(() => {
+    const onFocus = () => {
+      if (!isActorReady || !permsLoaded) return;
+      if (section === "nxt") void loadNxt();
+      else if (section === "available_stock") void loadAvailableStock();
+      else if (section === "products") void loadProducts();
+      else if (section === "orders") void loadOrders();
+      else if (section === "inbound") void loadInbound();
+      else if (section === "outbound") void loadOutbound();
+      else if (section === "disposal") void loadDisposal();
+      else if (section === "eod") void loadEod();
+      else if (section === "users") void loadUsersRbac();
+      else if (section === "notifications") void loadNotifications();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [
+    isActorReady,
+    loadAvailableStock,
+    loadDisposal,
+    loadEod,
+    loadInbound,
+    loadNotifications,
+    loadNxt,
+    loadOrders,
+    loadOutbound,
+    loadProducts,
+    loadUsersRbac,
+    permsLoaded,
+    section,
+  ]);
+
+  // Mutation refresh: forces fresh DB fetch for active tab while keeping existing rows visible
   const refreshData = useCallback(async () => {
     if (!isActorReady || !permsLoaded) return;
     const tasks: Array<Promise<void>> = [];
-    if (section === "nxt") tasks.push(loadNxt());
-    else if (section === "available_stock") tasks.push(loadAvailableStock());
-    else if (section === "products") tasks.push(loadProducts());
-    else if (section === "orders") tasks.push(loadOrders());
-    else if (section === "inbound") tasks.push(loadInbound());
-    else if (section === "outbound") tasks.push(loadOutbound());
-    else if (section === "disposal") tasks.push(loadDisposal());
-    else if (section === "eod") tasks.push(loadEod());
-    else if (section === "users") tasks.push(loadUsersRbac());
-    else if (section === "notifications") tasks.push(loadNotifications());
+    if (section === "nxt") tasks.push(loadNxt({ force: true }));
+    else if (section === "available_stock") tasks.push(loadAvailableStock({ force: true }));
+    else if (section === "products") tasks.push(loadProducts({ force: true }));
+    else if (section === "orders") tasks.push(loadOrders({ force: true }));
+    else if (section === "inbound") tasks.push(loadInbound({ force: true }));
+    else if (section === "outbound") tasks.push(loadOutbound({ force: true }));
+    else if (section === "disposal") tasks.push(loadDisposal({ force: true }));
+    else if (section === "eod") tasks.push(loadEod({ force: true }));
+    else if (section === "users") tasks.push(loadUsersRbac({ force: true }));
+    else if (section === "notifications") tasks.push(loadNotifications({ force: true }));
 
     if (section !== "notifications") {
       tasks.push(loadUnreadCount());
@@ -876,7 +1055,10 @@ export function WebAdminApp({
       products.length > 0 &&
       (section === "orders" || section === "inbound" || section === "outbound" || section === "disposal")
     ) {
-      tasks.push(loadProducts());
+      tasks.push(loadProducts({ force: true }));
+    }
+    if (selectedOrderNo || selectedProductId) {
+      setDetailRefreshTick((t) => t + 1);
     }
     await Promise.all(tasks);
   }, [
@@ -895,6 +1077,8 @@ export function WebAdminApp({
     permsLoaded,
     products.length,
     section,
+    selectedOrderNo,
+    selectedProductId,
   ]);
 
   // FR-SYS-MENU: Intersect tenant menu visibility config with actor RBAC permissions
@@ -941,14 +1125,156 @@ export function WebAdminApp({
     );
   }, [debouncedOrderSku, products]);
 
+  // Always-Fresh Detail fetches: bypass client list cache whenever opening Order or Product Detail
+  useEffect(() => {
+    if (!selectedOrderNo) {
+      setFreshOrderDetail(null);
+      return;
+    }
+    if (!isActorReady || !permsLoaded || !perms.has("orders.view")) return;
+    let cancelled = false;
+    setLoadingDetail(true);
+    void (async () => {
+      try {
+        const fresh = await apiFetch<OrderRecord>(
+          `/api/inventory/orders/${encodeURIComponent(selectedOrderNo)}`,
+        );
+        if (!cancelled) {
+          setFreshOrderDetail(fresh);
+        }
+      } catch {
+        // Fallback to existing list row snapshot if direct fetch fails
+      } finally {
+        if (!cancelled) setLoadingDetail(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiFetch, detailRefreshTick, isActorReady, perms, permsLoaded, selectedOrderNo]);
+
+  useEffect(() => {
+    if (!selectedProductId) {
+      setFreshProductDetail(null);
+      return;
+    }
+    if (!isActorReady || !permsLoaded || !perms.has("products.view")) return;
+    let cancelled = false;
+    setLoadingDetail(true);
+    void (async () => {
+      try {
+        const fresh = await apiFetch<ProductMasterDto>(
+          `/api/inventory/products/${encodeURIComponent(selectedProductId)}`,
+        );
+        if (!cancelled) {
+          setFreshProductDetail(fresh);
+        }
+      } catch {
+        // Fallback to existing list row snapshot if direct fetch fails
+      } finally {
+        if (!cancelled) setLoadingDetail(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiFetch, detailRefreshTick, isActorReady, perms, permsLoaded, selectedProductId]);
+
+  const closeOrderDetail = useCallback(() => {
+    if (freshOrderDetail) {
+      const existing = orders.find((o) => o.id === freshOrderDetail.id);
+      const changed =
+        !existing ||
+        existing.version !== freshOrderDetail.version ||
+        existing.updated_at !== freshOrderDetail.updated_at ||
+        existing.order_status !== freshOrderDetail.order_status ||
+        existing.fulfillment_status !== freshOrderDetail.fulfillment_status ||
+        existing.payment_status !== freshOrderDetail.payment_status ||
+        existing.total_amount !== freshOrderDetail.total_amount;
+      if (changed) {
+        setOrders((prev) => prev.map((o) => (o.id === freshOrderDetail.id ? freshOrderDetail : o)));
+        inventoryListCache.patchResourceData<OrderRecord[]>("orders", (list) =>
+          list.map((o) => (o.id === freshOrderDetail.id ? freshOrderDetail : o)),
+        );
+      }
+    }
+    setSelectedOrderNo(null);
+    setFreshOrderDetail(null);
+    setDraftOrderEdit(null);
+    setClonedOrderNotice(null);
+  }, [freshOrderDetail, orders]);
+
+  const closeProductDetail = useCallback(() => {
+    if (freshProductDetail) {
+      const existing = products.find((p) => p.id === freshProductDetail.id);
+      const changed =
+        !existing ||
+        existing.version !== freshProductDetail.version ||
+        existing.updated_at !== freshProductDetail.updated_at ||
+        existing.status !== freshProductDetail.status ||
+        existing.name !== freshProductDetail.name ||
+        existing.on_hand_qty !== freshProductDetail.on_hand_qty ||
+        existing.reserved_qty !== freshProductDetail.reserved_qty ||
+        existing.tx_count !== freshProductDetail.tx_count;
+      if (changed) {
+        setProducts((prev) =>
+          prev.map((p) => (p.id === freshProductDetail.id ? freshProductDetail : p)),
+        );
+        inventoryListCache.patchResourceData<ProductMasterDto[]>("products", (list) =>
+          list.map((p) => (p.id === freshProductDetail.id ? freshProductDetail : p)),
+        );
+      }
+    }
+    setSelectedProductId(null);
+    setFreshProductDetail(null);
+  }, [freshProductDetail, products]);
+
+  const closeDocDetail = useCallback(() => {
+    if (detailDoc) {
+      const { kind, doc } = detailDoc;
+      const list = kind === "INBOUND" ? inboundList : outboundList;
+      const existing = list.find((d) => d.id === doc.id);
+      const changed =
+        !existing ||
+        existing.version !== doc.version ||
+        existing.updated_at !== doc.updated_at ||
+        existing.doc_status !== doc.doc_status ||
+        existing.note !== doc.note;
+      if (changed) {
+        const resource = kind === "INBOUND" ? "inbound" : "outbound";
+        if (kind === "INBOUND") {
+          setInboundList((prev) => prev.map((d) => (d.id === doc.id ? doc : d)));
+        } else {
+          setOutboundList((prev) => prev.map((d) => (d.id === doc.id ? doc : d)));
+        }
+        inventoryListCache.patchResourceData<InventoryDocumentRecord[]>(resource, (items) =>
+          items.map((d) => (d.id === doc.id ? doc : d)),
+        );
+      }
+    }
+    setDetailDoc(null);
+  }, [detailDoc, inboundList, outboundList]);
+
   const selectedOrder = useMemo(
-    () => orders.find((o) => o.order_no === selectedOrderNo || o.id === selectedOrderNo) ?? null,
-    [orders, selectedOrderNo],
+    () =>
+      (freshOrderDetail &&
+      (freshOrderDetail.order_no === selectedOrderNo || freshOrderDetail.id === selectedOrderNo)
+        ? freshOrderDetail
+        : null) ??
+      orders.find((o) => o.order_no === selectedOrderNo || o.id === selectedOrderNo) ??
+      null,
+    [freshOrderDetail, orders, selectedOrderNo],
   );
 
   const selectedProduct = useMemo(
-    () => products.find((p) => p.id === selectedProductId || p.sku_code === selectedProductId) ?? null,
-    [products, selectedProductId],
+    () =>
+      (freshProductDetail &&
+      (freshProductDetail.id === selectedProductId || freshProductDetail.sku_code === selectedProductId)
+        ? freshProductDetail
+        : null) ??
+      products.find((p) => p.id === selectedProductId || p.sku_code === selectedProductId) ??
+      null,
+    [freshProductDetail, products, selectedProductId],
   );
 
   const handleExportNxtCsv = async () => {
@@ -966,10 +1292,12 @@ export function WebAdminApp({
       exportHeaders["x-inventory-preview-mode"] = "1";
     }
     const res = await fetch(`/api/inventory/nxt/export.csv?${qs.toString()}`, {
+      cache: "no-store",
       headers: exportHeaders,
     });
     if (!res.ok) {
-      showToast("Không thể xuất CSV NXT.");
+      const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+      showToast(errJson?.error?.message || "Không thể xuất CSV NXT.");
       return;
     }
     const blob = await res.blob();
@@ -979,7 +1307,7 @@ export function WebAdminApp({
     a.download = "nhap_xuat_ton_kho_xuong_binh_an.csv";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Đã xuất báo cáo NXT (CSV).");
+    showToast("Đã xuất báo cáo NXT (CSV trực tiếp từ DB).");
   };
 
   const handleCreateOddLotDisposal = async (productId: string, skuCode: string, oddLotQty: number) => {
@@ -1473,7 +1801,8 @@ export function WebAdminApp({
       headers: exportHeaders,
     });
     if (!res.ok) {
-      showToast("Không thể xuất dữ liệu tồn khả dụng.");
+      const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+      showToast(errJson?.error?.message || "Không thể xuất dữ liệu tồn khả dụng.");
       return;
     }
     const blob = await res.blob();
@@ -1483,7 +1812,7 @@ export function WebAdminApp({
     a.download = "ton_kha_dung_kho_xuong_binh_an.csv";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Đã xuất dữ liệu Tồn khả dụng (CSV kèm dòng TỔNG CỘNG).");
+    showToast("Đã xuất dữ liệu Tồn khả dụng trực tiếp từ DB (CSV kèm dòng TỔNG CỘNG).");
   };
 
   const openDocDetail = async (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
@@ -2162,7 +2491,7 @@ export function WebAdminApp({
                   <button
                     className="btn btn-outline"
                     disabled={availableStockLoading}
-                    onClick={() => void loadAvailableStock()}
+                    onClick={() => void loadAvailableStock({ force: true })}
                   >
                     {availableStockLoading && availableStockPage ? "Đang cập nhật..." : "Làm mới"}
                   </button>
@@ -2701,14 +3030,11 @@ export function WebAdminApp({
                 <button
                   className="code-link"
                   style={{ textAlign: "left" }}
-                  onClick={() => {
-                    setSelectedOrderNo(null);
-                    setDraftOrderEdit(null);
-                    setClonedOrderNotice(null);
-                  }}
+                  onClick={closeOrderDetail}
                 >
                   ← Quay lại danh sách đơn hàng
                 </button>
+                {loadingDetail && <InlineUpdatingIndicator label="Đang tải mới nhất từ DB..." />}
                 <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, borderBottom: "1px solid #f1f5f9", paddingBottom: 14 }}>
                     <div>
@@ -3220,9 +3546,12 @@ export function WebAdminApp({
 
           {section === "products" && selectedProduct && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <button className="code-link" style={{ textAlign: "left" }} onClick={() => setSelectedProductId(null)}>
-                ← Quay lại danh sách sản phẩm
-              </button>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <button className="code-link" style={{ textAlign: "left" }} onClick={closeProductDetail}>
+                  ← Quay lại danh sách sản phẩm
+                </button>
+                {loadingDetail && <InlineUpdatingIndicator label="Đang tải mới nhất từ DB..." />}
+              </div>
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                   <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
@@ -4079,7 +4408,7 @@ export function WebAdminApp({
                     </span>
                   </div>
                 </div>
-                <button type="button" className="btn btn-outline btn-sm" onClick={() => setDetailDoc(null)}>
+                <button type="button" className="btn btn-outline btn-sm" onClick={closeDocDetail}>
                   Đóng
                 </button>
               </div>
@@ -4267,7 +4596,7 @@ export function WebAdminApp({
                     In / Zalo
                   </button>
                 )}
-                <button type="button" className="btn btn-outline" onClick={() => setDetailDoc(null)}>
+                <button type="button" className="btn btn-outline" onClick={closeDocDetail}>
                   Đóng
                 </button>
               </div>

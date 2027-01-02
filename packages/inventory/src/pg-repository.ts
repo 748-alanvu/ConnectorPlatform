@@ -30,13 +30,17 @@ import {
   LOCKED_MENU_KEYS,
   MENU_DEFINITIONS,
   NOTIFICATION_EVENT_DEFINITIONS,
+  assertExportRowLimit,
   createDefaultNotificationRoleMatrix,
   formatVietnamTimestamp,
+  getExportMaxRowsForFormat,
   normalizeAndValidateSysConfigUpdates,
   normalizeMenuVisibilityMap,
   normalizeNotificationRoleMatrix,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
+  resolveExportLimitsFromMap,
+  validateExportDateRange,
 } from "./sysadmin.js";
 import {
   hashSysAdminPassword,
@@ -74,6 +78,8 @@ import {
   type DisposalSummary,
   type EodJobRunResult,
   type EodJobScheduleConfig,
+  type ExportFormat,
+  type ExportLimitsConfig,
   type InventoryDocumentRecord,
   type InventoryJobRun,
   type ItemType,
@@ -798,95 +804,249 @@ export class PgBinhAnInventoryService {
     });
   }
 
+  private async readExportLimitsTx(client: PoolClient): Promise<ExportLimitsConfig> {
+    const res = await client.query<{ config_key: string; config_value: string }>(
+      `SELECT config_key, config_value
+       FROM sys_config
+       WHERE config_key IN ('export_max_days', 'export_max_rows_csv', 'export_max_rows_xlsx')`,
+    );
+    const map: Record<string, string | undefined> = {};
+    for (const r of res.rows) {
+      map[r.config_key] = r.config_value;
+    }
+    return resolveExportLimitsFromMap(map);
+  }
+
+  private async recordExportAuditTx(
+    client: PoolClient,
+    actor: ActorContext,
+    actionType: string,
+    entityTable: string,
+    details: Record<string, unknown>,
+    reason: string,
+  ): Promise<void> {
+    const actorUuid = UUID_RE.test(actor.userId) ? actor.userId : null;
+    const actorType = resolveAuditActorType(actor);
+    await client.query(
+      `INSERT INTO inventory_audit_logs (
+         tenant_id, user_id, user_role, actor_type, ip_address,
+         action_type, entity_table, entity_id, old_values, new_values, reason
+       ) VALUES ($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar, $1::uuid, NULL, $8::jsonb, $9::text)`,
+      [
+        this.tenantId,
+        actorUuid,
+        actor.isSysAdmin ? "SYSADMIN" : actor.role,
+        actorType,
+        actor.ipAddress ?? null,
+        actionType,
+        entityTable,
+        JSON.stringify(details),
+        reason,
+      ],
+    );
+  }
+
   public async exportAvailableStockCsv(
     actor: ActorContext,
-    filter: Omit<AvailableStockFilter, "page" | "page_size"> = {},
+    filter: Omit<AvailableStockFilter, "page" | "page_size"> & { format?: ExportFormat } = {},
   ): Promise<string> {
-    const first = await this.listAvailableStock(actor, { ...filter, page: 1, page_size: 100 });
-    const allItems = [...first.items];
-    for (let p = 2; p <= first.total_pages; p++) {
-      const next = await this.listAvailableStock(actor, { ...filter, page: p, page_size: 100 });
-      allItems.push(...next.items);
-    }
-
-    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const headers = first.can_view_cost
-      ? [
-          "Mã SP",
-          "Khổ (cm)",
-          "Tem gốc",
-          "Vị trí kho",
-          "Tên sản phẩm",
-          "Loại",
-          "Quy cách / ĐVT",
-          "Tồn thực tế",
-          "Tồn tạm giữ",
-          "Khả dụng bán",
-          "Giá vốn mặc định",
-          "Giá trị tồn khả dụng",
-        ]
-      : [
-          "Mã SP",
-          "Khổ (cm)",
-          "Tem gốc",
-          "Vị trí kho",
-          "Tên sản phẩm",
-          "Loại",
-          "Quy cách / ĐVT",
-          "Tồn thực tế",
-          "Tồn tạm giữ",
-          "Khả dụng bán",
-        ];
-
-    const rows = allItems.map((r) => {
-      const base = [
-        r.sku_code,
-        r.width_cm ?? "",
-        r.raw_spec_label ?? "",
-        r.location_code ?? "DEFAULT",
-        r.name,
-        r.item_type,
-        `${r.pack_spec} / ${r.unit}`,
-        r.on_hand_qty,
-        r.reserved_qty,
-        r.available_qty,
-      ];
-      if (first.can_view_cost) {
-        const cost = r.default_cost ?? 0;
-        base.push(cost, roundMoney(r.available_qty * cost));
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      const canProducts = await this.hasDbPerm(client, "products.view");
+      const canNxt = await this.hasDbPerm(client, "nxt.view_qty");
+      if (!canProducts && !canNxt) {
+        throw new InventoryError("FORBIDDEN", "Bạn không có quyền xuất dữ liệu tồn khả dụng.", 403);
       }
-      return base.map(esc).join(",");
-    });
+      const canCost = await this.hasDbPerm(client, "nxt.view_cost");
+      const limits = await this.readExportLimitsTx(client);
+      const maxRows = getExportMaxRowsForFormat(limits, format);
 
-    const sumRow = first.can_view_cost
-      ? [
-          "TỔNG CỘNG",
-          "",
-          "",
-          "",
-          `${allItems.length} sản phẩm`,
-          "",
-          "",
-          first.totals.on_hand_qty,
-          first.totals.reserved_qty,
-          first.totals.available_qty,
-          "",
-          first.totals.available_value ?? 0,
-        ]
-      : [
-          "TỔNG CỘNG",
-          "",
-          "",
-          "",
-          `${allItems.length} sản phẩm`,
-          "",
-          "",
-          first.totals.on_hand_qty,
-          first.totals.reserved_qty,
-          first.totals.available_qty,
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+      const q = (filter.q ?? "").trim();
+      if (q) {
+        params.push(`%${q}%`);
+        clauses.push(`(base.sku_code ILIKE $${params.length} OR base.name ILIKE $${params.length})`);
+      }
+      if (filter.item_type) {
+        params.push(filter.item_type);
+        clauses.push(`base.item_type = $${params.length}`);
+      }
+      if (filter.location_code) {
+        params.push(filter.location_code);
+        clauses.push(`base.location_code = $${params.length}`);
+      }
+      if (filter.stock_status === "IN_STOCK") {
+        clauses.push(`base.available_qty > 0`);
+      } else if (filter.stock_status === "OUT_OF_STOCK") {
+        clauses.push(`base.available_qty <= 0`);
+      } else if (filter.stock_status === "LOW_STOCK") {
+        clauses.push(`base.available_qty <= base.min_stock_qty`);
+      } else if (filter.stock_status === "RESERVED") {
+        clauses.push(`base.reserved_qty > 0`);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(maxRows + 1);
+      const limitIdx = params.length;
+
+      const costSelect = canCost ? "p.default_cost," : "";
+      const costBase = canCost ? "base.default_cost," : "";
+      const res = await client.query<Record<string, unknown>>(
+        `WITH base AS (
+           SELECT
+             p.id AS product_id,
+             p.sku_code,
+             p.width_cm,
+             p.raw_spec_label,
+             COALESCE(sl.location_code, 'DEFAULT') AS location_code,
+             p.name,
+             p.item_type,
+             p.pack_spec,
+             p.unit,
+             p.min_stock_qty,
+             ${costSelect}
+             COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+             COALESCE(bal.reserved_qty, 0) AS reserved_qty,
+             GREATEST(0, COALESCE(bal.on_hand_qty, 0) - COALESCE(bal.reserved_qty, 0)) AS available_qty
+           FROM products p
+           LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+           LEFT JOIN (
+             SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty
+             FROM stock_balances
+             GROUP BY product_id
+           ) bal ON bal.product_id = p.id
+           WHERE p.status = 'ACTIVE'
+         )
+         SELECT
+           base.sku_code, base.width_cm, base.raw_spec_label, base.location_code,
+           base.name, base.item_type, base.pack_spec, base.unit,
+           ${costBase}
+           base.on_hand_qty, base.reserved_qty, base.available_qty
+         FROM base
+         ${whereSql}
+         ORDER BY base.sku_code ASC, COALESCE(base.width_cm, 0) ASC
+         LIMIT $${limitIdx}`,
+        params,
+      );
+
+      assertExportRowLimit({
+        fetchedCount: res.rows.length,
+        maxRows,
+        format,
+        resourceLabel: "Tồn khả dụng",
+      });
+
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const headers = canCost
+        ? [
+            "Mã SP",
+            "Khổ (cm)",
+            "Tem gốc",
+            "Vị trí kho",
+            "Tên sản phẩm",
+            "Loại",
+            "Quy cách / ĐVT",
+            "Tồn thực tế",
+            "Tồn tạm giữ",
+            "Khả dụng bán",
+            "Giá vốn mặc định",
+            "Giá trị tồn khả dụng",
+          ]
+        : [
+            "Mã SP",
+            "Khổ (cm)",
+            "Tem gốc",
+            "Vị trí kho",
+            "Tên sản phẩm",
+            "Loại",
+            "Quy cách / ĐVT",
+            "Tồn thực tế",
+            "Tồn tạm giữ",
+            "Khả dụng bán",
+          ];
+
+      let sumOnHand = 0;
+      let sumReserved = 0;
+      let sumAvailable = 0;
+      let sumAvailableValue = 0;
+
+      const rows = res.rows.map((r) => {
+        const onHand = roundQty(Number(r.on_hand_qty ?? 0));
+        const reserved = roundQty(Number(r.reserved_qty ?? 0));
+        const available = roundQty(Number(r.available_qty ?? 0));
+        sumOnHand = roundQty(sumOnHand + onHand);
+        sumReserved = roundQty(sumReserved + reserved);
+        sumAvailable = roundQty(sumAvailable + available);
+        const base = [
+          String(r.sku_code),
+          r.width_cm !== null && r.width_cm !== undefined ? Number(r.width_cm) : "",
+          (r.raw_spec_label as string | null) ?? "",
+          (r.location_code as string | null) ?? "DEFAULT",
+          String(r.name),
+          String(r.item_type ?? "FABRIC"),
+          `${String(r.pack_spec ?? "")} / ${String(r.unit ?? "m")}`,
+          onHand,
+          reserved,
+          available,
         ];
+        if (canCost) {
+          const cost = roundMoney(Number(r.default_cost ?? 0));
+          const val = roundMoney(available * cost);
+          sumAvailableValue = roundMoney(sumAvailableValue + val);
+          base.push(cost, val);
+        }
+        return base.map(esc).join(",");
+      });
 
-    return "\uFEFF" + [headers.map(esc).join(","), ...rows, sumRow.map(esc).join(",")].join("\n");
+      const sumRow = canCost
+        ? [
+            "TỔNG CỘNG",
+            "",
+            "",
+            "",
+            `${res.rows.length} sản phẩm`,
+            "",
+            "",
+            sumOnHand,
+            sumReserved,
+            sumAvailable,
+            "",
+            sumAvailableValue,
+          ]
+        : [
+            "TỔNG CỘNG",
+            "",
+            "",
+            "",
+            `${res.rows.length} sản phẩm`,
+            "",
+            "",
+            sumOnHand,
+            sumReserved,
+            sumAvailable,
+          ];
+
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_AVAILABLE_STOCK",
+        "stock_balances",
+        {
+          format,
+          row_count: res.rows.length,
+          can_view_cost: canCost,
+          filters: {
+            q: filter.q ?? null,
+            item_type: filter.item_type ?? null,
+            location_code: filter.location_code ?? null,
+            stock_status: filter.stock_status ?? "ALL",
+          },
+        },
+        `Xuất danh sách Tồn khả dụng trực tiếp từ DB (${format.toUpperCase()}, ${res.rows.length} dòng)`,
+      );
+
+      return "\uFEFF" + [headers.map(esc).join(","), ...rows, sumRow.map(esc).join(",")].join("\n");
+    });
   }
 
   public async getProductById(actor: ActorContext, idOrSku: string): Promise<PublicProduct> {
@@ -3251,38 +3411,90 @@ export class PgBinhAnInventoryService {
 
   public async exportProductsCsv(
     actor: ActorContext,
-    filter: { q?: string; item_type?: string } = {},
+    filter: { q?: string; item_type?: string; format?: ExportFormat } = {},
   ): Promise<string> {
-    const rows = await this.listProducts(actor, filter);
-    const headers = [
-      "Ma_SP",
-      "Ten_San_Pham",
-      "Kho_cm",
-      "Vi_Tri_Kho",
-      "Ton_Thuc_Te",
-      "Ton_Tam_Giu",
-      "Kha_Dung_Ban_FLOOR",
-      "Vai_Le_Duoi_1m",
-      "DVT",
-    ];
-    return [
-      headers.join(","),
-      ...rows.map((p) =>
-        [
-          p.sku_code,
-          p.name,
-          p.width_cm ?? "",
-          p.location_code ?? "DEFAULT",
-          p.on_hand_qty,
-          p.reserved_qty,
-          p.sellable_qty ?? 0,
-          p.odd_lot_qty ?? 0,
-          p.unit,
-        ]
-          .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
-          .join(","),
-      ),
-    ].join("\n");
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "products.view");
+      const limits = await this.readExportLimitsTx(client);
+      const maxRows = getExportMaxRowsForFormat(limits, format);
+      const params: unknown[] = [];
+      const clauses: string[] = [`p.status <> 'ARCHIVED'`];
+      if (filter.item_type) {
+        params.push(filter.item_type);
+        clauses.push(`p.item_type = $${params.length}`);
+      }
+      if (filter.q && filter.q.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(`(p.sku_code ILIKE $${idx} OR p.name ILIKE $${idx} OR COALESCE(p.color_name,'') ILIKE $${idx})`);
+      }
+      params.push(maxRows + 1);
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT p.sku_code, p.name, p.width_cm, p.item_type, p.unit,
+                COALESCE(sl.location_code, 'DEFAULT') AS location_code,
+                COALESCE(bal.on_hand_qty, 0) AS on_hand_qty,
+                COALESCE(bal.reserved_qty, 0) AS reserved_qty
+         FROM products p
+         LEFT JOIN storage_locations sl ON sl.location_id = p.default_location_id
+         LEFT JOIN (
+           SELECT product_id, SUM(on_hand_qty) AS on_hand_qty, SUM(reserved_qty) AS reserved_qty
+           FROM stock_balances GROUP BY product_id
+         ) bal ON bal.product_id = p.id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY p.sku_code ASC, COALESCE(p.width_cm, 0) ASC
+         LIMIT $${params.length}`,
+        params,
+      );
+      assertExportRowLimit({
+        fetchedCount: res.rows.length,
+        maxRows,
+        format,
+        resourceLabel: "Sản phẩm",
+      });
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_PRODUCTS",
+        "products",
+        { format, row_count: res.rows.length, q: filter.q ?? null, item_type: filter.item_type ?? null },
+        `Xuất danh mục sản phẩm trực tiếp từ DB (${format.toUpperCase()}, ${res.rows.length} dòng)`,
+      );
+      const headers = [
+        "Ma_SP",
+        "Ten_San_Pham",
+        "Kho_cm",
+        "Vi_Tri_Kho",
+        "Ton_Thuc_Te",
+        "Ton_Tam_Giu",
+        "Kha_Dung_Ban_FLOOR",
+        "Vai_Le_Duoi_1m",
+        "DVT",
+      ];
+      return [
+        headers.join(","),
+        ...res.rows.map((r) => {
+          const onHand = roundQty(Number(r.on_hand_qty ?? 0));
+          const reserved = roundQty(Number(r.reserved_qty ?? 0));
+          const itemType = String(r.item_type ?? "FABRIC") as ItemType;
+          const sellable = calcFloorSellableQty(Math.max(0, onHand - reserved), itemType, "FLOOR_METER");
+          const oddLot = calcOddLotRemainder(onHand, itemType);
+          return [
+            String(r.sku_code),
+            String(r.name),
+            r.width_cm ?? "",
+            String(r.location_code ?? "DEFAULT"),
+            onHand,
+            reserved,
+            sellable,
+            oddLot,
+            String(r.unit ?? "m"),
+          ]
+            .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`)
+            .join(",");
+        }),
+      ].join("\n");
+    });
   }
 
   public async getNxtReport(
@@ -3298,13 +3510,48 @@ export class PgBinhAnInventoryService {
 
   public async exportNxtCsv(
     actor: ActorContext,
-    filter: { sku_q?: string; order_q?: string; from?: string; to?: string } = {},
+    filter: { sku_q?: string; order_q?: string; from?: string; to?: string; format?: ExportFormat } = {},
   ): Promise<string> {
-    const canCost = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const { canCost, limits } = await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
       await this.assertDbPerm(client, "nxt.data_export");
-      return this.hasDbPerm(client, "nxt.view_cost");
+      const [hasCost, lim] = await Promise.all([
+        this.hasDbPerm(client, "nxt.view_cost"),
+        this.readExportLimitsTx(client),
+      ]);
+      return { canCost: hasCost, limits: lim };
     });
+    validateExportDateRange({
+      from: filter.from,
+      to: filter.to,
+      maxDays: limits.export_max_days,
+      resourceLabel: "Báo cáo Nhập – Xuất – Tồn",
+    });
+    const maxRows = getExportMaxRowsForFormat(limits, format);
     const rows = await this.getNxtReport(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Báo cáo Nhập – Xuất – Tồn",
+    });
+    await withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_NXT",
+        "stock_movements",
+        {
+          format,
+          row_count: rows.length,
+          can_view_cost: canCost,
+          from: filter.from ?? null,
+          to: filter.to ?? null,
+          sku_q: filter.sku_q ?? null,
+        },
+        `Xuất báo cáo NXT trực tiếp từ DB (${format.toUpperCase()}, ${rows.length} dòng)`,
+      );
+    });
     const headers = canCost
       ? ["Ma_SP", "Ten_San_Pham", "Quy_Cach", "DVT_Chinh", "Gia_Von", "SL_Dau_Ky", "Gia_Tri_Dau_Ky", "SL_Nhap", "Gia_Tri_Nhap", "SL_Xuat", "Gia_Tri_Xuat", "SL_Cuoi_Ky", "Gia_Tri_Cuoi_Ky"]
       : ["Ma_SP", "Ten_San_Pham", "Quy_Cach", "DVT_Chinh", "SL_Dau_Ky", "SL_Nhap", "SL_Xuat", "SL_Cuoi_Ky"];
@@ -3317,6 +3564,299 @@ export class PgBinhAnInventoryService {
         return vals.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",");
       }),
     ].join("\n");
+  }
+
+  public async exportOrdersCsv(
+    actor: ActorContext,
+    filter: {
+      q?: string;
+      order_status?: string;
+      fulfillment_status?: string;
+      payment_status?: string;
+      from?: string;
+      to?: string;
+      format?: ExportFormat;
+    } = {},
+  ): Promise<string> {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "orders.view");
+      const limits = await this.readExportLimitsTx(client);
+      validateExportDateRange({
+        from: filter.from,
+        to: filter.to,
+        maxDays: limits.export_max_days,
+        resourceLabel: "Đơn hàng",
+      });
+      const maxRows = getExportMaxRowsForFormat(limits, format);
+
+      const params: unknown[] = [];
+      const clauses: string[] = [];
+      if (filter.q && filter.q.trim()) {
+        const q = filter.q.trim();
+        params.push(`%${q}%`);
+        const p1 = params.length;
+        params.push(`%${q.replace(/\s+/g, "")}%`);
+        const p2 = params.length;
+        clauses.push(
+          `(o.order_no ILIKE $${p1} OR o.customer_name ILIKE $${p1} OR regexp_replace(o.customer_phone, '\\s+', '', 'g') ILIKE $${p2})`,
+        );
+      }
+      if (filter.order_status) {
+        params.push(filter.order_status);
+        clauses.push(`o.order_status = $${params.length}`);
+      }
+      if (filter.fulfillment_status) {
+        params.push(filter.fulfillment_status);
+        clauses.push(`o.fulfillment_status = $${params.length}`);
+      }
+      if (filter.payment_status) {
+        params.push(filter.payment_status);
+        clauses.push(`o.payment_status = $${params.length}`);
+      }
+      if (filter.from) {
+        params.push(filter.from);
+        clauses.push(`o.order_date >= $${params.length}::date`);
+      }
+      if (filter.to) {
+        params.push(filter.to);
+        clauses.push(`o.order_date <= $${params.length}::date`);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(maxRows + 1);
+
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT o.order_no, to_char(o.order_date, 'YYYY-MM-DD') AS order_date,
+                o.customer_name, o.customer_phone,
+                COALESCE(u_cr.full_name, o.salesperson_name, '') AS created_by_name,
+                o.order_status, o.fulfillment_status, o.payment_status, o.total_amount
+         FROM orders o
+         LEFT JOIN inventory_users u_cr ON u_cr.id = o.created_by
+         ${whereSql}
+         ORDER BY o.order_date DESC, o.created_at DESC
+         LIMIT $${params.length}`,
+        params,
+      );
+      assertExportRowLimit({
+        fetchedCount: res.rows.length,
+        maxRows,
+        format,
+        resourceLabel: "Đơn hàng",
+      });
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_ORDERS",
+        "orders",
+        { format, row_count: res.rows.length, from: filter.from ?? null, to: filter.to ?? null },
+        `Xuất danh sách đơn hàng trực tiếp từ DB (${format.toUpperCase()}, ${res.rows.length} dòng)`,
+      );
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const headers = [
+        "Mã đơn",
+        "Ngày đơn",
+        "Khách hàng",
+        "Số điện thoại",
+        "Người tạo",
+        "Trạng thái đơn",
+        "Vận chuyển",
+        "Thanh toán",
+        "Tổng thanh toán",
+      ];
+      return (
+        "\uFEFF" +
+        [
+          headers.map(esc).join(","),
+          ...res.rows.map((o) =>
+            [
+              o.order_no,
+              o.order_date,
+              o.customer_name,
+              o.customer_phone,
+              o.created_by_name,
+              o.order_status,
+              o.fulfillment_status,
+              o.payment_status,
+              Number(o.total_amount ?? 0),
+            ]
+              .map(esc)
+              .join(","),
+          ),
+        ].join("\n")
+      );
+    });
+  }
+
+  public async exportInboundCsv(
+    actor: ActorContext,
+    filter: { q?: string; status?: string; from?: string; to?: string; format?: ExportFormat } = {},
+  ): Promise<string> {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "inbound.view");
+      const limits = await this.readExportLimitsTx(client);
+      validateExportDateRange({
+        from: filter.from,
+        to: filter.to,
+        maxDays: limits.export_max_days,
+        resourceLabel: "Phiếu nhập kho",
+      });
+      const maxRows = getExportMaxRowsForFormat(limits, format);
+      const params: unknown[] = [];
+      const clauses: string[] = [`d.doc_type = 'INBOUND'`];
+      if (filter.status) {
+        params.push(filter.status);
+        clauses.push(`d.doc_status = $${params.length}`);
+      }
+      if (filter.from) {
+        params.push(filter.from);
+        clauses.push(`d.doc_date >= $${params.length}::date`);
+      }
+      if (filter.to) {
+        params.push(filter.to);
+        clauses.push(`d.doc_date <= $${params.length}::date`);
+      }
+      if (filter.q && filter.q.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(`(d.document_no ILIKE $${idx} OR COALESCE(d.supplier_code,'') ILIKE $${idx} OR COALESCE(d.supplier_name,'') ILIKE $${idx})`);
+      }
+      params.push(maxRows + 1);
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT d.document_no, to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date,
+                d.is_leftover_return, COALESCE(d.supplier_name, d.supplier_code, '') AS supplier_label,
+                d.doc_status, COALESCE(d.note, '') AS note
+         FROM inventory_documents d
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY d.doc_date DESC, d.created_at DESC
+         LIMIT $${params.length}`,
+        params,
+      );
+      assertExportRowLimit({
+        fetchedCount: res.rows.length,
+        maxRows,
+        format,
+        resourceLabel: "Phiếu nhập kho",
+      });
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_INBOUND",
+        "inventory_documents",
+        { format, row_count: res.rows.length, from: filter.from ?? null, to: filter.to ?? null },
+        `Xuất danh sách phiếu nhập kho trực tiếp từ DB (${format.toUpperCase()}, ${res.rows.length} dòng)`,
+      );
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const headers = ["Mã phiếu", "Ngày nhập", "Loại nhập", "Nhà cung cấp", "Trạng thái", "Ghi chú"];
+      return (
+        "\uFEFF" +
+        [
+          headers.map(esc).join(","),
+          ...res.rows.map((d) =>
+            [
+              d.document_no,
+              d.doc_date,
+              Boolean(d.is_leftover_return) ? "Vải dư nhập lại" : "Nhập NCC",
+              d.supplier_label,
+              d.doc_status,
+              d.note,
+            ]
+              .map(esc)
+              .join(","),
+          ),
+        ].join("\n")
+      );
+    });
+  }
+
+  public async exportOutboundCsv(
+    actor: ActorContext,
+    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string; format?: ExportFormat } = {},
+  ): Promise<string> {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    return withInventoryActorTransaction(this.makeCtx(actor), async (client) => {
+      await this.assertDbPerm(client, "outbound.view");
+      const limits = await this.readExportLimitsTx(client);
+      validateExportDateRange({
+        from: filter.from,
+        to: filter.to,
+        maxDays: limits.export_max_days,
+        resourceLabel: "Phiếu xuất kho",
+      });
+      const maxRows = getExportMaxRowsForFormat(limits, format);
+      const params: unknown[] = [];
+      const clauses: string[] = [`d.doc_type IN ('OUTBOUND', 'DISPOSAL')`];
+      if (filter.status) {
+        params.push(filter.status);
+        clauses.push(`d.doc_status = $${params.length}`);
+      }
+      if (filter.reason) {
+        params.push(filter.reason);
+        clauses.push(`COALESCE(d.outbound_reason, CASE WHEN d.is_disposal THEN 'DISPOSAL' ELSE 'SALE' END) = $${params.length}`);
+      }
+      if (filter.from) {
+        params.push(filter.from);
+        clauses.push(`d.doc_date >= $${params.length}::date`);
+      }
+      if (filter.to) {
+        params.push(filter.to);
+        clauses.push(`d.doc_date <= $${params.length}::date`);
+      }
+      if (filter.q && filter.q.trim()) {
+        params.push(`%${filter.q.trim()}%`);
+        const idx = params.length;
+        clauses.push(`(d.document_no ILIKE $${idx} OR COALESCE(d.ref_order_code,'') ILIKE $${idx} OR COALESCE(d.receiver_name,'') ILIKE $${idx})`);
+      }
+      params.push(maxRows + 1);
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT d.document_no, to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date,
+                COALESCE(d.outbound_reason, CASE WHEN d.is_disposal THEN 'DISPOSAL' ELSE 'SALE' END) AS outbound_reason,
+                COALESCE(so.order_no, d.ref_order_code, '') AS ref_order_code,
+                COALESCE(d.receiver_name, '') AS receiver_name,
+                d.doc_status, COALESCE(d.note, '') AS note
+         FROM inventory_documents d
+         LEFT JOIN orders so ON so.id = d.source_order_id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY d.doc_date DESC, d.created_at DESC
+         LIMIT $${params.length}`,
+        params,
+      );
+      assertExportRowLimit({
+        fetchedCount: res.rows.length,
+        maxRows,
+        format,
+        resourceLabel: "Phiếu xuất kho",
+      });
+      await this.recordExportAuditTx(
+        client,
+        actor,
+        "EXPORT_OUTBOUND",
+        "inventory_documents",
+        { format, row_count: res.rows.length, from: filter.from ?? null, to: filter.to ?? null },
+        `Xuất danh sách phiếu xuất kho trực tiếp từ DB (${format.toUpperCase()}, ${res.rows.length} dòng)`,
+      );
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const headers = ["Mã phiếu", "Ngày xuất", "Lý do xuất", "Đơn tham chiếu", "Người nhận", "Trạng thái", "Ghi chú"];
+      return (
+        "\uFEFF" +
+        [
+          headers.map(esc).join(","),
+          ...res.rows.map((d) =>
+            [
+              d.document_no,
+              d.doc_date,
+              d.outbound_reason,
+              d.ref_order_code,
+              d.receiver_name,
+              d.doc_status,
+              d.note,
+            ]
+              .map(esc)
+              .join(","),
+          ),
+        ].join("\n")
+      );
+    });
   }
 
   public async getAvailability(skuCode: string): Promise<{

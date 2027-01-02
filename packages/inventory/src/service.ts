@@ -40,13 +40,17 @@ import {
   LOCKED_MENU_KEYS,
   MENU_DEFINITIONS,
   NOTIFICATION_EVENT_DEFINITIONS,
+  assertExportRowLimit,
   createDefaultNotificationRoleMatrix,
   formatVietnamTimestamp,
+  getExportMaxRowsForFormat,
   normalizeAndValidateSysConfigUpdates,
   normalizeMenuVisibilityMap,
   normalizeNotificationRoleMatrix,
   redactBusinessDataFromAuditPayload,
   resolveAuditActorType,
+  resolveExportLimitsFromMap,
+  validateExportDateRange,
 } from "./sysadmin.js";
 import {
   DEFAULT_SYSADMIN_ID,
@@ -80,6 +84,8 @@ import {
   type DocumentItemRecord,
   type EodJobRunResult,
   type EodJobScheduleConfig,
+  type ExportFormat,
+  type ExportLimitsConfig,
   type InventoryDocumentRecord,
   type InventoryJobRun,
   type ItemType,
@@ -643,16 +649,44 @@ export class BinhAnInventoryService {
     };
   }
 
+  public getExportLimitsConfig(): ExportLimitsConfig {
+    const map: Record<string, string | undefined> = {};
+    for (const [k, v] of this.sysConfig.entries()) {
+      map[k] = v.config_value;
+    }
+    return resolveExportLimitsFromMap(map);
+  }
+
   public exportAvailableStockCsv(
     actor: ActorContext,
-    filter: Omit<AvailableStockFilter, "page" | "page_size"> = {},
+    filter: Omit<AvailableStockFilter, "page" | "page_size"> & { format?: ExportFormat } = {},
   ): string {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    const maxRows = getExportMaxRowsForFormat(limits, format);
+
     const first = this.listAvailableStock(actor, { ...filter, page: 1, page_size: 100 });
+    assertExportRowLimit({
+      fetchedCount: first.total,
+      maxRows,
+      format,
+      resourceLabel: "Tồn khả dụng",
+    });
     const allItems = [...first.items];
     for (let p = 2; p <= first.total_pages; p++) {
       const next = this.listAvailableStock(actor, { ...filter, page: p, page_size: 100 });
       allItems.push(...next.items);
     }
+
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_AVAILABLE_STOCK",
+      entity_table: "stock_balances",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: allItems.length, filters: { q: filter.q ?? null, item_type: filter.item_type ?? null, location_code: filter.location_code ?? null, stock_status: filter.stock_status ?? "ALL" } },
+      reason: `Xuất danh sách Tồn khả dụng (${format.toUpperCase()}, ${allItems.length} dòng)`,
+    });
 
     const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const headers = first.can_view_cost
@@ -767,9 +801,27 @@ export class BinhAnInventoryService {
 
   public exportProductsCsv(
     actor: ActorContext,
-    filter: { q?: string; item_type?: string } = {},
+    filter: { q?: string; item_type?: string; format?: ExportFormat } = {},
   ): string {
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    const maxRows = getExportMaxRowsForFormat(limits, format);
     const rows = this.listProducts(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Sản phẩm",
+    });
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_PRODUCTS",
+      entity_table: "products",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: rows.length, filters: { q: filter.q ?? null, item_type: filter.item_type ?? null } },
+      reason: `Xuất danh mục sản phẩm (${format.toUpperCase()}, ${rows.length} dòng)`,
+    });
     const headers = [
       "Ma_SP",
       "Ten_San_Pham",
@@ -3562,11 +3614,35 @@ export class BinhAnInventoryService {
 
   public exportNxtCsv(
     actor: ActorContext,
-    filter: { sku_q?: string; order_q?: string; from?: string; to?: string } = {},
+    filter: { sku_q?: string; order_q?: string; from?: string; to?: string; format?: ExportFormat } = {},
   ): string {
     const perms = this.assertPerm(actor, "nxt.data_export");
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    validateExportDateRange({
+      from: filter.from,
+      to: filter.to,
+      maxDays: limits.export_max_days,
+      resourceLabel: "Báo cáo Nhập – Xuất – Tồn",
+    });
+    const maxRows = getExportMaxRowsForFormat(limits, format);
     const canCost = hasPermission(perms, "nxt.view_cost");
     const rows = this.getNxtReport(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Báo cáo Nhập – Xuất – Tồn",
+    });
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_NXT",
+      entity_table: "stock_movements",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: rows.length, from: filter.from ?? null, to: filter.to ?? null, sku_q: filter.sku_q ?? null },
+      reason: `Xuất báo cáo NXT (${format.toUpperCase()}, ${rows.length} dòng)`,
+    });
 
     const headers = canCost
       ? [
@@ -3628,6 +3704,184 @@ export class BinhAnInventoryService {
       }),
     ];
     return lines.join("\n");
+  }
+
+  public exportOrdersCsv(
+    actor: ActorContext,
+    filter: {
+      q?: string;
+      order_status?: string;
+      fulfillment_status?: string;
+      payment_status?: string;
+      from?: string;
+      to?: string;
+      format?: ExportFormat;
+    } = {},
+  ): string {
+    this.assertPerm(actor, "orders.view");
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    validateExportDateRange({
+      from: filter.from,
+      to: filter.to,
+      maxDays: limits.export_max_days,
+      resourceLabel: "Đơn hàng",
+    });
+    const maxRows = getExportMaxRowsForFormat(limits, format);
+    const rows = this.listOrders(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Đơn hàng",
+    });
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_ORDERS",
+      entity_table: "orders",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: rows.length, from: filter.from ?? null, to: filter.to ?? null },
+      reason: `Xuất danh sách đơn hàng (${format.toUpperCase()}, ${rows.length} dòng)`,
+    });
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = [
+      "Mã đơn",
+      "Ngày đơn",
+      "Khách hàng",
+      "Số điện thoại",
+      "Người tạo",
+      "Trạng thái đơn",
+      "Vận chuyển",
+      "Thanh toán",
+      "Tổng thanh toán",
+    ];
+    return (
+      "\uFEFF" +
+      [
+        headers.map(esc).join(","),
+        ...rows.map((o) =>
+          [
+            o.order_no,
+            o.order_date,
+            o.customer_name,
+            o.customer_phone,
+            o.created_by_name ?? o.salesperson_name ?? "",
+            o.order_status,
+            o.fulfillment_status,
+            o.payment_status,
+            o.total_amount,
+          ]
+            .map(esc)
+            .join(","),
+        ),
+      ].join("\n")
+    );
+  }
+
+  public exportInboundCsv(
+    actor: ActorContext,
+    filter: { q?: string; status?: string; from?: string; to?: string; format?: ExportFormat } = {},
+  ): string {
+    this.assertPerm(actor, "inbound.view");
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    validateExportDateRange({
+      from: filter.from,
+      to: filter.to,
+      maxDays: limits.export_max_days,
+      resourceLabel: "Phiếu nhập kho",
+    });
+    const maxRows = getExportMaxRowsForFormat(limits, format);
+    const rows = this.listInboundReceipts(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Phiếu nhập kho",
+    });
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_INBOUND",
+      entity_table: "inventory_documents",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: rows.length, from: filter.from ?? null, to: filter.to ?? null },
+      reason: `Xuất danh sách phiếu nhập kho (${format.toUpperCase()}, ${rows.length} dòng)`,
+    });
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = ["Mã phiếu", "Ngày nhập", "Loại nhập", "Nhà cung cấp", "Trạng thái", "Ghi chú"];
+    return (
+      "\uFEFF" +
+      [
+        headers.map(esc).join(","),
+        ...rows.map((d) =>
+          [
+            d.document_no,
+            d.doc_date,
+            d.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC",
+            d.supplier_name ?? d.supplier_code ?? "",
+            d.doc_status,
+            d.note ?? "",
+          ]
+            .map(esc)
+            .join(","),
+        ),
+      ].join("\n")
+    );
+  }
+
+  public exportOutboundCsv(
+    actor: ActorContext,
+    filter: { q?: string; reason?: string; status?: string; from?: string; to?: string; format?: ExportFormat } = {},
+  ): string {
+    this.assertPerm(actor, "outbound.view");
+    const format: ExportFormat = filter.format === "xlsx" ? "xlsx" : "csv";
+    const limits = this.getExportLimitsConfig();
+    validateExportDateRange({
+      from: filter.from,
+      to: filter.to,
+      maxDays: limits.export_max_days,
+      resourceLabel: "Phiếu xuất kho",
+    });
+    const maxRows = getExportMaxRowsForFormat(limits, format);
+    const rows = this.listOutboundSlips(actor, filter);
+    assertExportRowLimit({
+      fetchedCount: rows.length,
+      maxRows,
+      format,
+      resourceLabel: "Phiếu xuất kho",
+    });
+    this.recordAudit({
+      actor,
+      action_type: "EXPORT_OUTBOUND",
+      entity_table: "inventory_documents",
+      entity_id: "00000000-0000-0000-0000-000000000001",
+      old_values: null,
+      new_values: { format, row_count: rows.length, from: filter.from ?? null, to: filter.to ?? null },
+      reason: `Xuất danh sách phiếu xuất kho (${format.toUpperCase()}, ${rows.length} dòng)`,
+    });
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = ["Mã phiếu", "Ngày xuất", "Lý do xuất", "Đơn tham chiếu", "Người nhận", "Trạng thái", "Ghi chú"];
+    return (
+      "\uFEFF" +
+      [
+        headers.map(esc).join(","),
+        ...rows.map((d) =>
+          [
+            d.document_no,
+            d.doc_date,
+            d.outbound_reason ?? (d.is_disposal ? "DISPOSAL" : "SALE"),
+            d.source_order_code ?? d.ref_order_code ?? "",
+            d.receiver_name ?? "",
+            d.doc_status,
+            d.note ?? "",
+          ]
+            .map(esc)
+            .join(","),
+        ),
+      ].join("\n")
+    );
   }
 
   // ---------------------------------------------------------------------------

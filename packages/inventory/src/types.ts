@@ -671,6 +671,14 @@ export interface SysConfigEntry {
   updated_at: string;
 }
 
+export type ExportFormat = "csv" | "xlsx";
+
+export interface ExportLimitsConfig {
+  export_max_days: number;
+  export_max_rows_csv: number;
+  export_max_rows_xlsx: number;
+}
+
 export interface SysConfigUpdateInput {
   sellable_rounding_mode?: "FLOOR_METER" | "EXACT";
   loss_threshold_pct?: number | string;
@@ -680,6 +688,9 @@ export interface SysConfigUpdateInput {
   eod_job_timezone?: string;
   eod_job_cron?: string;
   demo_tools_locked?: boolean | string;
+  export_max_days?: number | string;
+  export_max_rows_csv?: number | string;
+  export_max_rows_xlsx?: number | string;
   reason?: string | null;
 }
 

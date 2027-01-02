@@ -29,6 +29,7 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
       "0019_inventory_audit_and_notifications",
       "0020_inventory_demo_data_management",
       "0021_inventory_perf_indexes",
+      "0022_inventory_export_limits_config",
     ]);
 
     const combinedUp = pairs.map((p) => p.upSql).join("\n");
@@ -161,5 +162,10 @@ describe("infrastructure/migrations — Structural & Rollback Pair Integrity", (
     // Binh An Phase 2 Performance Indexes checks (0021)
     expect(combinedUp).toContain("idx_inv_docs_tenant_ref_order");
     expect(combinedUp).toContain("idx_inv_audit_tenant_occurred");
+
+    // Binh An Configurable Export Limits checks (0022)
+    expect(combinedUp).toContain("export_max_days");
+    expect(combinedUp).toContain("export_max_rows_csv");
+    expect(combinedUp).toContain("export_max_rows_xlsx");
   });
 });

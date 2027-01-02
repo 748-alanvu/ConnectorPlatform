@@ -333,6 +333,9 @@ export const UpdateSysConfigSchema = z.object({
   eod_job_timezone: z.string().trim().max(64).optional(),
   eod_job_cron: z.string().trim().max(64).optional(),
   demo_tools_locked: z.union([z.boolean(), z.string()]).optional(),
+  export_max_days: z.union([z.number(), z.string()]).optional(),
+  export_max_rows_csv: z.union([z.number(), z.string()]).optional(),
+  export_max_rows_xlsx: z.union([z.number(), z.string()]).optional(),
   reason: z.string().trim().max(500).nullable().optional(),
 });
 

@@ -2,6 +2,8 @@ import {
   InventoryError,
   type ActorContext,
   type AuditActorType,
+  type ExportFormat,
+  type ExportLimitsConfig,
   type MenuKey,
   type MenuVisibilityMap,
   type NotificationEventDefinition,
@@ -363,7 +365,37 @@ export const DEFAULT_SYS_CONFIG_ENTRIES: readonly Omit<SysConfigEntry, "updated_
     config_value: "false",
     description: "Khóa công cụ khởi tạo & xóa dữ liệu demo sau khi Go-live (true/false)",
   },
+  {
+    config_key: "export_max_days",
+    config_value: "185",
+    description:
+      "Số ngày tối đa cho mỗi lần xuất báo cáo theo khoảng ngày (Đơn hàng, Phiếu nhập/xuất, NXT, Nhật ký; 1–366 ngày)",
+  },
+  {
+    config_key: "export_max_rows_csv",
+    config_value: "10000",
+    description:
+      "Số dòng tối đa cho mỗi lần xuất file CSV trực tiếp từ DB (100–50.000 dòng; không tự cắt bớt dữ liệu)",
+  },
+  {
+    config_key: "export_max_rows_xlsx",
+    config_value: "5000",
+    description:
+      "Số dòng tối đa cho mỗi lần xuất file XLSX trực tiếp từ DB (100–25.000 dòng; không tự cắt bớt dữ liệu)",
+  },
 ] as const;
+
+export const EXPORT_LIMIT_DEFAULTS: Readonly<ExportLimitsConfig> = {
+  export_max_days: 185,
+  export_max_rows_csv: 10000,
+  export_max_rows_xlsx: 5000,
+} as const;
+
+export const EXPORT_LIMIT_BOUNDS = {
+  export_max_days: { min: 1, max: 366 },
+  export_max_rows_csv: { min: 100, max: 50000 },
+  export_max_rows_xlsx: { min: 100, max: 25000 },
+} as const;
 
 export const EDITABLE_SYS_CONFIG_KEYS = new Set<string>([
   "sellable_rounding_mode",
@@ -374,7 +406,114 @@ export const EDITABLE_SYS_CONFIG_KEYS = new Set<string>([
   "eod_job_timezone",
   "eod_job_cron",
   "demo_tools_locked",
+  "export_max_days",
+  "export_max_rows_csv",
+  "export_max_rows_xlsx",
 ]);
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    return fallback;
+  }
+  return num;
+}
+
+export function resolveExportLimitsFromMap(
+  configMap: Record<string, string | undefined>,
+): ExportLimitsConfig {
+  return {
+    export_max_days: clampInt(
+      configMap.export_max_days,
+      EXPORT_LIMIT_DEFAULTS.export_max_days,
+      EXPORT_LIMIT_BOUNDS.export_max_days.min,
+      EXPORT_LIMIT_BOUNDS.export_max_days.max,
+    ),
+    export_max_rows_csv: clampInt(
+      configMap.export_max_rows_csv,
+      EXPORT_LIMIT_DEFAULTS.export_max_rows_csv,
+      EXPORT_LIMIT_BOUNDS.export_max_rows_csv.min,
+      EXPORT_LIMIT_BOUNDS.export_max_rows_csv.max,
+    ),
+    export_max_rows_xlsx: clampInt(
+      configMap.export_max_rows_xlsx,
+      EXPORT_LIMIT_DEFAULTS.export_max_rows_xlsx,
+      EXPORT_LIMIT_BOUNDS.export_max_rows_xlsx.min,
+      EXPORT_LIMIT_BOUNDS.export_max_rows_xlsx.max,
+    ),
+  };
+}
+
+export function getExportMaxRowsForFormat(
+  limits: ExportLimitsConfig,
+  format: ExportFormat = "csv",
+): number {
+  return format === "xlsx" ? limits.export_max_rows_xlsx : limits.export_max_rows_csv;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Enforces `export_max_days` on date-ranged exports (Orders, Inbound/Outbound, NXT, Audit Logs).
+ * Products & Available Stock exports intentionally skip this check.
+ */
+export function validateExportDateRange(params: {
+  from?: string | null;
+  to?: string | null;
+  maxDays: number;
+  resourceLabel: string;
+}): void {
+  const fromStr = (params.from ?? "").trim();
+  const toStr = (params.to ?? "").trim();
+  if (!fromStr || !toStr) return;
+
+  if (!ISO_DATE_RE.test(fromStr) || !ISO_DATE_RE.test(toStr)) {
+    throw new InventoryError(
+      "VALIDATION_ERROR",
+      "Định dạng ngày xuất dữ liệu không hợp lệ (yêu cầu YYYY-MM-DD).",
+      400,
+    );
+  }
+  const fromMs = Date.parse(`${fromStr}T00:00:00Z`);
+  const toMs = Date.parse(`${toStr}T00:00:00Z`);
+  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
+    throw new InventoryError("VALIDATION_ERROR", "Ngày xuất dữ liệu không hợp lệ.", 400);
+  }
+  if (fromMs > toMs) {
+    throw new InventoryError(
+      "VALIDATION_ERROR",
+      "Ngày bắt đầu (từ ngày) không được lớn hơn ngày kết thúc (đến ngày).",
+      400,
+    );
+  }
+  const inclusiveDays = Math.floor((toMs - fromMs) / 86_400_000) + 1;
+  if (inclusiveDays > params.maxDays) {
+    throw new InventoryError(
+      "EXPORT_DATE_RANGE_EXCEEDED",
+      `Khoảng ngày xuất ${params.resourceLabel} (${inclusiveDays} ngày) vượt quá giới hạn tối đa ${params.maxDays} ngày. Vui lòng thu hẹp khoảng ngày hoặc bổ sung bộ lọc rồi xuất lại.`,
+      400,
+    );
+  }
+}
+
+/**
+ * Enforces `LIMIT (maxRows + 1)` row cap without silent truncation.
+ * Returns HTTP 400 with clear Vietnamese guidance whenever fetchedCount > maxRows.
+ */
+export function assertExportRowLimit(params: {
+  fetchedCount: number;
+  maxRows: number;
+  format: ExportFormat;
+  resourceLabel: string;
+}): void {
+  if (params.fetchedCount > params.maxRows) {
+    throw new InventoryError(
+      "EXPORT_ROW_LIMIT_EXCEEDED",
+      `Dữ liệu xuất ${params.resourceLabel} vượt quá giới hạn tối đa ${params.maxRows.toLocaleString("vi-VN")} dòng (${params.format.toUpperCase()}). Hệ thống không tự cắt bớt dữ liệu — vui lòng thu hẹp khoảng ngày hoặc thêm bộ lọc rồi thử lại.`,
+      400,
+    );
+  }
+}
 
 /**
  * Sensitive business/financial keys strictly redacted from audit log payloads
@@ -567,6 +706,45 @@ export function normalizeAndValidateSysConfigUpdates(
       );
     }
     normalized.push({ key: "demo_tools_locked", value: raw ? "true" : "false" });
+  }
+
+  if (input.export_max_days !== undefined) {
+    const num = Number(input.export_max_days);
+    const { min, max } = EXPORT_LIMIT_BOUNDS.export_max_days;
+    if (!Number.isInteger(num) || num < min || num > max) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        `Số ngày xuất tối đa (export_max_days) phải là số nguyên từ ${min} đến ${max} ngày.`,
+        400,
+      );
+    }
+    normalized.push({ key: "export_max_days", value: String(num) });
+  }
+
+  if (input.export_max_rows_csv !== undefined) {
+    const num = Number(input.export_max_rows_csv);
+    const { min, max } = EXPORT_LIMIT_BOUNDS.export_max_rows_csv;
+    if (!Number.isInteger(num) || num < min || num > max) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        `Giới hạn số dòng xuất CSV (export_max_rows_csv) phải là số nguyên từ ${min.toLocaleString("vi-VN")} đến ${max.toLocaleString("vi-VN")} dòng.`,
+        400,
+      );
+    }
+    normalized.push({ key: "export_max_rows_csv", value: String(num) });
+  }
+
+  if (input.export_max_rows_xlsx !== undefined) {
+    const num = Number(input.export_max_rows_xlsx);
+    const { min, max } = EXPORT_LIMIT_BOUNDS.export_max_rows_xlsx;
+    if (!Number.isInteger(num) || num < min || num > max) {
+      throw new InventoryError(
+        "VALIDATION_ERROR",
+        `Giới hạn số dòng xuất XLSX (export_max_rows_xlsx) phải là số nguyên từ ${min.toLocaleString("vi-VN")} đến ${max.toLocaleString("vi-VN")} dòng.`,
+        400,
+      );
+    }
+    normalized.push({ key: "export_max_rows_xlsx", value: String(num) });
   }
 
   if (normalized.length === 0) {

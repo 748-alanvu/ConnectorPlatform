@@ -24,6 +24,7 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
+import { inventoryListCache } from "@/lib/client-list-cache";
 
 type SysAdminSection = "users" | "menu" | "config" | "demo" | "audit" | "security";
 
@@ -128,6 +129,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     eod_job_window_end: "23:59",
     eod_job_timezone: "Asia/Ho_Chi_Minh",
     eod_job_cron: "0 22 * * *",
+    export_max_days: "185",
+    export_max_rows_csv: "10000",
+    export_max_rows_xlsx: "5000",
     reason: "",
   });
   const [savingConfig, setSavingConfig] = useState(false);
@@ -189,6 +193,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
         error?: { code?: string; message?: string; redirect_to?: string | null; require_sysadmin_login?: boolean };
       };
       if (res.status === 401 || res.status === 403) {
+        if (res.status === 401 || json.error?.code === "SESSION_REVOKED") {
+          inventoryListCache.clearAll(true);
+        }
         if (json.error?.require_sysadmin_login && typeof window !== "undefined") {
           window.location.replace("/sysadmin");
         } else if (json.error?.redirect_to && typeof window !== "undefined") {
@@ -216,6 +223,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
       eod_job_window_end: map.get("eod_job_window_end") ?? "23:59",
       eod_job_timezone: map.get("eod_job_timezone") ?? "Asia/Ho_Chi_Minh",
       eod_job_cron: map.get("eod_job_cron") ?? "0 22 * * *",
+      export_max_days: map.get("export_max_days") ?? "185",
+      export_max_rows_csv: map.get("export_max_rows_csv") ?? "10000",
+      export_max_rows_xlsx: map.get("export_max_rows_xlsx") ?? "5000",
     }));
   }, []);
 
@@ -720,6 +730,21 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    const maxDays = Number(configForm.export_max_days);
+    const maxRowsCsv = Number(configForm.export_max_rows_csv);
+    const maxRowsXlsx = Number(configForm.export_max_rows_xlsx);
+    if (!Number.isInteger(maxDays) || maxDays < 1 || maxDays > 366) {
+      showNotice("Số ngày xuất tối đa (export_max_days) phải là số nguyên từ 1 đến 366 ngày.", "err");
+      return;
+    }
+    if (!Number.isInteger(maxRowsCsv) || maxRowsCsv < 100 || maxRowsCsv > 50000) {
+      showNotice("Giới hạn dòng CSV (export_max_rows_csv) phải là số nguyên từ 100 đến 50.000 dòng.", "err");
+      return;
+    }
+    if (!Number.isInteger(maxRowsXlsx) || maxRowsXlsx < 100 || maxRowsXlsx > 25000) {
+      showNotice("Giới hạn dòng XLSX (export_max_rows_xlsx) phải là số nguyên từ 100 đến 25.000 dòng.", "err");
+      return;
+    }
     setSavingConfig(true);
     try {
       const updated = await sysFetch<SysConfigEntry[]>("config", {
@@ -732,6 +757,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           eod_job_window_end: configForm.eod_job_window_end,
           eod_job_timezone: configForm.eod_job_timezone,
           eod_job_cron: configForm.eod_job_cron,
+          export_max_days: maxDays,
+          export_max_rows_csv: maxRowsCsv,
+          export_max_rows_xlsx: maxRowsXlsx,
           reason: configForm.reason.trim() || "Cập nhật tham số hệ thống từ cổng /sysadmin",
         }),
       });
@@ -788,6 +816,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
         method: "POST",
         body: JSON.stringify({ reason: "Khởi tạo dữ liệu mẫu Demo từ /sysadmin" }),
       });
+      inventoryListCache.clearAll(true);
       setDemoPreview(res.current_preview);
       if (res.total_inserted > 0) {
         showNotice(
@@ -829,6 +858,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           reason: "Xóa toàn bộ dữ liệu Demo từ /sysadmin (xác nhận XOA-DEMO)",
         }),
       });
+      inventoryListCache.clearAll(true);
       setDemoPreview(res.current_preview);
       setShowCleanupModal(false);
       setCleanupConfirmCode("");
@@ -874,6 +904,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   };
 
   const handleLogout = async () => {
+    inventoryListCache.clearAll(true);
     await fetch("/api/sysadmin/auth/logout", { method: "POST" });
     window.location.replace("/sysadmin");
   };
@@ -2275,6 +2306,57 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                       className="tabular"
                       style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
                     />
+                  </label>
+
+                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                    Số ngày xuất tối đa (<code>export_max_days</code>)
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="366"
+                      value={configForm.export_max_days}
+                      onChange={(e) => setConfigForm((f) => ({ ...f, export_max_days: e.target.value }))}
+                      className="tabular"
+                      style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                    />
+                    <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--muted)" }}>
+                      Giới hạn 1–366 ngày (mặc định 185) cho xuất Đơn hàng, Nhập/Xuất kho, NXT, Nhật ký. Không áp dụng cho Sản phẩm &amp; Tồn khả dụng.
+                    </span>
+                  </label>
+
+                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                    Số dòng xuất CSV tối đa (<code>export_max_rows_csv</code>)
+                    <input
+                      type="number"
+                      step="100"
+                      min="100"
+                      max="50000"
+                      value={configForm.export_max_rows_csv}
+                      onChange={(e) => setConfigForm((f) => ({ ...f, export_max_rows_csv: e.target.value }))}
+                      className="tabular"
+                      style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                    />
+                    <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--muted)" }}>
+                      Giới hạn 100–50.000 dòng (mặc định 10.000). Vượt ngưỡng sẽ báo lỗi yêu cầu thu hẹp bộ lọc, không tự cắt bớt dữ liệu.
+                    </span>
+                  </label>
+
+                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                    Số dòng xuất XLSX tối đa (<code>export_max_rows_xlsx</code>)
+                    <input
+                      type="number"
+                      step="100"
+                      min="100"
+                      max="25000"
+                      value={configForm.export_max_rows_xlsx}
+                      onChange={(e) => setConfigForm((f) => ({ ...f, export_max_rows_xlsx: e.target.value }))}
+                      className="tabular"
+                      style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border-strong)" }}
+                    />
+                    <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--muted)" }}>
+                      Giới hạn 100–25.000 dòng (mặc định 5.000). Xuất trực tiếp từ DB theo bộ lọc hiện tại.
+                    </span>
                   </label>
 
                   <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 600 }}>
