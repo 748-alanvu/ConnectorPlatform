@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { PwaInstallPrompt } from "./PwaInstallPrompt";
+import { ToastMessageBox, useToastQueue } from "./ToastMessageBox";
 import type {
   DisposalHoldInput,
   DisposalHoldReason,
@@ -71,7 +72,7 @@ export function PwaMobileApp({
   const [inbound, setInbound] = useState<InventoryDocumentRecord[]>([]);
   const [outbound, setOutbound] = useState<InventoryDocumentRecord[]>([]);
   const [holdDrafts, setHoldDrafts] = useState<Record<string, PwaHoldDraft>>({});
-  const [toast, setToast] = useState<string | null>(null);
+  const { toasts, pushToast: showToast, dismissToast } = useToastQueue();
 
   const [authChecked, setAuthChecked] = useState<boolean>(hasInitialSsrAuth);
   const [authUser, setAuthUser] = useState<StaffUser | null>(initialAuthUser ?? null);
@@ -82,11 +83,6 @@ export function PwaMobileApp({
     const t = setTimeout(() => setDebouncedSku(skuSearch), 250);
     return () => clearTimeout(t);
   }, [skuSearch]);
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 2400);
-  }, []);
 
   const loadAuthSession = useCallback(async () => {
     try {
@@ -150,7 +146,7 @@ export function PwaMobileApp({
       setInbound((inRes.data ?? []) as InventoryDocumentRecord[]);
       setOutbound((outRes.data ?? []) as InventoryDocumentRecord[]);
     } catch {
-      showToast("Không thể tải dữ liệu PWA.");
+      showToast("Không thể tải dữ liệu PWA.", "error");
     }
   }, [authChecked, authUser, buildHeaders, role, showToast]);
 
@@ -205,7 +201,7 @@ export function PwaMobileApp({
         if (!draft?.enabled) continue;
         const qtyNum = Number(draft.qty);
         if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
-          showToast(`Nhập số mét đo thực tế (> 0) cho khúc dư ${item.sku_code}.`);
+          showToast(`Nhập số mét đo thực tế (> 0) cho khúc dư ${item.sku_code}.`, "warning");
           return;
         }
         disposalHolds.push({
@@ -224,13 +220,14 @@ export function PwaMobileApp({
     });
     const json = await res.json();
     if (!res.ok) {
-      showToast(json.error?.message ?? "Không thể xác nhận phiếu.");
+      showToast(json.error?.message ?? "Không thể xác nhận phiếu.", { errorCode: json.error?.code });
       return;
     }
     showToast(
       disposalHolds.length > 0
         ? `Đã xác nhận ${doc.document_no} & đưa ${disposalHolds.length} khúc dư vào khu chờ hủy.`
         : `Đã xác nhận phiếu ${doc.document_no}`,
+      "success",
     );
     await loadData();
   };
@@ -250,10 +247,10 @@ export function PwaMobileApp({
     });
     const json = await res.json();
     if (!res.ok) {
-      showToast(json.error?.message ?? "Lỗi tạo phiếu xuất");
+      showToast(json.error?.message ?? "Lỗi tạo phiếu xuất", { errorCode: json.error?.code });
       return;
     }
-    showToast(`Đã tạo phiếu xuất ${json.data.document_no} cho ${order.order_no}`);
+    showToast(`Đã tạo phiếu xuất ${json.data.document_no} cho ${order.order_no}`, "success");
     await loadData();
   };
 
@@ -751,7 +748,7 @@ export function PwaMobileApp({
         </nav>
       </div>
 
-      {toast && <div className="toast">{toast}</div>}
+      <ToastMessageBox items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

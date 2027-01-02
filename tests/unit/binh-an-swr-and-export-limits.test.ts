@@ -17,6 +17,13 @@ import {
   buildClientCacheKey,
   resolveMutationGroupFromPath,
 } from "../../apps/inventory/src/lib/client-list-cache";
+import {
+  TOAST_DURATION_MS,
+  TOAST_MAX_VISIBLE,
+  TOAST_PALETTES,
+  inferToastVariant,
+  resolveToastVariantFromApiError,
+} from "../../apps/inventory/src/components/ToastMessageBox";
 
 const OWNER_ACTOR: ActorContext = {
   userId: "user-owner",
@@ -278,5 +285,54 @@ describe("Client Memory Cache (SWR) — Scoping, Stale Time, Invalidation Matrix
     expect(webAdminSrc).toContain("closeProductDetail");
     expect(webAdminSrc).toContain("closeDocDetail");
     expect(webAdminSrc).toContain('window.addEventListener("focus"');
+  });
+
+  it("standardizes ToastMessageBox palettes, durations, export-limit warning mapping, and removes legacy navy .toast", () => {
+    expect(TOAST_MAX_VISIBLE).toBe(3);
+    expect(TOAST_DURATION_MS).toEqual({
+      success: 3500,
+      info: 4000,
+      warning: 6000,
+      error: 8000,
+    });
+    expect(TOAST_PALETTES.success).toEqual({ bg: "#ECFDF5", border: "#A7F3D0", text: "#065F46", accent: "#059669" });
+    expect(TOAST_PALETTES.info).toEqual({ bg: "#EFF6FF", border: "#BFDBFE", text: "#1E3A8A", accent: "#1D4ED8" });
+    expect(TOAST_PALETTES.warning).toEqual({ bg: "#FFFBEB", border: "#FDE68A", text: "#78350F", accent: "#D97706" });
+    expect(TOAST_PALETTES.error).toEqual({ bg: "#FEF2F2", border: "#FECACA", text: "#7F1D1D", accent: "#DC2626" });
+
+    // Export limit errors map to warning (not harsh error)
+    expect(resolveToastVariantFromApiError("EXPORT_DATE_RANGE_EXCEEDED")).toBe("warning");
+    expect(resolveToastVariantFromApiError("EXPORT_ROW_LIMIT_EXCEEDED")).toBe("warning");
+    expect(resolveToastVariantFromApiError("INTERNAL_ERROR")).toBe("error");
+    expect(inferToastVariant("Dữ liệu vượt quá giới hạn 10.000 dòng")).toBe("warning");
+    expect(inferToastVariant("Đã lưu thành công")).toBe("success");
+    expect(inferToastVariant("Không thể tải dữ liệu")).toBe("error");
+
+    const webAdminSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/WebAdminApp.tsx"),
+      "utf8",
+    );
+    const sysAdminSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/SysAdminPortal.tsx"),
+      "utf8",
+    );
+    const pwaSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/components/PwaMobileApp.tsx"),
+      "utf8",
+    );
+    const globalsCss = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/app/globals.css"),
+      "utf8",
+    );
+
+    expect(webAdminSrc).toContain("<ToastMessageBox");
+    expect(webAdminSrc).not.toContain('className="toast"');
+    expect(sysAdminSrc).toContain("<ToastMessageBox");
+    expect(pwaSrc).toContain("<ToastMessageBox");
+    expect(pwaSrc).not.toContain('className="toast"');
+
+    expect(globalsCss).toContain(".toast-stack");
+    expect(globalsCss).toContain(".toast-item--warning");
+    expect(globalsCss).not.toMatch(/^\.toast\s*\{/m);
   });
 });

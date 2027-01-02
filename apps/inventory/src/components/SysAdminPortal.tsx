@@ -24,6 +24,7 @@ import type {
   WarehouseSummary,
 } from "@connector-platform/inventory";
 import { InlineUpdatingIndicator } from "./InlineUpdatingIndicator";
+import { ToastMessageBox, useToastQueue, type ToastVariant } from "./ToastMessageBox";
 import { inventoryListCache } from "@/lib/client-list-cache";
 
 type SysAdminSection = "users" | "menu" | "config" | "demo" | "audit" | "security";
@@ -74,7 +75,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [section, setSection] = useState<SysAdminSection>("users");
   const [usersTab, setUsersTab] = useState<"accounts" | "matrix">("accounts");
   const [auditTab, setAuditTab] = useState<"logs" | "jobs">("logs");
-  const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const { toasts, pushToast, dismissToast } = useToastQueue();
   const [loading, setLoading] = useState(true);
 
   const [rbac, setRbac] = useState<RbacMetadataPayload | null>(null);
@@ -166,12 +167,14 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [cleanupConfirmCode, setCleanupConfirmCode] = useState("");
   const [cleaningDemo, setCleaningDemo] = useState(false);
 
-  const showNotice = useCallback((text: string, kind: "ok" | "err" = "ok") => {
-    setToast({ text, kind });
-    setTimeout(() => {
-      setToast((curr) => (curr?.text === text ? null : curr));
-    }, 3800);
-  }, []);
+  const showNotice = useCallback(
+    (text: string, kind: "ok" | "err" | "warn" | "info" = "ok") => {
+      const variant: ToastVariant =
+        kind === "err" ? "error" : kind === "warn" ? "warning" : kind === "info" ? "info" : "success";
+      pushToast(text, variant);
+    },
+    [pushToast],
+  );
 
   const sysFetch = useCallback(
     async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -625,11 +628,11 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
 
   const handleDraftToggleMenu = (item: MenuVisibilityItem) => {
     if (item.locked) {
-      showNotice("Không thể tắt menu quản trị hệ thống / tài khoản (users / sysadmin).", "err");
+      showNotice("Không thể tắt menu quản trị hệ thống / tài khoản (users / sysadmin).", "warn");
       return;
     }
     if (initialActor.kind !== "SYSADMIN") {
-      showNotice("Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.", "err");
+      showNotice("Chỉ tài khoản sysadmin mới được cấu hình hiển thị menu trái.", "warn");
       return;
     }
     setDraftMenuVisibility((prev) => ({
@@ -734,15 +737,15 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     const maxRowsCsv = Number(configForm.export_max_rows_csv);
     const maxRowsXlsx = Number(configForm.export_max_rows_xlsx);
     if (!Number.isInteger(maxDays) || maxDays < 1 || maxDays > 366) {
-      showNotice("Số ngày xuất tối đa (export_max_days) phải là số nguyên từ 1 đến 366 ngày.", "err");
+      showNotice("Số ngày xuất tối đa (export_max_days) phải là số nguyên từ 1 đến 366 ngày.", "warn");
       return;
     }
     if (!Number.isInteger(maxRowsCsv) || maxRowsCsv < 100 || maxRowsCsv > 50000) {
-      showNotice("Giới hạn dòng CSV (export_max_rows_csv) phải là số nguyên từ 100 đến 50.000 dòng.", "err");
+      showNotice("Giới hạn dòng CSV (export_max_rows_csv) phải là số nguyên từ 100 đến 50.000 dòng.", "warn");
       return;
     }
     if (!Number.isInteger(maxRowsXlsx) || maxRowsXlsx < 100 || maxRowsXlsx > 25000) {
-      showNotice("Giới hạn dòng XLSX (export_max_rows_xlsx) phải là số nguyên từ 100 đến 25.000 dòng.", "err");
+      showNotice("Giới hạn dòng XLSX (export_max_rows_xlsx) phải là số nguyên từ 100 đến 25.000 dòng.", "warn");
       return;
     }
     setSavingConfig(true);
@@ -778,11 +781,11 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (pwForm.new_password.length < 8) {
-      showNotice("Mật khẩu mới phải có tối thiểu 8 ký tự.", "err");
+      showNotice("Mật khẩu mới phải có tối thiểu 8 ký tự.", "warn");
       return;
     }
     if (pwForm.new_password !== pwForm.confirm_password) {
-      showNotice("Xác nhận mật khẩu mới không khớp.", "err");
+      showNotice("Xác nhận mật khẩu mới không khớp.", "warn");
       return;
     }
     setSavingPw(true);
@@ -825,6 +828,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
       } else {
         showNotice(
           `Dữ liệu mẫu Demo đã tồn tại đầy đủ (${res.current_preview.total_rows} dòng) — không tạo trùng lặp (idempotent).`,
+          "info",
         );
       }
       await loadAuditLogs();
@@ -846,7 +850,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     e.preventDefault();
     if (!isStrictSysAdmin) return;
     if (cleanupConfirmCode.trim() !== "XOA-DEMO") {
-      showNotice("Vui lòng nhập chính xác mã xác nhận XOA-DEMO.", "err");
+      showNotice("Vui lòng nhập chính xác mã xác nhận XOA-DEMO.", "warn");
       return;
     }
     setCleaningDemo(true);
@@ -1191,23 +1195,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                   Đổi mật khẩu ngay
                 </button>
               )}
-            </div>
-          )}
-
-          {toast && (
-            <div
-              role="status"
-              style={{
-                marginBottom: 14,
-                padding: "10px 14px",
-                borderRadius: 10,
-                fontWeight: 600,
-                background: toast.kind === "err" ? "#fef2f2" : "#ecfdf5",
-                color: toast.kind === "err" ? "#991b1b" : "#065f46",
-                border: `1px solid ${toast.kind === "err" ? "#fecaca" : "#a7f3d0"}`,
-              }}
-            >
-              {toast.text}
             </div>
           )}
 
@@ -3076,6 +3063,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           </div>
         </div>
       )}
+      <ToastMessageBox items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

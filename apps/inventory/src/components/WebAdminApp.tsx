@@ -37,6 +37,11 @@ import type { SlipPreviewState } from "./sections/SlipPreviewModal";
 import type { RbacMetadataPayload } from "./sections/UsersRbacSection";
 import { InlineUpdatingIndicator } from "./InlineUpdatingIndicator";
 import {
+  ToastMessageBox,
+  resolveToastVariantFromApiError,
+  useToastQueue,
+} from "./ToastMessageBox";
+import {
   CLIENT_CACHE_WIPE_STORAGE_KEY,
   buildClientCacheKey,
   inventoryListCache,
@@ -220,12 +225,7 @@ export function WebAdminApp({
   const [menuVisibility, setMenuVisibility] = useState<MenuVisibilityMap>(
     initialMenuVisibility ?? createDefaultMenuVisibilityMap(),
   );
-  const [menuDisabledBanner, setMenuDisabledBanner] = useState<string | null>(() => {
-    if (!disabledMenuNotice) return null;
-    const def = MENU_DEFINITIONS.find((m) => m.key === disabledMenuNotice);
-    return `Mục "${def?.labelVi ?? disabledMenuNotice}" hiện đang bị tắt bởi quản trị hệ thống.`;
-  });
-  const [toast, setToast] = useState<string | null>(null);
+  const { toasts, pushToast: showToast, dismissToast } = useToastQueue();
 
   // Google OAuth & Approval session state (hydrated from SSR when available to skip /api/auth/me waterfall)
   const [authChecked, setAuthChecked] = useState<boolean>(hasInitialSsrAuth);
@@ -435,10 +435,14 @@ export function WebAdminApp({
   const [showUserModal, setShowUserModal] = useState(false);
   const [userForm, setUserForm] = useState({ full_name: "", account_identifier: "", role: "SALES" as RoleKey });
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
-  }, []);
+  useEffect(() => {
+    if (!disabledMenuNotice) return;
+    const def = MENU_DEFINITIONS.find((m) => m.key === disabledMenuNotice);
+    showToast(
+      `Mục "${def?.labelVi ?? disabledMenuNotice}" hiện đang bị tắt bởi quản trị hệ thống.`,
+      { variant: "warning", title: "Mục menu đang tạm tắt" },
+    );
+  }, [disabledMenuNotice, showToast]);
 
   const loadAuthSession = useCallback(async () => {
     try {
@@ -1087,8 +1091,9 @@ export function WebAdminApp({
     if (!visibleMenuKeys.includes(section)) {
       if (!menuVisibility[section]) {
         const def = MENU_DEFINITIONS.find((m) => m.key === section);
-        setMenuDisabledBanner(
+        showToast(
           `Mục "${def?.labelVi ?? section}" hiện đang bị tắt bởi quản trị hệ thống.`,
+          { variant: "warning", title: "Mục menu đang tạm tắt" },
         );
       }
       const fallback = visibleMenuKeys[0];
@@ -1099,7 +1104,7 @@ export function WebAdminApp({
         }
       }
     }
-  }, [menuVisibility, perms, section, visibleMenuKeys]);
+  }, [menuVisibility, perms, section, showToast, visibleMenuKeys]);
 
   const filteredOrderProducts = useMemo(() => {
     const q = debouncedOrderSku.trim().toLowerCase();
@@ -1266,7 +1271,7 @@ export function WebAdminApp({
 
   const handleExportNxtCsv = async () => {
     if (!perms.has("nxt.data_export")) {
-      showToast("Vai trò hiện tại không có quyền xuất CSV NXT (nxt.data_export).");
+      showToast("Vai trò hiện tại không có quyền xuất CSV NXT (nxt.data_export).", "warning");
       return;
     }
     const qs = new URLSearchParams();
@@ -1283,8 +1288,14 @@ export function WebAdminApp({
       headers: exportHeaders,
     });
     if (!res.ok) {
-      const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
-      showToast(errJson?.error?.message || "Không thể xuất CSV NXT.");
+      const errJson = (await res.json().catch(() => null)) as {
+        error?: { code?: string; message?: string };
+      } | null;
+      const variant = resolveToastVariantFromApiError(errJson?.error?.code, "error");
+      showToast(errJson?.error?.message || "Không thể xuất CSV NXT.", {
+        variant,
+        title: variant === "warning" ? "Giới hạn xuất dữ liệu" : undefined,
+      });
       return;
     }
     const blob = await res.blob();
@@ -1294,7 +1305,7 @@ export function WebAdminApp({
     a.download = "nhap_xuat_ton_kho_xuong_binh_an.csv";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Đã xuất báo cáo NXT (CSV trực tiếp từ DB).");
+    showToast("Đã xuất báo cáo NXT (CSV trực tiếp từ DB).", "success");
   };
 
   const handleCreateOddLotDisposal = async (productId: string, skuCode: string, oddLotQty: number) => {
@@ -1788,8 +1799,14 @@ export function WebAdminApp({
       headers: exportHeaders,
     });
     if (!res.ok) {
-      const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
-      showToast(errJson?.error?.message || "Không thể xuất dữ liệu tồn khả dụng.");
+      const errJson = (await res.json().catch(() => null)) as {
+        error?: { code?: string; message?: string };
+      } | null;
+      const variant = resolveToastVariantFromApiError(errJson?.error?.code, "error");
+      showToast(errJson?.error?.message || "Không thể xuất dữ liệu tồn khả dụng.", {
+        variant,
+        title: variant === "warning" ? "Giới hạn xuất dữ liệu" : undefined,
+      });
       return;
     }
     const blob = await res.blob();
@@ -1799,7 +1816,7 @@ export function WebAdminApp({
     a.download = "ton_kha_dung_kho_xuong_binh_an.csv";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Đã xuất dữ liệu Tồn khả dụng trực tiếp từ DB (CSV kèm dòng TỔNG CỘNG).");
+    showToast("Đã xuất dữ liệu Tồn khả dụng trực tiếp từ DB (CSV kèm dòng TỔNG CỘNG).", "success");
   };
 
   const openDocDetail = async (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
@@ -2331,7 +2348,6 @@ export function WebAdminApp({
                 key={item.id}
                 onClick={() => {
                   setSection(item.id);
-                  setMenuDisabledBanner(null);
                   setSelectedOrderNo(null);
                   setSelectedProductId(null);
                   if (typeof window !== "undefined") {
@@ -2420,34 +2436,6 @@ export function WebAdminApp({
 
         {/* MAIN CONTENT */}
         <main className="main-area">
-          {menuDisabledBanner && (
-            <div
-              role="status"
-              style={{
-                marginBottom: 14,
-                padding: "10px 14px",
-                borderRadius: 10,
-                background: "#fffbeb",
-                border: "1px solid #fcd34d",
-                color: "#92400e",
-                fontSize: 13,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
-              <span>{menuDisabledBanner}</span>
-              <button
-                type="button"
-                className="btn btn-outline btn-sm"
-                onClick={() => setMenuDisabledBanner(null)}
-              >
-                Đóng
-              </button>
-            </div>
-          )}
-
           {/* FR-AVAIL: TỒN KHẢ DỤNG (EXACT 12 COLUMNS, SERVER-SIDE PAGINATION) */}
           {section === "available_stock" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -4899,7 +4887,7 @@ export function WebAdminApp({
         onConfirm={executeConfirmDialog}
       />
 
-      {toast && <div className="toast">{toast}</div>}
+      <ToastMessageBox items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

@@ -3,6 +3,7 @@
 import React from "react";
 import type { InventoryDocumentRecord, OrderRecord } from "@connector-platform/inventory";
 import { formatDocStatusBadge } from "@/lib/ui-labels";
+import type { ToastVariant } from "../ToastMessageBox";
 
 export type SlipPreviewState =
   | { kind: "PROVISIONAL"; order: OrderRecord; fileBase: string }
@@ -16,7 +17,7 @@ function fmtMoney(v: number | undefined | null, lang: "vi" | "en"): string {
 export interface SlipPreviewModalProps {
   slipPreview: SlipPreviewState;
   onClose: () => void;
-  onToast: (msg: string) => void;
+  onToast: (msg: string, variant?: ToastVariant) => void;
 }
 
 export default function SlipPreviewModal({ slipPreview, onClose, onToast }: SlipPreviewModalProps) {
@@ -48,7 +49,7 @@ export default function SlipPreviewModal({ slipPreview, onClose, onToast }: Slip
     link.download = `${slipPreview.fileBase}.png`;
     link.href = canvas.toDataURL("image/png");
     link.click();
-    onToast(`Đã tải ảnh Zalo: ${slipPreview.fileBase}.png`);
+    onToast(`Đã tải ảnh Zalo: ${slipPreview.fileBase}.png`, "success");
   };
 
   return (
