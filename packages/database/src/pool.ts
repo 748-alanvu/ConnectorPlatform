@@ -140,11 +140,17 @@ export interface TenantTransactionOptions {
    * Useful for negative RLS verification when connecting via an admin role.
    */
   enforceAppRole?: boolean;
+  /**
+   * Additional transaction-local PostgreSQL settings (`set_config(k, v, true)`)
+   * batched together with `app.current_tenant_id` in a single SQL round-trip.
+   */
+  localConfigs?: ReadonlyArray<readonly [string, string]>;
 }
 
 /**
  * Executes a callback inside an explicit PostgreSQL transaction with
- * `SET LOCAL app.current_tenant_id = '<tenant_uuid>'` (via `set_config(..., true)`).
+ * `SET LOCAL app.current_tenant_id = '<tenant_uuid>'` (via `set_config(..., true)`),
+ * batching any additional transaction-local settings in a single round-trip.
  * Fully compatible with Supavisor / PgBouncer transaction pooling — context is
  * automatically cleared on COMMIT or ROLLBACK, preventing cross-request leakage.
  */
@@ -156,13 +162,29 @@ export async function withTenantTransaction<T>(
 ): Promise<T> {
   assertValidUuid(tenantId, "tenantId");
 
+  const configKeys: string[] = ["app.current_tenant_id"];
+  const configValues: string[] = [tenantId];
+  if (options.localConfigs) {
+    for (const [k, v] of options.localConfigs) {
+      configKeys.push(k);
+      configValues.push(v);
+    }
+  }
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     if (options.enforceAppRole) {
       await client.query("SET LOCAL ROLE connector_app");
     }
-    await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tenantId]);
+    if (configKeys.length === 1) {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tenantId]);
+    } else {
+      await client.query(
+        "SELECT set_config(k, v, true) FROM unnest($1::text[], $2::text[]) AS t(k, v)",
+        [configKeys, configValues],
+      );
+    }
     const result = await fn(client);
     await client.query("COMMIT");
     return result;

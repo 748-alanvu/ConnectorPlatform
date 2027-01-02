@@ -9,12 +9,14 @@ export const dynamic = "force-dynamic";
 export default async function NotificationsPage() {
   const cookieStore = await cookies();
   const service = getInventoryService();
-  const access = await resolveAppPageAccess(cookieStore, service, "/");
+  const [access, menuCfg] = await Promise.all([
+    resolveAppPageAccess(cookieStore, service, "/"),
+    service.getMenuVisibilityConfig(),
+  ]);
   if (!access.allowed) {
     redirect(access.redirectTo);
   }
 
-  const menuCfg = await service.getMenuVisibilityConfig();
   if (!menuCfg.map.notifications) {
     redirect("/?menu_disabled=notifications");
   }
@@ -23,6 +25,8 @@ export default async function NotificationsPage() {
     <WebAdminApp
       initialSection="notifications"
       initialMenuVisibility={menuCfg.map}
+      initialAuthUser={access.user}
+      initialPermissions={access.permissions}
     />
   );
 }

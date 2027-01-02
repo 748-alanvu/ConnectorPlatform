@@ -162,15 +162,27 @@ export function WebAdminApp({
   initialSection,
   initialMenuVisibility,
   disabledMenuNotice,
+  initialAuthUser,
+  initialPermissions,
 }: {
   initialSection?: MenuKey;
   initialMenuVisibility?: MenuVisibilityMap;
   disabledMenuNotice?: MenuKey | null;
+  initialAuthUser?: StaffUser | null;
+  initialPermissions?: PermissionCode[];
 } = {}) {
-  const [role, setRole] = useState<RoleKey>("OWNER");
+  const hasInitialSsrAuth = Boolean(initialAuthUser);
+  const [role, setRole] = useState<RoleKey>(
+    initialAuthUser?.status === "ACTIVE" && initialAuthUser.role ? initialAuthUser.role : "OWNER",
+  );
   const [lang, setLang] = useState<Lang>("vi");
   const [section, setSection] = useState<Section>(initialSection ?? "nxt");
-  const [perms, setPerms] = useState<Set<PermissionCode>>(new Set());
+  const [perms, setPerms] = useState<Set<PermissionCode>>(
+    () => new Set(initialPermissions ?? []),
+  );
+  const [permsLoaded, setPermsLoaded] = useState<boolean>(
+    () => Boolean(initialPermissions && initialPermissions.length > 0),
+  );
   const [menuVisibility, setMenuVisibility] = useState<MenuVisibilityMap>(
     initialMenuVisibility ?? createDefaultMenuVisibilityMap(),
   );
@@ -181,9 +193,9 @@ export function WebAdminApp({
   });
   const [toast, setToast] = useState<string | null>(null);
 
-  // Google OAuth & Approval session state
-  const [authChecked, setAuthChecked] = useState(false);
-  const [authUser, setAuthUser] = useState<StaffUser | null>(null);
+  // Google OAuth & Approval session state (hydrated from SSR when available to skip /api/auth/me waterfall)
+  const [authChecked, setAuthChecked] = useState<boolean>(hasInitialSsrAuth);
+  const [authUser, setAuthUser] = useState<StaffUser | null>(initialAuthUser ?? null);
   const [previewMode, setPreviewMode] = useState(false);
   const [pendingDrafts, setPendingDrafts] = useState<
     Record<string, { role: RoleKey; warehouse_id: string; note: string }>
@@ -413,8 +425,10 @@ export function WebAdminApp({
   }, []);
 
   useEffect(() => {
-    void loadAuthSession();
-  }, [loadAuthSession]);
+    if (!hasInitialSsrAuth) {
+      void loadAuthSession();
+    }
+  }, [hasInitialSsrAuth, loadAuthSession]);
 
   const handleLogout = useCallback(async () => {
     try {
@@ -462,142 +476,261 @@ export function WebAdminApp({
 
   const canSeeCost = perms.has("nxt.view_cost");
 
-  const refreshData = useCallback(async () => {
-    if (!authChecked) return;
-    if (authUser && authUser.status !== "ACTIVE") return;
-    try {
-      const permRes = await apiFetch<{ permissions: PermissionCode[] }>("/api/inventory/permissions");
-      const permSet = new Set(permRes.permissions);
-      setPerms(permSet);
+  const isActorReady = authChecked && (!authUser || authUser.status === "ACTIVE");
 
-      const runSafe = async (task: () => Promise<void>) => {
-        try {
-          await task();
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
+  // Load permissions only when not already hydrated from SSR (or when switching preview role)
+  useEffect(() => {
+    if (!isActorReady) return;
+    if (permsLoaded && !previewMode) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const permRes = await apiFetch<{ permissions: PermissionCode[] }>("/api/inventory/permissions");
+        if (!cancelled) {
+          setPerms(new Set(permRes.permissions));
+          setPermsLoaded(true);
         }
-      };
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : "Lỗi tải quyền truy cập");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiFetch, isActorReady, permsLoaded, previewMode, showToast]);
 
-      await Promise.all([
-        runSafe(async () => {
-          const menuCfg = await apiFetch<{ map: MenuVisibilityMap }>("/api/inventory/menu-visibility");
-          if (menuCfg?.map) {
-            setMenuVisibility(menuCfg.map);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("products.view")) {
-            const qs = new URLSearchParams();
-            qs.set("include_archived", "true");
-            if (productFilter.q) qs.set("q", productFilter.q);
-            if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
-            setProducts(await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`));
-          } else {
-            setProducts([]);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("nxt.view_qty")) {
-            const qs = new URLSearchParams();
-            if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
-            if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
-            if (nxtFilter.from) qs.set("from", nxtFilter.from);
-            if (nxtFilter.to) qs.set("to", nxtFilter.to);
-            setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
-          } else {
-            setNxtRows([]);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("orders.view")) {
-            const qs = new URLSearchParams();
-            if (orderFilter.q) qs.set("q", orderFilter.q);
-            if (orderFilter.orderStatus) qs.set("order_status", orderFilter.orderStatus);
-            if (orderFilter.fulfillmentStatus) qs.set("fulfillment_status", orderFilter.fulfillmentStatus);
-            if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
-            if (orderFilter.from) qs.set("from", orderFilter.from);
-            if (orderFilter.to) qs.set("to", orderFilter.to);
-            setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
-          } else {
-            setOrders([]);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("inbound.view")) {
-            const qs = new URLSearchParams();
-            if (inboundFilter.q) qs.set("q", inboundFilter.q);
-            if (inboundFilter.status) qs.set("status", inboundFilter.status);
-            if (inboundFilter.from) qs.set("from", inboundFilter.from);
-            if (inboundFilter.to) qs.set("to", inboundFilter.to);
-            setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
-          } else {
-            setInboundList([]);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("outbound.view")) {
-            const qs = new URLSearchParams();
-            if (outboundFilter.q) qs.set("q", outboundFilter.q);
-            if (outboundFilter.reason) qs.set("reason", outboundFilter.reason);
-            if (outboundFilter.status) qs.set("status", outboundFilter.status);
-            if (outboundFilter.from) qs.set("from", outboundFilter.from);
-            if (outboundFilter.to) qs.set("to", outboundFilter.to);
-            setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
-          } else {
-            setOutboundList([]);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("outbound.view") || permSet.has("products.view")) {
-            setOddLotOverview(await apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"));
-            const hqs = new URLSearchParams();
-            if (holdFilter.from) hqs.set("from", holdFilter.from);
-            if (holdFilter.to) hqs.set("to", holdFilter.to);
-            if (holdFilter.status) hqs.set("status", holdFilter.status);
-            setDisposalHoldReport(await apiFetch<DisposalHoldReport>(`/api/inventory/disposals/holds?${hqs.toString()}`));
-          } else {
-            setOddLotOverview(null);
-            setDisposalHoldReport(null);
-          }
-        }),
-        runSafe(async () => {
-          if (permSet.has("nxt.view_qty")) {
-            setDailySnapshots(await apiFetch<DailyInventorySnapshot[]>("/api/inventory/snapshots"));
-            setJobRuns(await apiFetch<InventoryJobRun[]>("/api/inventory/jobs/eod-runs"));
-          } else {
-            setDailySnapshots([]);
-            setJobRuns([]);
-          }
-        }),
-        runSafe(async () => {
-          setRetroRequests(await apiFetch<RetroactiveApprovalRequest[]>("/api/inventory/retroactive-requests"));
-        }),
-        runSafe(async () => {
-          if (permSet.has("users.manage")) {
-            setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
-          } else {
-            setRbacMeta(null);
-          }
-        }),
-        runSafe(async () => {
-          const data = await apiFetch<NotificationListPayload>("/api/inventory/notifications?limit=100");
-          setNotificationsList(data.items ?? []);
-          setUnreadNotiCount(Number(data.unread_count ?? 0));
-        }),
-      ]);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
+  // Lightweight unread notification badge count on mount (skipped if already on notifications tab)
+  const loadUnreadCount = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    try {
+      const data = await apiFetch<NotificationListPayload>(
+        "/api/inventory/notifications?unread_only=true&limit=1",
+      );
+      setUnreadNotiCount(Number(data.unread_count ?? 0));
+    } catch {
+      // Non-critical badge count failure should not interrupt active tab
     }
-  }, [apiFetch, authChecked, authUser, holdFilter, inboundFilter, nxtFilter, orderFilter, outboundFilter, productFilter, showToast]);
+  }, [apiFetch, isActorReady, permsLoaded]);
 
   useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
+    if (section !== "notifications") {
+      void loadUnreadCount();
+    }
+  }, [loadUnreadCount, section]);
+
+  // Per-tab isolated loaders (eliminates 14-request mount burst & cross-tab filter re-fetches)
+  const loadNxt = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("nxt.view_qty")) {
+      setNxtRows([]);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (nxtFilter.skuQ) qs.set("sku_q", nxtFilter.skuQ);
+      if (nxtFilter.orderQ) qs.set("order_q", nxtFilter.orderQ);
+      if (nxtFilter.from) qs.set("from", nxtFilter.from);
+      if (nxtFilter.to) qs.set("to", nxtFilter.to);
+      setNxtRows(await apiFetch<NxtRow[]>(`/api/inventory/nxt?${qs.toString()}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải báo cáo NXT");
+    }
+  }, [apiFetch, isActorReady, nxtFilter, perms, permsLoaded, showToast]);
+
+  const loadProducts = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("products.view")) {
+      setProducts([]);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      qs.set("include_archived", "true");
+      if (productFilter.q) qs.set("q", productFilter.q);
+      if (productFilter.itemType) qs.set("item_type", productFilter.itemType);
+      setProducts(await apiFetch<ProductMasterDto[]>(`/api/inventory/products?${qs.toString()}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải danh mục sản phẩm");
+    }
+  }, [apiFetch, isActorReady, perms, permsLoaded, productFilter, showToast]);
+
+  const loadOrders = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("orders.view")) {
+      setOrders([]);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (orderFilter.q) qs.set("q", orderFilter.q);
+      if (orderFilter.orderStatus) qs.set("order_status", orderFilter.orderStatus);
+      if (orderFilter.fulfillmentStatus) qs.set("fulfillment_status", orderFilter.fulfillmentStatus);
+      if (orderFilter.paymentStatus) qs.set("payment_status", orderFilter.paymentStatus);
+      if (orderFilter.from) qs.set("from", orderFilter.from);
+      if (orderFilter.to) qs.set("to", orderFilter.to);
+      setOrders(await apiFetch<OrderRecord[]>(`/api/inventory/orders?${qs.toString()}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải danh sách đơn hàng");
+    }
+  }, [apiFetch, isActorReady, orderFilter, perms, permsLoaded, showToast]);
+
+  const loadInbound = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("inbound.view")) {
+      setInboundList([]);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (inboundFilter.q) qs.set("q", inboundFilter.q);
+      if (inboundFilter.status) qs.set("status", inboundFilter.status);
+      if (inboundFilter.from) qs.set("from", inboundFilter.from);
+      if (inboundFilter.to) qs.set("to", inboundFilter.to);
+      setInboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/inbound?${qs.toString()}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải phiếu nhập kho");
+    }
+  }, [apiFetch, inboundFilter, isActorReady, perms, permsLoaded, showToast]);
+
+  const loadOutbound = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("outbound.view")) {
+      setOutboundList([]);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (outboundFilter.q) qs.set("q", outboundFilter.q);
+      if (outboundFilter.reason) qs.set("reason", outboundFilter.reason);
+      if (outboundFilter.status) qs.set("status", outboundFilter.status);
+      if (outboundFilter.from) qs.set("from", outboundFilter.from);
+      if (outboundFilter.to) qs.set("to", outboundFilter.to);
+      setOutboundList(await apiFetch<InventoryDocumentRecord[]>(`/api/inventory/outbound?${qs.toString()}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải phiếu xuất kho");
+    }
+  }, [apiFetch, isActorReady, outboundFilter, perms, permsLoaded, showToast]);
+
+  const loadDisposal = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("outbound.view") && !perms.has("products.view")) {
+      setOddLotOverview(null);
+      setDisposalHoldReport(null);
+      return;
+    }
+    const hqs = new URLSearchParams();
+    if (holdFilter.from) hqs.set("from", holdFilter.from);
+    if (holdFilter.to) hqs.set("to", holdFilter.to);
+    if (holdFilter.status) hqs.set("status", holdFilter.status);
+    try {
+      const [oddLots, holds] = await Promise.all([
+        apiFetch<OddLotDisposalOverview>("/api/inventory/disposals/odd-lots"),
+        apiFetch<DisposalHoldReport>(`/api/inventory/disposals/holds?${hqs.toString()}`),
+      ]);
+      setOddLotOverview(oddLots);
+      setDisposalHoldReport(holds);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu khu chờ hủy");
+    }
+  }, [apiFetch, holdFilter, isActorReady, perms, permsLoaded, showToast]);
+
+  const loadEod = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    try {
+      const [snaps, jobs, retros] = await Promise.all([
+        perms.has("nxt.view_qty")
+          ? apiFetch<DailyInventorySnapshot[]>("/api/inventory/snapshots")
+          : Promise.resolve([]),
+        perms.has("nxt.view_qty")
+          ? apiFetch<InventoryJobRun[]>("/api/inventory/jobs/eod-runs")
+          : Promise.resolve([]),
+        apiFetch<RetroactiveApprovalRequest[]>("/api/inventory/retroactive-requests"),
+      ]);
+      setDailySnapshots(snaps);
+      setJobRuns(jobs);
+      setRetroRequests(retros);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải dữ liệu chốt sổ & hồi tố");
+    }
+  }, [apiFetch, isActorReady, perms, permsLoaded, showToast]);
+
+  const loadUsersRbac = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    if (!perms.has("users.manage")) {
+      setRbacMeta(null);
+      return;
+    }
+    try {
+      setRbacMeta(await apiFetch<RbacMetadataPayload>("/api/inventory/users"));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải danh sách tài khoản");
+    }
+  }, [apiFetch, isActorReady, perms, permsLoaded, showToast]);
+
+  const loadNotifications = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    try {
+      const data = await apiFetch<NotificationListPayload>("/api/inventory/notifications?limit=100");
+      setNotificationsList(data.items ?? []);
+      setUnreadNotiCount(Number(data.unread_count ?? 0));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Lỗi tải thông báo");
+    }
+  }, [apiFetch, isActorReady, permsLoaded, showToast]);
+
+  // Trigger ONLY the active tab's loader when section or its own filters change
+  useEffect(() => {
+    if (section === "nxt") void loadNxt();
+  }, [loadNxt, section]);
+
+  useEffect(() => {
+    if (section === "products") void loadProducts();
+  }, [loadProducts, section]);
+
+  useEffect(() => {
+    if (section === "orders") void loadOrders();
+  }, [loadOrders, section]);
+
+  useEffect(() => {
+    if (section === "inbound") void loadInbound();
+  }, [loadInbound, section]);
+
+  useEffect(() => {
+    if (section === "outbound") void loadOutbound();
+  }, [loadOutbound, section]);
+
+  useEffect(() => {
+    if (section === "disposal") void loadDisposal();
+  }, [loadDisposal, section]);
+
+  useEffect(() => {
+    if (section === "eod") void loadEod();
+  }, [loadEod, section]);
+
+  useEffect(() => {
+    if (section === "users") void loadUsersRbac();
+  }, [loadUsersRbac, section]);
+
+  useEffect(() => {
+    if (section === "notifications") void loadNotifications();
+  }, [loadNotifications, section]);
+
+  // Lazily ensure product catalog is loaded when needed by modals or draft order editor
+  useEffect(() => {
+    if (
+      (showOrderModal || showInboundModal || showOutboundModal || Boolean(selectedOrderNo)) &&
+      products.length === 0 &&
+      perms.has("products.view")
+    ) {
+      void loadProducts();
+    }
+  }, [loadProducts, perms, products.length, selectedOrderNo, showInboundModal, showOrderModal, showOutboundModal]);
 
   // FR-AVAIL: Server-side paginated Available Stock query (no N+1)
   const loadAvailableStock = useCallback(async () => {
-    if (!authChecked) return;
-    if (authUser && authUser.status !== "ACTIVE") return;
+    if (!isActorReady || !permsLoaded) return;
     if (!perms.has("products.view") && !perms.has("nxt.view_qty")) {
       setAvailableStockPage(null);
       return;
@@ -622,15 +755,15 @@ export function WebAdminApp({
     }
   }, [
     apiFetch,
-    authChecked,
-    authUser,
     availFilter.item_type,
     availFilter.location_code,
     availFilter.page,
     availFilter.page_size,
     availFilter.stock_status,
     debouncedAvailQ,
+    isActorReady,
     perms,
+    permsLoaded,
     showToast,
   ]);
 
@@ -639,6 +772,50 @@ export function WebAdminApp({
       void loadAvailableStock();
     }
   }, [loadAvailableStock, section]);
+
+  // Mutation refresh: refreshes ONLY the active tab (+ unread badge & products if loaded)
+  const refreshData = useCallback(async () => {
+    if (!isActorReady || !permsLoaded) return;
+    const tasks: Array<Promise<void>> = [];
+    if (section === "nxt") tasks.push(loadNxt());
+    else if (section === "available_stock") tasks.push(loadAvailableStock());
+    else if (section === "products") tasks.push(loadProducts());
+    else if (section === "orders") tasks.push(loadOrders());
+    else if (section === "inbound") tasks.push(loadInbound());
+    else if (section === "outbound") tasks.push(loadOutbound());
+    else if (section === "disposal") tasks.push(loadDisposal());
+    else if (section === "eod") tasks.push(loadEod());
+    else if (section === "users") tasks.push(loadUsersRbac());
+    else if (section === "notifications") tasks.push(loadNotifications());
+
+    if (section !== "notifications") {
+      tasks.push(loadUnreadCount());
+    }
+    if (
+      section !== "products" &&
+      products.length > 0 &&
+      (section === "orders" || section === "inbound" || section === "outbound" || section === "disposal")
+    ) {
+      tasks.push(loadProducts());
+    }
+    await Promise.all(tasks);
+  }, [
+    isActorReady,
+    loadAvailableStock,
+    loadDisposal,
+    loadEod,
+    loadInbound,
+    loadNotifications,
+    loadNxt,
+    loadOrders,
+    loadOutbound,
+    loadProducts,
+    loadUnreadCount,
+    loadUsersRbac,
+    permsLoaded,
+    products.length,
+    section,
+  ]);
 
   // FR-SYS-MENU: Intersect tenant menu visibility config with actor RBAC permissions
   const visibleMenuKeys = useMemo(() => {

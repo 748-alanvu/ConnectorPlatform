@@ -216,31 +216,26 @@ export async function withInventoryActorTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   try {
+    const localConfigs: Array<[string, string]> = [];
+    if (ctx.warehouseId && UUID_RE.test(ctx.warehouseId)) {
+      localConfigs.push(["app.current_warehouse_id", ctx.warehouseId]);
+    }
+    if (ctx.actor.userId && UUID_RE.test(ctx.actor.userId)) {
+      localConfigs.push(["app.current_user_id", ctx.actor.userId]);
+    }
+    localConfigs.push(["app.current_user_role", ctx.actor.role]);
+    if (typeof ctx.actor.sessionVersion === "number") {
+      localConfigs.push(["app.current_session_version", String(ctx.actor.sessionVersion)]);
+    }
+
     return await withTenantTransaction(
       ctx.pool,
       ctx.tenantId,
-      async (client) => {
-        if (ctx.warehouseId && UUID_RE.test(ctx.warehouseId)) {
-          await client.query("SELECT set_config('app.current_warehouse_id', $1, true)", [
-            ctx.warehouseId,
-          ]);
-        }
-        if (ctx.actor.userId && UUID_RE.test(ctx.actor.userId)) {
-          await client.query("SELECT set_config('app.current_user_id', $1, true)", [
-            ctx.actor.userId,
-          ]);
-        }
-        await client.query("SELECT set_config('app.current_user_role', $1, true)", [
-          ctx.actor.role,
-        ]);
-        if (typeof ctx.actor.sessionVersion === "number") {
-          await client.query("SELECT set_config('app.current_session_version', $1, true)", [
-            String(ctx.actor.sessionVersion),
-          ]);
-        }
-        return fn(client);
+      async (client) => fn(client),
+      {
+        ...ctx.txOptions,
+        localConfigs,
       },
-      ctx.txOptions,
     );
   } catch (err) {
     mapPgError(err);

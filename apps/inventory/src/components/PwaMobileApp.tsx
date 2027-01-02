@@ -42,8 +42,21 @@ function fmtMoney(v: number): string {
   return v.toLocaleString("vi-VN") + " đ";
 }
 
-export function PwaMobileApp() {
-  const [role, setRole] = useState<PwaRole>("OWNER");
+function getVietnamTodayIso(): string {
+  return new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+export function PwaMobileApp({
+  initialAuthUser,
+}: {
+  initialAuthUser?: StaffUser | null;
+} = {}) {
+  const hasInitialSsrAuth = Boolean(initialAuthUser);
+  const [role, setRole] = useState<PwaRole>(
+    initialAuthUser?.status === "ACTIVE" && initialAuthUser.role
+      ? mapRoleToPwa(initialAuthUser.role)
+      : "OWNER",
+  );
   const [tab, setTab] = useState<TabId>("home");
   const [skuSearch, setSkuSearch] = useState("");
   const [debouncedSku, setDebouncedSku] = useState("");
@@ -60,10 +73,10 @@ export function PwaMobileApp() {
   const [holdDrafts, setHoldDrafts] = useState<Record<string, PwaHoldDraft>>({});
   const [toast, setToast] = useState<string | null>(null);
 
-  const [authChecked, setAuthChecked] = useState(false);
-  const [authUser, setAuthUser] = useState<StaffUser | null>(null);
+  const [authChecked, setAuthChecked] = useState<boolean>(hasInitialSsrAuth);
+  const [authUser, setAuthUser] = useState<StaffUser | null>(initialAuthUser ?? null);
 
-  const today = "2026-12-29";
+  const today = useMemo(() => getVietnamTodayIso(), []);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSku(skuSearch), 250);
@@ -92,8 +105,10 @@ export function PwaMobileApp() {
   }, []);
 
   useEffect(() => {
-    void loadAuthSession();
-  }, [loadAuthSession]);
+    if (!hasInitialSsrAuth) {
+      void loadAuthSession();
+    }
+  }, [hasInitialSsrAuth, loadAuthSession]);
 
   const handleLogout = async () => {
     try {
@@ -120,24 +135,20 @@ export function PwaMobileApp() {
     if (authUser && authUser.status !== "ACTIVE") return;
     try {
       const headers = buildHeaders();
-      const [prodRes, ordRes] = await Promise.all([
+      const [prodRes, ordRes, inRes, outRes] = await Promise.all([
         fetch("/api/inventory/products", { headers }).then((r) => r.json()),
         fetch("/api/inventory/orders", { headers }).then((r) => r.json()),
+        role !== "SALES"
+          ? fetch("/api/inventory/inbound", { headers }).then((r) => r.json())
+          : Promise.resolve({ data: [] }),
+        role !== "SALES"
+          ? fetch("/api/inventory/outbound", { headers }).then((r) => r.json())
+          : Promise.resolve({ data: [] }),
       ]);
       setProducts((prodRes.data ?? []) as PublicProduct[]);
       setOrders((ordRes.data ?? []) as OrderRecord[]);
-
-      if (role !== "SALES") {
-        const [inRes, outRes] = await Promise.all([
-          fetch("/api/inventory/inbound", { headers }).then((r) => r.json()),
-          fetch("/api/inventory/outbound", { headers }).then((r) => r.json()),
-        ]);
-        setInbound((inRes.data ?? []) as InventoryDocumentRecord[]);
-        setOutbound((outRes.data ?? []) as InventoryDocumentRecord[]);
-      } else {
-        setInbound([]);
-        setOutbound([]);
-      }
+      setInbound((inRes.data ?? []) as InventoryDocumentRecord[]);
+      setOutbound((outRes.data ?? []) as InventoryDocumentRecord[]);
     } catch {
       showToast("Không thể tải dữ liệu PWA.");
     }

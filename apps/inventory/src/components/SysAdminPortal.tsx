@@ -9,7 +9,6 @@ import type {
   DemoLockUpdateResult,
   DemoSeedResult,
   DemoTableCounts,
-  EodJobScheduleConfig,
   InventoryJobRun,
   MenuKey,
   MenuVisibilityItem,
@@ -62,30 +61,6 @@ interface RbacMetadataPayload {
   warehouses: WarehouseSummary[];
 }
 
-interface OverviewPayload {
-  actor: {
-    kind: "SYSADMIN" | "USERS_MANAGE";
-    name: string;
-    email: string | null;
-    username?: string | null;
-    must_change_password?: boolean;
-    session_version?: number | null;
-  };
-  counts: {
-    pending_users: number;
-    active_users: number;
-    suspended_users: number;
-    rejected_users: number;
-    roles: number;
-    custom_roles?: number;
-    permissions: number;
-    config_keys: number;
-    recent_audit_logs: number;
-    recent_job_runs: number;
-  };
-  schedule: EodJobScheduleConfig;
-}
-
 function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -100,7 +75,6 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [rbac, setRbac] = useState<RbacMetadataPayload | null>(null);
   const [configEntries, setConfigEntries] = useState<SysConfigEntry[]>([]);
   const [menuVisibilityItems, setMenuVisibilityItems] = useState<MenuVisibilityItem[]>([]);
@@ -110,6 +84,9 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
   const [savingGovernanceConfig, setSavingGovernanceConfig] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [jobRuns, setJobRuns] = useState<InventoryJobRun[]>([]);
+  const [menuSectionLoaded, setMenuSectionLoaded] = useState(false);
+  const [auditSectionLoaded, setAuditSectionLoaded] = useState(false);
+  const [demoSectionLoaded, setDemoSectionLoaded] = useState(false);
 
   // Pending user approval drafts
   const [pendingDrafts, setPendingDrafts] = useState<
@@ -239,35 +216,17 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }));
   }, []);
 
-  const loadAll = useCallback(async () => {
+  // Core mount load: ONLY `users` + `config` (removes duplicate `overview` + eager tab fetches)
+  const loadCore = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, rbacData, cfg, jobs, menuCfg, notiRules] = await Promise.all([
-        sysFetch<OverviewPayload>("overview"),
+      const [rbacData, cfg] = await Promise.all([
         sysFetch<RbacMetadataPayload>("users"),
         sysFetch<SysConfigEntry[]>("config"),
-        sysFetch<InventoryJobRun[]>("job-runs"),
-        sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>("menu-visibility"),
-        sysFetch<NotificationRulesPayload>("notification-rules"),
       ]);
-      setOverview(ov);
       setRbac(rbacData);
       setConfigEntries(cfg);
       syncConfigFormFromEntries(cfg);
-      setJobRuns(jobs);
-      const nextMenuItems = menuCfg.items ?? [];
-      setMenuVisibilityItems(nextMenuItems);
-      const menuDraft: Partial<Record<MenuKey, boolean>> = {};
-      for (const item of nextMenuItems) {
-        menuDraft[item.menu_key] = item.locked ? true : item.is_visible;
-      }
-      setDraftMenuVisibility(menuDraft);
-      setNotificationRules(notiRules);
-      const notiDraft: Partial<NotificationRoleMatrix> = {};
-      for (const ev of notiRules.events) {
-        notiDraft[ev.event_type] = [...(notiRules.matrix[ev.event_type] ?? [])];
-      }
-      setDraftNotiMatrix(notiDraft);
 
       const defaultWh = rbacData.warehouses.find((w) => w.is_default)?.id ?? rbacData.warehouses[0]?.id ?? "";
       setNewUserForm((prev) => (prev.default_warehouse_id ? prev : { ...prev, default_warehouse_id: defaultWh }));
@@ -287,6 +246,31 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   }, [showNotice, syncConfigFormFromEntries, sysFetch]);
 
+  const loadMenuAndNotifications = useCallback(async () => {
+    try {
+      const [menuCfg, notiRules] = await Promise.all([
+        sysFetch<{ map: MenuVisibilityMap; items: MenuVisibilityItem[] }>("menu-visibility"),
+        sysFetch<NotificationRulesPayload>("notification-rules"),
+      ]);
+      const nextMenuItems = menuCfg.items ?? [];
+      setMenuVisibilityItems(nextMenuItems);
+      const menuDraft: Partial<Record<MenuKey, boolean>> = {};
+      for (const item of nextMenuItems) {
+        menuDraft[item.menu_key] = item.locked ? true : item.is_visible;
+      }
+      setDraftMenuVisibility(menuDraft);
+      setNotificationRules(notiRules);
+      const notiDraft: Partial<NotificationRoleMatrix> = {};
+      for (const ev of notiRules.events) {
+        notiDraft[ev.event_type] = [...(notiRules.matrix[ev.event_type] ?? [])];
+      }
+      setDraftNotiMatrix(notiDraft);
+      setMenuSectionLoaded(true);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Không thể tải cấu hình menu & thông báo.", "err");
+    }
+  }, [showNotice, sysFetch]);
+
   const loadAuditLogs = useCallback(async () => {
     try {
       const params = new URLSearchParams();
@@ -302,12 +286,21 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   }, [auditFilter, showNotice, sysFetch]);
 
+  const loadJobRuns = useCallback(async () => {
+    try {
+      setJobRuns(await sysFetch<InventoryJobRun[]>("job-runs"));
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Không thể tải lịch sử chạy job.", "err");
+    }
+  }, [showNotice, sysFetch]);
+
   const loadDemoPreview = useCallback(async (): Promise<DemoDataPreview | null> => {
     if (!isStrictSysAdmin) return null;
     setLoadingDemoPreview(true);
     try {
       const data = await sysFetch<DemoDataPreview>("demo/preview");
       setDemoPreview(data);
+      setDemoSectionLoaded(true);
       return data;
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Không thể tải thống kê dữ liệu Demo.", "err");
@@ -317,19 +310,59 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
     }
   }, [isStrictSysAdmin, showNotice, sysFetch]);
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  // Refreshes core + currently loaded/active secondary sections without redundant fetches
+  const loadAll = useCallback(async () => {
+    const tasks: Array<Promise<unknown>> = [loadCore()];
+    if (section === "menu" || menuSectionLoaded) tasks.push(loadMenuAndNotifications());
+    if (section === "audit" || auditSectionLoaded) tasks.push(loadJobRuns());
+    if (isStrictSysAdmin && (section === "demo" || demoSectionLoaded)) tasks.push(loadDemoPreview());
+    await Promise.all(tasks);
+  }, [
+    auditSectionLoaded,
+    demoSectionLoaded,
+    isStrictSysAdmin,
+    loadCore,
+    loadDemoPreview,
+    loadJobRuns,
+    loadMenuAndNotifications,
+    menuSectionLoaded,
+    section,
+  ]);
 
   useEffect(() => {
-    if (isStrictSysAdmin) {
+    void loadCore();
+  }, [loadCore]);
+
+  useEffect(() => {
+    if (section === "menu" && !menuSectionLoaded) {
+      void loadMenuAndNotifications();
+    }
+  }, [loadMenuAndNotifications, menuSectionLoaded, section]);
+
+  useEffect(() => {
+    if (section === "audit") {
+      setAuditSectionLoaded(true);
+      void Promise.all([loadAuditLogs(), loadJobRuns()]);
+    }
+  }, [loadAuditLogs, loadJobRuns, section]);
+
+  useEffect(() => {
+    if (section === "demo" && isStrictSysAdmin && !demoSectionLoaded) {
       void loadDemoPreview();
     }
-  }, [isStrictSysAdmin, loadDemoPreview]);
+  }, [demoSectionLoaded, isStrictSysAdmin, loadDemoPreview, section]);
 
-  useEffect(() => {
-    void loadAuditLogs();
-  }, [loadAuditLogs]);
+  // Derive Governance KPI counts directly from loaded `rbac` and `configForm` (eliminates duplicate `overview` API)
+  const governanceCounts = useMemo(() => {
+    const users = rbac?.users ?? [];
+    const roles = rbac?.roles ?? [];
+    return {
+      pending_users: rbac?.pending_users.length ?? 0,
+      active_users: users.filter((u) => u.status === "ACTIVE").length,
+      roles: roles.length,
+      custom_roles: roles.filter((r) => !r.isSystem).length,
+    };
+  }, [rbac]);
 
   const allRoles = useMemo(() => rbac?.roles ?? [], [rbac?.roles]);
 
@@ -907,7 +940,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
               onClick={() => setSection("users")}
             >
               <span>Tài khoản &amp; Vai trò động</span>
-              {(overview?.counts.pending_users ?? 0) > 0 && (
+              {governanceCounts.pending_users > 0 && (
                 <span
                   className="tabular"
                   style={{
@@ -920,7 +953,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
                     fontWeight: 800,
                   }}
                 >
-                  {overview?.counts.pending_users}
+                  {governanceCounts.pending_users}
                 </span>
               )}
             </button>
@@ -1150,33 +1183,31 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             <div style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
               <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 600 }}>Chờ phê duyệt (Gmail)</div>
               <div className="kpi-value" style={{ fontSize: 24, fontWeight: 800, color: "#b45309", marginTop: 4 }}>
-                {overview?.counts.pending_users ?? 0}
+                {governanceCounts.pending_users}
               </div>
             </div>
             <div style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
               <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 600 }}>Tài khoản hoạt động</div>
               <div className="kpi-value" style={{ fontSize: 24, fontWeight: 800, color: "#047857", marginTop: 4 }}>
-                {overview?.counts.active_users ?? 0}
+                {governanceCounts.active_users}
               </div>
             </div>
             <div style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
               <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 600 }}>Vai trò RBAC (Hệ thống / Tùy chỉnh)</div>
               <div className="kpi-value" style={{ fontSize: 22, fontWeight: 800, color: "#1b498e", marginTop: 4 }}>
-                {overview?.counts.roles ?? allRoles.length}
+                {governanceCounts.roles || allRoles.length}
                 <span style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)", marginLeft: 6 }}>
-                  ({overview?.counts.custom_roles ?? 0} tùy chỉnh)
+                  ({governanceCounts.custom_roles} tùy chỉnh)
                 </span>
               </div>
             </div>
             <div style={{ background: "#fff", border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
               <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 600 }}>Khung Job cuối ngày</div>
               <div className="kpi-value" style={{ fontSize: 17, fontWeight: 800, color: "#1b498e", marginTop: 8 }}>
-                {overview?.schedule
-                  ? `${overview.schedule.window_start}–${overview.schedule.window_end}`
-                  : "22:00–23:59"}
+                {`${configForm.eod_job_window_start}–${configForm.eod_job_window_end}`}
               </div>
               <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                {overview?.schedule.timezone ?? "Asia/Ho_Chi_Minh"} (UTC+7)
+                {configForm.eod_job_timezone || "Asia/Ho_Chi_Minh"} (UTC+7)
               </div>
             </div>
           </div>

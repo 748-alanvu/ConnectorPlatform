@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import {
   ApproveUserSchema,
   BatchDisposalHoldSchema,
@@ -55,7 +55,22 @@ export async function GET(req: NextRequest, context: RouteContext) {
     const sp = req.nextUrl.searchParams;
     const [resource, id, sub] = path;
 
-    await auditSysAdminBusinessRequest(actor, service, "GET", path);
+    // Non-blocking audit logging for SysAdmin read (GET) requests via Next.js after();
+    // mutations (POST/PATCH/PUT/DELETE) remain strictly synchronous.
+    if (actor.isSysAdmin) {
+      try {
+        after(async () => {
+          try {
+            await auditSysAdminBusinessRequest(actor, service, "GET", path);
+          } catch {
+            // Never crash background post-response hook
+          }
+        });
+      } catch {
+        // Fallback when invoked outside Next.js request context (e.g., direct route unit tests)
+        await auditSysAdminBusinessRequest(actor, service, "GET", path);
+      }
+    }
 
     if (resource === "nxt" && id === "export.csv") {
       const csv = await service.exportNxtCsv(actor, {

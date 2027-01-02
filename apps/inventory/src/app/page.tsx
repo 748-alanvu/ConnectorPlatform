@@ -16,13 +16,16 @@ export default async function HomePage({
 }) {
   const cookieStore = await cookies();
   const service = getInventoryService();
-  const access = await resolveAppPageAccess(cookieStore, service, "/");
+  const [access, menuCfg, spRaw] = await Promise.all([
+    resolveAppPageAccess(cookieStore, service, "/"),
+    service.getMenuVisibilityConfig(),
+    searchParams,
+  ]);
   if (!access.allowed) {
     redirect(access.redirectTo);
   }
 
-  const sp = (await searchParams) ?? {};
-  const menuCfg = await service.getMenuVisibilityConfig();
+  const sp = spRaw ?? {};
   const requestedRaw = (sp.tab ?? sp.section ?? "").trim();
   const requestedKey = VALID_MENU_KEYS.has(requestedRaw) ? (requestedRaw as MenuKey) : undefined;
 
@@ -40,6 +43,8 @@ export default async function HomePage({
       initialSection={requestedKey}
       initialMenuVisibility={menuCfg.map}
       disabledMenuNotice={disabledKey}
+      initialAuthUser={access.user}
+      initialPermissions={access.permissions}
     />
   );
 }

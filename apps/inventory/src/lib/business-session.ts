@@ -2,6 +2,7 @@ import {
   InventoryError,
   RoleKeySchema,
   type ActorContext,
+  type PermissionCode,
   type RoleKey,
   type StaffUser,
 } from "@connector-platform/inventory";
@@ -94,7 +95,12 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
 }
 
 export type AppPageAccessResult =
-  | { allowed: true; authKind: "SYSADMIN" | "BUSINESS_USER" }
+  | {
+      allowed: true;
+      authKind: "SYSADMIN" | "BUSINESS_USER";
+      user: StaffUser;
+      permissions: PermissionCode[];
+    }
   | { allowed: false; redirectTo: string };
 
 /**
@@ -102,7 +108,8 @@ export type AppPageAccessResult =
  * - Unauthenticated users are immediately redirected to `/login`.
  * - Authenticated but unapproved (`PENDING_APPROVAL` / `REJECTED` / `SUSPENDED` / no role)
  *   users are redirected to `/pending-approval`.
- * - Authenticated & approved users (`ACTIVE` + role) or valid `sysadmin` sessions proceed directly.
+ * - Authenticated & approved users (`ACTIVE` + role) or valid `sysadmin` sessions proceed directly
+ *   with hydrated `user` and `permissions` so the client skips redundant mount auth/permission calls.
  */
 export async function resolveAppPageAccess(
   cookiesMap: { get(name: string): { value: string } | undefined },
@@ -127,7 +134,34 @@ export async function resolveAppPageAccess(
         liveSys.status === "ACTIVE" &&
         liveSys.session_version === verifiedSys.sessionVersion
       ) {
-        return { allowed: true, authKind: "SYSADMIN" };
+        const virtualAdminProfile: StaffUser = {
+          id: "sysadmin",
+          auth_user_id: null,
+          email: null,
+          avatar_url: null,
+          full_name: liveSys.display_name,
+          account_identifier: liveSys.username,
+          role: "ADMIN",
+          status: "ACTIVE",
+          default_warehouse_id: null,
+          session_version: liveSys.session_version,
+          approved_at: null,
+          rejection_reason: null,
+          version: liveSys.session_version,
+          updated_at: liveSys.updated_at,
+        };
+        const perms = await service.getActorPermissions({
+          userId: "sysadmin",
+          role: "ADMIN",
+          isSysAdmin: true,
+          sysAdminUsername: liveSys.username,
+        });
+        return {
+          allowed: true,
+          authKind: "SYSADMIN",
+          user: virtualAdminProfile,
+          permissions: Array.from(perms),
+        };
       }
     }
   }
@@ -148,7 +182,18 @@ export async function resolveAppPageAccess(
     return { allowed: false, redirectTo: pendingTarget };
   }
 
-  return { allowed: true, authKind: "BUSINESS_USER" };
+  const perms = await service.getActorPermissions({
+    userId: liveUser.id,
+    role: liveUser.role,
+    sessionVersion: liveUser.session_version,
+  });
+
+  return {
+    allowed: true,
+    authKind: "BUSINESS_USER",
+    user: liveUser,
+    permissions: Array.from(perms),
+  };
 }
 
 /**

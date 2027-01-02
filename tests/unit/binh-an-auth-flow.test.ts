@@ -73,7 +73,13 @@ describe("Kho Xưởng Bình An Google OAuth Login & Root Redirect Flow", () => 
       svc,
       "/",
     );
-    expect(activeAccess).toEqual({ allowed: true, authKind: "BUSINESS_USER" });
+    expect(activeAccess.allowed).toBe(true);
+    if (activeAccess.allowed) {
+      expect(activeAccess.authKind).toBe("BUSINESS_USER");
+      expect(activeAccess.user.id).toBe(ownerProfile.id);
+      expect(activeAccess.user.role).toBe("OWNER");
+      expect(activeAccess.permissions.length).toBeGreaterThan(0);
+    }
 
     // 3. Valid standalone SysAdmin session -> allowed directly on /
     const sysAccount = svc.authenticateSysAdmin("sysadmin", "abcd@1234");
@@ -89,7 +95,13 @@ describe("Kho Xưởng Bình An Google OAuth Login & Root Redirect Flow", () => 
       svc,
       "/",
     );
-    expect(sysAccess).toEqual({ allowed: true, authKind: "SYSADMIN" });
+    expect(sysAccess.allowed).toBe(true);
+    if (sysAccess.allowed) {
+      expect(sysAccess.authKind).toBe("SYSADMIN");
+      expect(sysAccess.user.id).toBe("sysadmin");
+      expect(sysAccess.user.role).toBe("ADMIN");
+      expect(sysAccess.permissions).toHaveLength(26);
+    }
   });
 
   it("keeps /login Google OAuth-only with exact label and zero removed text/sections, and keeps /pending-approval clean with logout", () => {

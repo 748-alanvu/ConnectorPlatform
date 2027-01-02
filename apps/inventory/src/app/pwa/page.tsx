@@ -12,5 +12,5 @@ export default async function PwaPage() {
   if (!access.allowed) {
     redirect(access.redirectTo);
   }
-  return <PwaMobileApp />;
+  return <PwaMobileApp initialAuthUser={access.user} />;
 }
