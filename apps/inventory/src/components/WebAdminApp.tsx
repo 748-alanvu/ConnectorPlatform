@@ -41,12 +41,32 @@ import {
   FR_PROD_EDIT_LOCKED_MESSAGE,
 } from "@/lib/client-menu";
 import { PwaInstallPrompt } from "./PwaInstallPrompt";
+import { ConfirmDialog } from "./ConfirmDialog";
+import {
+  DISPOSAL_HEADER_DESCRIPTION,
+  DOC_STATUS_FILTER_OPTIONS,
+  FULFILLMENT_STATUS_FILTER_OPTIONS,
+  ORDER_STATUS_FILTER_OPTIONS,
+  OUTBOUND_REASON_OPTIONS,
+  PAYMENT_STATUS_FILTER_OPTIONS,
+  buildCancelOrderConfirmSpec,
+  buildDeleteDocConfirmSpec,
+  buildDeleteOrderConfirmSpec,
+  buildDeleteProductConfirmSpec,
+  formatDocStatusBadge,
+  formatFulfillmentBadge,
+  formatItemTypeLabel,
+  formatOrderStatusBadge,
+  formatOutboundReasonBadge,
+  formatPaymentStatusBadge,
+  type DestructiveConfirmSpec,
+} from "@/lib/ui-labels";
 
 const DISPOSAL_HOLD_REASONS: Array<{ key: DisposalHoldReason; label: string }> = [
-  { key: "SHORT_END_LT_1M", label: "Khúc đầu/cuối < 1m (SHORT_END_LT_1M)" },
-  { key: "ODD_CUT_1_3M", label: "Khúc lẻ 1–3m (ODD_CUT_1_3M)" },
-  { key: "DEFECT", label: "Lỗi vải / bẩn / rách (DEFECT)" },
-  { key: "OTHER", label: "Lý do khác (OTHER)" },
+  { key: "SHORT_END_LT_1M", label: "Khúc đầu/cuối < 1m" },
+  { key: "ODD_CUT_1_3M", label: "Khúc lẻ 1–3m" },
+  { key: "DEFECT", label: "Lỗi vải / bẩn / rách" },
+  { key: "OTHER", label: "Lý do khác" },
 ];
 
 function suggestDisposalLabel(seq: number): string {
@@ -127,53 +147,6 @@ function isWithinOneMonthClient(docDateIso: string): boolean {
   const maxDay = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
   const cutoff = `${String(ty).padStart(4, "0")}-${String(tm).padStart(2, "0")}-${String(Math.min(Number(dStr), maxDay)).padStart(2, "0")}`;
   return docDateIso >= cutoff;
-}
-
-function formatDocStatusBadge(status: InventoryDocumentRecord["doc_status"]): {
-  label: string;
-  cls: string;
-} {
-  if (status === "CONFIRMED") return { label: "Đã xác nhận (CONFIRMED)", cls: "badge-emerald" };
-  if (status === "PENDING") return { label: "Chờ duyệt (PENDING)", cls: "badge-amber" };
-  if (status === "CANCELLED") return { label: "Đã hủy (CANCELLED)", cls: "badge-rose" };
-  return { label: status === "DRAFT" ? "Nháp (DRAFT)" : "Mới / Nháp (NEW)", cls: "badge-sky" };
-}
-
-const OUTBOUND_REASON_OPTIONS: ReadonlyArray<{ value: OutboundReason; label: string }> = [
-  { value: "SALE", label: "Xuất bán" },
-  { value: "SAMPLE", label: "Cắt mẫu" },
-  { value: "PRODUCTION", label: "Xuất may rèm" },
-  { value: "RETURN_SUPPLIER", label: "Trả NCC" },
-  { value: "DISPOSAL", label: "Xuất hủy" },
-];
-
-function formatOutboundReasonBadge(
-  reason: OutboundReason | null | undefined,
-  isDisposal?: boolean,
-): { label: string; cls: string } {
-  if (isDisposal || reason === "DISPOSAL") return { label: "Xuất hủy", cls: "badge-rose" };
-  if (reason === "SAMPLE") return { label: "Cắt mẫu", cls: "badge-amber" };
-  if (reason === "PRODUCTION") return { label: "Xuất may rèm", cls: "badge-teal" };
-  if (reason === "RETURN_SUPPLIER") return { label: "Trả NCC", cls: "badge-gold" };
-  return { label: "Xuất bán", cls: "badge-sky" };
-}
-
-function formatOrderStatusBadge(status: OrderRecord["order_status"]): { label: string; cls: string } {
-  if (status === "DRAFT") return { label: "Mới / Nháp (DRAFT)", cls: "badge-sky" };
-  if (status === "NEW") return { label: "Mới (NEW)", cls: "badge-sky" };
-  if (status === "CONFIRMED") return { label: "Đã xác nhận (CONFIRMED)", cls: "badge-teal" };
-  if (status === "COMPLETED") return { label: "Hoàn thành", cls: "badge-emerald" };
-  if (status === "CANCELLED") return { label: "Đã hủy (CANCELLED)", cls: "badge-rose" };
-  return { label: status, cls: "badge-amber" };
-}
-
-function formatFulfillmentBadge(status: OrderRecord["fulfillment_status"]): { label: string; cls: string } {
-  if (status === "UNFULFILLED") return { label: "Chưa xuất (UNFULFILLED)", cls: "badge-amber" };
-  if (status === "NOT_SHIPPED") return { label: "Chưa xuất (NOT_SHIPPED)", cls: "badge-amber" };
-  if (status === "DISPATCHED") return { label: "Đã xuất kho (DISPATCHED)", cls: "badge-emerald" };
-  if (status === "DELIVERED") return { label: "Đã giao (DELIVERED)", cls: "badge-emerald" };
-  if (status === "RETURNED" || status === "RETURNED_TO_STOCK") return { label: status, cls: "badge-rose" };
-  return { label: status, cls: "badge-sky" };
 }
 
 function useDebouncedValue<T>(value: T, delayMs = 250): T {
@@ -295,6 +268,12 @@ export function WebAdminApp({
     message: string;
     overrideReason: string;
   } | null>(null);
+  const [confirmDialogState, setConfirmDialogState] = useState<{
+    spec: DestructiveConfirmSpec;
+    reason: string;
+    onExecute: (reason: string) => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Filters
   const [nxtFilter, setNxtFilter] = useState(() => {
@@ -816,7 +795,7 @@ export function WebAdminApp({
         }),
       });
       setShowOrderModal(false);
-      showToast("Đã tạo đơn hàng (DRAFT) & lưu snapshot giá/quy cách.");
+      showToast("Đã tạo đơn hàng mới và lưu đơn giá/quy cách.");
       await refreshData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Lỗi tạo đơn");
@@ -916,7 +895,7 @@ export function WebAdminApp({
       showToast(
         res.idempotent_replay
           ? `Đơn ${order.order_no} đã xác nhận trước đó (Phiếu xuất bán: ${res.outbound_slip.document_no}).`
-          : `Đã xác nhận đơn ${order.order_no} & tự động tạo phiếu xuất bán ${res.outbound_slip.document_no} (DRAFT).`,
+          : `Đã xác nhận đơn ${order.order_no} và tự động tạo phiếu xuất bán ${res.outbound_slip.document_no}.`,
       );
       await refreshData();
     } catch (err) {
@@ -929,16 +908,35 @@ export function WebAdminApp({
     }
   };
 
-  const handleCancelOrder = async (order: OrderRecord) => {
-    const reason =
-      typeof window !== "undefined"
-        ? window.prompt(`Nhập lý do hủy đơn ${order.order_no} (trước khi xuất kho):`, "Khách yêu cầu hủy đơn")
-        : "Khách yêu cầu hủy đơn";
-    if (reason === null) return;
+  const openConfirmDialog = (
+    spec: DestructiveConfirmSpec,
+    onExecute: (reason: string) => Promise<void>,
+  ) => {
+    setConfirmDialogState({
+      spec,
+      reason: spec.defaultReason ?? "",
+      onExecute,
+    });
+  };
+
+  const executeConfirmDialog = async () => {
+    if (!confirmDialogState || confirmBusy || confirmDialogState.spec.blockedReason) return;
+    setConfirmBusy(true);
+    try {
+      await confirmDialogState.onExecute(confirmDialogState.reason);
+      setConfirmDialogState(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const handleCancelOrder = async (order: OrderRecord, reasonInput?: string) => {
     try {
       const res = await apiFetch<CancelOrderResult>(`/api/inventory/orders/${order.id}/cancel`, {
         method: "POST",
-        body: JSON.stringify({ reason: reason.trim() || "Hủy đơn hàng trước khi xuất kho" }),
+        body: JSON.stringify({
+          reason: (reasonInput ?? "").trim() || "Hủy đơn hàng trước khi xuất kho",
+        }),
       });
       setDraftOrderEdit(null);
       const extra = res.cancelled_outbound_slip
@@ -950,6 +948,33 @@ export function WebAdminApp({
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Không thể hủy đơn hàng");
     }
+  };
+
+  const requestCancelOrder = (order: OrderRecord) => {
+    openConfirmDialog(buildCancelOrderConfirmSpec(order), async (reason) => {
+      await handleCancelOrder(order, reason);
+    });
+  };
+
+  const handleDeleteOrder = async (order: OrderRecord) => {
+    try {
+      await apiFetch(`/api/inventory/orders/${order.id}`, { method: "DELETE" });
+      if (selectedOrderNo === order.order_no) {
+        setSelectedOrderNo(null);
+        setDraftOrderEdit(null);
+        setClonedOrderNotice(null);
+      }
+      showToast(`Đã xóa đơn hàng ${order.order_no}.`);
+      await refreshData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Không thể xóa đơn hàng");
+    }
+  };
+
+  const requestDeleteOrder = (order: OrderRecord) => {
+    openConfirmDialog(buildDeleteOrderConfirmSpec(order), async () => {
+      await handleDeleteOrder(order);
+    });
   };
 
   const handleCloneOrder = async (sourceOrder: OrderRecord) => {
@@ -971,10 +996,10 @@ export function WebAdminApp({
       setSelectedOrderNo(res.order.order_no);
       startEditDraftOrder(res.order);
       showToast(
-        `Đã Clone đơn ${res.source_order_no} → ${res.order.order_no} (DRAFT). Kiểm tra tồn khả dụng trước khi lưu/xác nhận.`,
+        `Đã nhân bản đơn ${res.source_order_no} → ${res.order.order_no}. Kiểm tra tồn khả dụng trước khi lưu hoặc xác nhận.`,
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Không thể clone đơn hàng");
+      showToast(err instanceof Error ? err.message : "Không thể nhân bản đơn hàng");
     }
   };
 
@@ -1190,11 +1215,20 @@ export function WebAdminApp({
     }
     try {
       await apiFetch(`/api/inventory/products/${prod.id}`, { method: "DELETE" });
+      if (selectedProductId === prod.id) {
+        setSelectedProductId(null);
+      }
       showToast(`Đã xóa sản phẩm ${prod.sku_code}.`);
       await refreshData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : FR_PROD_DELETE_LOCKED_MESSAGE);
     }
+  };
+
+  const requestDeleteProduct = (prod: ProductMasterDto) => {
+    openConfirmDialog(buildDeleteProductConfirmSpec(prod), async () => {
+      await handleDeleteProduct(prod);
+    });
   };
 
   const handleExportAvailableStockCsv = async () => {
@@ -1306,6 +1340,12 @@ export function WebAdminApp({
     }
   };
 
+  const requestDeleteDoc = (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
+    openConfirmDialog(buildDeleteDocConfirmSpec(kind, doc), async () => {
+      await handleDeleteDoc(kind, doc);
+    });
+  };
+
   const openRetroactiveForDoc = (kind: "INBOUND" | "OUTBOUND", doc: InventoryDocumentRecord) => {
     setDetailDoc(null);
     setRetroForm((f) => ({
@@ -1353,6 +1393,9 @@ export function WebAdminApp({
   const handleConfirmInbound = async (docId: string) => {
     try {
       await apiFetch(`/api/inventory/inbound/${docId}/confirm`, { method: "POST" });
+      if (detailDoc?.doc.id === docId) {
+        setDetailDoc(null);
+      }
       showToast("Đã xác nhận nhập kho, cập nhật tồn & giá vốn bình quân.");
       await refreshData();
     } catch (err) {
@@ -1486,7 +1529,7 @@ export function WebAdminApp({
       );
       const docNo = res.document_no ?? res.document?.document_no ?? "PXH";
       setSelectedHoldIds([]);
-      showToast(`Bước 1/2: Đã gộp ${res.lot_count} khúc chờ hủy vào phiếu ${docNo} (IS_DISPOSAL = TRUE). Vui lòng xác nhận hủy ở danh sách phiếu xuất.`);
+      showToast(`Bước 1/2: Đã gộp ${res.lot_count} khúc chờ hủy vào phiếu ${docNo}. Vui lòng mở chi tiết phiếu ở danh sách phiếu xuất để xác nhận hủy.`);
       await refreshData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Không thể gộp phiếu xuất hủy.");
@@ -2254,7 +2297,7 @@ export function WebAdminApp({
                 <div>
                   <h2 style={{ margin: 0, fontSize: 20 }}>Đơn hàng</h2>
                   <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
-                    Vòng đời chuẩn: <strong>Mới/Nháp (DRAFT)</strong> → <strong>Xác nhận đơn (CONFIRMED)</strong> (giữ tồn &amp; tự động tạo Phiếu xuất bán <code>DRAFT</code>) → <strong>Xuất kho (DISPATCHED)</strong>.
+                    Vòng đời chuẩn: <strong>Nháp</strong> → <strong>Xác nhận đơn</strong> (giữ tồn &amp; tự động tạo Phiếu xuất bán) → <strong>Đã xuất kho</strong>. Bấm vào <strong>Mã đơn</strong> để xem chi tiết và thao tác.
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -2272,15 +2315,21 @@ export function WebAdminApp({
                   <input className="input" value={orderFilter.q} onChange={(e) => setOrderFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm theo mã đơn, tên KH, SĐT hoặc SKU..." />
                   <select className="select" value={orderFilter.orderStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, orderStatus: e.target.value }))}>
                     <option value="">Trạng thái đơn: Tất cả</option>
-                    {["DRAFT", "NEW", "CONFIRMED", "PROCESSING", "SHIPPING", "COMPLETED", "CANCELLED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                    {ORDER_STATUS_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                   <select className="select" value={orderFilter.fulfillmentStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, fulfillmentStatus: e.target.value }))}>
                     <option value="">Vận chuyển: Tất cả</option>
-                    {["UNFULFILLED", "NOT_SHIPPED", "PICKING", "DISPATCHED", "SHIPPING", "DELIVERED", "RETURNED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                    {FULFILLMENT_STATUS_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                   <select className="select" value={orderFilter.paymentStatus} onChange={(e) => setOrderFilter((f) => ({ ...f, paymentStatus: e.target.value }))}>
                     <option value="">Thanh toán: Tất cả</option>
-                    {["UNPAID", "PARTIAL", "PAID", "REFUND_PENDING", "REFUNDED"].map((s) => <option key={s} value={s}>{s}</option>)}
+                    {PAYMENT_STATUS_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -2304,15 +2353,9 @@ export function WebAdminApp({
                     </thead>
                     <tbody>
                       {orders.map((o) => {
-                        const isDraft = o.order_status === "DRAFT" || o.order_status === "NEW";
-                        const canConfirm = isDraft && (perms.has("orders.create") || perms.has("orders.cancel_approve"));
-                        const canCancelPreDispatch =
-                          o.order_status !== "CANCELLED" &&
-                          (o.fulfillment_status === "UNFULFILLED" || o.fulfillment_status === "NOT_SHIPPED") &&
-                          (isDraft ? perms.has("orders.create") || perms.has("orders.cancel_approve") : perms.has("orders.cancel_approve"));
-                        const canDirectDelete = isDraft ? perms.has("orders.create") : perms.has("orders.cancel_approve");
                         const ordBadge = formatOrderStatusBadge(o.order_status);
                         const fulBadge = formatFulfillmentBadge(o.fulfillment_status);
+                        const payBadge = formatPaymentStatusBadge(o.payment_status);
                         return (
                           <tr key={o.id}>
                             <td>
@@ -2324,10 +2367,10 @@ export function WebAdminApp({
                             <td className="tabular">{o.customer_phone}</td>
                             <td className="tabular">{o.order_date}</td>
                             <td style={{ fontSize: 12.5, color: "#374151" }}>{o.created_by_name || "—"}</td>
-                            <td><span className={`badge ${ordBadge.cls}`}>{ordBadge.label}</span></td>
+                            <td><span className={`badge ${ordBadge.cls}`} style={{ whiteSpace: "nowrap" }}>{ordBadge.label}</span></td>
                             <td>
                               <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
-                                <span className={`badge ${fulBadge.cls}`}>{fulBadge.label}</span>
+                                <span className={`badge ${fulBadge.cls}`} style={{ whiteSpace: "nowrap" }}>{fulBadge.label}</span>
                                 {o.linked_outbound_no && (
                                   <button
                                     type="button"
@@ -2340,57 +2383,26 @@ export function WebAdminApp({
                                 )}
                               </div>
                             </td>
-                            <td><span className={`badge ${o.payment_status === "PAID" ? "badge-emerald" : o.payment_status === "REFUNDED" ? "badge-teal" : ""}`}>{o.payment_status}</span></td>
+                            <td><span className={`badge ${payBadge.cls}`} style={{ whiteSpace: "nowrap" }}>{payBadge.label}</span></td>
                             <td className="num tabular" style={{ fontWeight: 700 }}>{fmtMoney(o.total_amount, lang)}</td>
                             <td className="num">
-                              <div style={{ display: "inline-flex", justifyContent: "flex-end", gap: 6, flexWrap: "nowrap" }}>
-                                {canConfirm && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary btn-sm"
-                                    onClick={() => void handleConfirmOrder(o)}
-                                  >
-                                    Xác nhận đơn
-                                  </button>
-                                )}
-                                {perms.has("orders.create") && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-outline btn-sm"
-                                    onClick={() => void handleCloneOrder(o)}
-                                  >
-                                    Clone đơn hàng
-                                  </button>
-                                )}
-                                {canCancelPreDispatch && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-danger-outline btn-sm"
-                                    onClick={() => void handleCancelOrder(o)}
-                                  >
-                                    Hủy đơn
-                                  </button>
-                                )}
-                                {isDraft && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-danger-outline btn-sm"
-                                    disabled={!canDirectDelete}
-                                    title={canDirectDelete ? "" : "Đơn đã qua trạng thái Mới — yêu cầu quyền orders.cancel_approve"}
-                                    onClick={async () => {
-                                      try {
-                                        await apiFetch(`/api/inventory/orders/${o.id}`, { method: "DELETE" });
-                                        showToast(`Đã xóa đơn ${o.order_no}.`);
-                                        await refreshData();
-                                      } catch (err) {
-                                        showToast(err instanceof Error ? err.message : "Không thể xóa đơn");
-                                      }
-                                    }}
-                                  >
-                                    Xóa
-                                  </button>
-                                )}
-                              </div>
+                              {perms.has("orders.slip_export") ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-sm"
+                                  onClick={() =>
+                                    setSlipPreview({
+                                      kind: "PROVISIONAL",
+                                      order: o,
+                                      fileBase: `PTT_${o.order_date.replace(/-/g, "")}_${o.order_no}`,
+                                    })
+                                  }
+                                >
+                                  In / Zalo
+                                </button>
+                              ) : (
+                                <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -2407,12 +2419,14 @@ export function WebAdminApp({
             const isDraft = selectedOrder.order_status === "DRAFT" || selectedOrder.order_status === "NEW";
             const isEditingDraft = Boolean(draftOrderEdit && draftOrderEdit.orderId === selectedOrder.id);
             const canConfirm = isDraft && (perms.has("orders.create") || perms.has("orders.cancel_approve"));
+            const canDirectDelete = isDraft && (perms.has("orders.create") || perms.has("orders.cancel_approve"));
             const canCancelPreDispatch =
               selectedOrder.order_status !== "CANCELLED" &&
               (selectedOrder.fulfillment_status === "UNFULFILLED" || selectedOrder.fulfillment_status === "NOT_SHIPPED") &&
               (isDraft ? perms.has("orders.create") || perms.has("orders.cancel_approve") : perms.has("orders.cancel_approve"));
             const ordBadge = formatOrderStatusBadge(selectedOrder.order_status);
             const fulBadge = formatFulfillmentBadge(selectedOrder.fulfillment_status);
+            const payBadge = formatPaymentStatusBadge(selectedOrder.payment_status);
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <button
@@ -2463,16 +2477,25 @@ export function WebAdminApp({
                           className="btn btn-outline"
                           onClick={() => void handleCloneOrder(selectedOrder)}
                         >
-                          Clone đơn hàng
+                          Nhân bản đơn
                         </button>
                       )}
                       {canCancelPreDispatch && (
                         <button
                           type="button"
                           className="btn btn-danger-outline"
-                          onClick={() => void handleCancelOrder(selectedOrder)}
+                          onClick={() => requestCancelOrder(selectedOrder)}
                         >
                           Hủy đơn
+                        </button>
+                      )}
+                      {canDirectDelete && (
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline"
+                          onClick={() => requestDeleteOrder(selectedOrder)}
+                        >
+                          Xóa đơn
                         </button>
                       )}
                       {perms.has("orders.slip_export") && (
@@ -2486,7 +2509,7 @@ export function WebAdminApp({
                             })
                           }
                         >
-                          Phiếu tạm tính (Zalo/In)
+                          In / Zalo (Phiếu tạm tính)
                         </button>
                       )}
                       {(() => {
@@ -2498,7 +2521,7 @@ export function WebAdminApp({
                           <button
                             className="btn btn-primary"
                             disabled={!canRefund}
-                            title={canRefund ? "Thực hiện hoàn tiền" : "Chỉ bật khi đơn hàng Đã hủy, Đã thanh toán và có quyền orders.refund"}
+                            title={canRefund ? "Thực hiện hoàn tiền" : "Chỉ bật khi đơn hàng Đã hủy, Đã thanh toán và có quyền hoàn tiền"}
                             onClick={() => {
                               setRefundTarget(selectedOrder);
                               setRefundForm({ amount: selectedOrder.total_amount, method: "BANK_TRANSFER", transaction_ref: "VCB-20261229-001", note: "" });
@@ -2523,7 +2546,7 @@ export function WebAdminApp({
                         fontSize: 12.5,
                       }}
                     >
-                      <strong>Đơn hàng vừa được nhân bản từ {clonedOrderNotice.sourceOrderNo}</strong> ở trạng thái <code>DRAFT / UNFULFILLED / UNPAID</code> (chưa giữ tồn, chưa sinh phiếu xuất). Vui lòng kiểm tra cột <strong>Tồn khả dụng thực tế (FLOOR_METER)</strong> bên dưới trước khi lưu hoặc bấm <strong>Xác nhận đơn</strong>.
+                      <strong>Đơn hàng vừa được nhân bản từ {clonedOrderNotice.sourceOrderNo}</strong> ở trạng thái <strong>Nháp · Chưa tạo vận đơn · Chưa thanh toán</strong> (chưa giữ tồn, chưa sinh phiếu xuất). Vui lòng kiểm tra cột <strong>Tồn khả dụng thực tế</strong> bên dưới trước khi lưu hoặc bấm <strong>Xác nhận đơn</strong>.
                     </div>
                   )}
 
@@ -2571,7 +2594,7 @@ export function WebAdminApp({
                       Vận chuyển: <span className={`badge ${fulBadge.cls}`} style={{ marginLeft: 6 }}>{fulBadge.label}</span>
                     </div>
                     <div className="card">
-                      Thanh toán: <strong style={{ marginLeft: 6 }}>{selectedOrder.payment_status}</strong>
+                      Thanh toán: <span className={`badge ${payBadge.cls}`} style={{ marginLeft: 6 }}>{payBadge.label}</span>
                     </div>
                   </div>
 
@@ -2632,7 +2655,7 @@ export function WebAdminApp({
                             <tr>
                               <th>Mã SP</th>
                               <th>Tên hàng</th>
-                              <th className="num">Khả dụng thực tế (FLOOR)</th>
+                              <th className="num">Khả dụng thực tế</th>
                               <th className="num">SL đặt</th>
                               <th className="num">Đơn giá</th>
                               <th>Ghi chú dòng</th>
@@ -2738,13 +2761,12 @@ export function WebAdminApp({
                           <thead>
                             <tr>
                               <th>Mã SP</th>
-                              <th>Tên hàng (Snapshot)</th>
-                              <th>Quy cách (Snapshot)</th>
+                              <th>Tên hàng</th>
+                              <th>Quy cách</th>
                               <th>ĐVT</th>
-                              <th className="num">Số bộ</th>
-                              <th className="num">SL</th>
-                              {isDraft && <th className="num">Khả dụng hiện tại (FLOOR)</th>}
-                              <th className="num">Đơn giá (Snapshot)</th>
+                              <th className="num">Số lượng</th>
+                              {isDraft && <th className="num">Khả dụng hiện tại</th>}
+                              <th className="num">Đơn giá</th>
                               <th className="num">Thành tiền</th>
                               <th>Ghi chú</th>
                             </tr>
@@ -2759,7 +2781,6 @@ export function WebAdminApp({
                                   <td>{it.product_name}</td>
                                   <td>{it.pack_spec}</td>
                                   <td>{it.unit}</td>
-                                  <td className="num tabular">{it.sets_qty}</td>
                                   <td className="num tabular">{it.qty}</td>
                                   {isDraft && (
                                     <td className="num tabular">
@@ -2815,9 +2836,9 @@ export function WebAdminApp({
                   <input className="input" value={productFilter.q} onChange={(e) => setProductFilter((f) => ({ ...f, q: e.target.value }))} placeholder="Tìm Mã SP, tên sản phẩm..." />
                   <select className="select" value={productFilter.itemType} onChange={(e) => setProductFilter((f) => ({ ...f, itemType: e.target.value }))}>
                     <option value="">Loại sản phẩm: Tất cả</option>
-                    <option value="FABRIC">Vải (FABRIC)</option>
-                    <option value="ACCESSORY">Phụ kiện (ACCESSORY)</option>
-                    <option value="SERVICE">Dịch vụ (SERVICE)</option>
+                    <option value="FABRIC">Vải</option>
+                    <option value="ACCESSORY">Phụ kiện</option>
+                    <option value="SERVICE">Dịch vụ</option>
                   </select>
                   <select
                     className="select"
@@ -2865,12 +2886,12 @@ export function WebAdminApp({
                                   <span>{p.name}</span>
                                 </div>
                               </td>
-                              <td><span className="badge">{p.item_type}</span></td>
+                              <td><span className="badge">{formatItemTypeLabel(p.item_type)}</span></td>
                               <td className="tabular">{p.width_cm ? `${p.width_cm} cm` : "—"}</td>
                               <td>{p.pack_spec} / {p.unit}</td>
                               <td className="num tabular">{factor}</td>
                               <td>
-                                <span className={`badge ${p.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`}>
+                                <span className={`badge ${p.status === "ACTIVE" ? "badge-emerald" : "badge-rose"}`} style={{ whiteSpace: "nowrap" }}>
                                   {p.status === "ACTIVE" ? "Đang kinh doanh" : "Ngừng kinh doanh"}
                                 </span>
                               </td>
@@ -2899,9 +2920,8 @@ export function WebAdminApp({
                                     <button
                                       type="button"
                                       className="btn btn-danger-outline btn-sm"
-                                      disabled={hasTx}
-                                      title={hasTx ? FR_PROD_DELETE_LOCKED_MESSAGE : "Xóa sản phẩm chưa phát sinh giao dịch"}
-                                      onClick={() => void handleDeleteProduct(p)}
+                                      title={hasTx ? FR_PROD_DELETE_LOCKED_MESSAGE : "Xóa sản phẩm"}
+                                      onClick={() => requestDeleteProduct(p)}
                                     >
                                       Xóa
                                     </button>
@@ -2924,13 +2944,44 @@ export function WebAdminApp({
                 ← Quay lại danh sách sản phẩm
               </button>
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <h2 style={{ margin: 0 }}>{selectedProduct.sku_code} — {selectedProduct.name}</h2>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {(perms.has("products.create") || perms.has("products.manage_approve")) && (
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => openEditProductModal(selectedProduct)}
+                      >
+                        Sửa sản phẩm
+                      </button>
+                    )}
+                    {(perms.has("products.create") || perms.has("products.manage_approve")) && (
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => void handleToggleProductStatus(selectedProduct)}
+                      >
+                        {selectedProduct.status === "ACTIVE" ? "Ngừng kinh doanh" : "Kích hoạt lại"}
+                      </button>
+                    )}
+                    {perms.has("products.delete_unused") && (
+                      <button
+                        type="button"
+                        className="btn btn-danger-outline"
+                        onClick={() => requestDeleteProduct(selectedProduct)}
+                      >
+                        Xóa sản phẩm
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <div style={{ fontSize: 13, color: "#4B5563" }}>
-                  Loại: <strong>{selectedProduct.item_type}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "N/A"}</strong> • Quy cách: <strong>{selectedProduct.pack_spec}</strong> • ĐVT: <strong>{selectedProduct.unit}</strong> • Hệ số: <strong>{selectedProduct.conversion_factor ?? 1}</strong>
+                  Loại: <strong>{formatItemTypeLabel(selectedProduct.item_type)}</strong> • Khổ: <strong>{selectedProduct.width_cm ? `${selectedProduct.width_cm}cm` : "—"}</strong> • Quy cách: <strong>{selectedProduct.pack_spec}</strong> • ĐVT: <strong>{selectedProduct.unit}</strong> • Hệ số: <strong>{selectedProduct.conversion_factor ?? 1}</strong>
                 </div>
                 <div className="kpi-grid">
                   <div className="kpi-card">
-                    <div className="kpi-label">Tồn thực tế (NUMERIC 12,2)</div>
+                    <div className="kpi-label">Tồn thực tế</div>
                     <div className="kpi-value">{selectedProduct.on_hand_qty} {selectedProduct.unit}</div>
                   </div>
                   <div className="kpi-card">
@@ -2938,7 +2989,7 @@ export function WebAdminApp({
                     <div className="kpi-value" style={{ color: "#b45309" }}>{selectedProduct.reserved_qty} {selectedProduct.unit}</div>
                   </div>
                   <div className="kpi-card">
-                    <div className="kpi-label">Khả dụng bán (FLOOR_METER)</div>
+                    <div className="kpi-label">Khả dụng bán</div>
                     <div className="kpi-value" style={{ color: "#047857" }}>
                       {selectedProduct.sellable_qty ?? Math.floor(Math.max(0, selectedProduct.on_hand_qty - selectedProduct.reserved_qty))} {selectedProduct.unit}
                     </div>
@@ -2978,7 +3029,6 @@ export function WebAdminApp({
                         <th>Loại</th>
                         <th>NCC</th>
                         <th>Ngày nhập</th>
-                        <th>Chi tiết SKU</th>
                         <th>Trạng thái</th>
                         <th className="num">Thao tác</th>
                       </tr>
@@ -2986,23 +3036,6 @@ export function WebAdminApp({
                     <tbody>
                       {inboundList.map((doc) => {
                         const badge = formatDocStatusBadge(doc.doc_status);
-                        const isDraft = doc.doc_status === "NEW" || doc.doc_status === "DRAFT";
-                        const isPending = doc.doc_status === "PENDING";
-                        const isConfirmed = doc.doc_status === "CONFIRMED";
-                        const isCancelled = doc.doc_status === "CANCELLED";
-                        const canEditOrDelete =
-                          (isDraft && (perms.has("inbound.create") || perms.has("inbound.cancel_approve"))) ||
-                          (isPending && perms.has("inbound.cancel_approve"));
-                        const within1Month = isWithinOneMonthClient(doc.doc_date);
-                        const lockHint = isCancelled
-                          ? "Chứng từ đã hủy (CANCELLED) chỉ được xem chi tiết."
-                          : isConfirmed
-                            ? within1Month
-                              ? "Phiếu đã xác nhận không thể sửa/xóa trực tiếp — hãy gửi yêu cầu hồi tố (<= 1 tháng)."
-                              : "Chứng từ đã quá 1 tháng — bị khóa sửa/hủy hồi tố."
-                            : isPending
-                              ? "Phiếu chờ duyệt yêu cầu quyền inbound.cancel_approve."
-                              : "Thiếu quyền thao tác phiếu nhập.";
                         return (
                           <tr key={doc.id}>
                             <td style={{ fontWeight: 700, fontFamily: "monospace" }}>
@@ -3013,62 +3046,19 @@ export function WebAdminApp({
                             <td><span className="badge">{doc.is_leftover_return ? "Vải dư nhập lại" : "Nhập NCC"}</span></td>
                             <td>{doc.supplier_name ?? doc.supplier_code ?? "—"}</td>
                             <td className="tabular">{doc.doc_date}</td>
-                            <td>{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
-                            <td><span className={`badge ${badge.cls}`}>{badge.label}</span></td>
+                            <td><span className={`badge ${badge.cls}`} style={{ whiteSpace: "nowrap" }}>{badge.label}</span></td>
                             <td className="num">
-                              <div style={{ display: "inline-flex", justifyContent: "flex-end", gap: 6, flexWrap: "nowrap" }}>
+                              {perms.has("inbound.slip_export") ? (
                                 <button
                                   type="button"
                                   className="btn btn-outline btn-sm"
-                                  onClick={() => void openDocDetail("INBOUND", doc)}
+                                  onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}
                                 >
-                                  Xem chi tiết
+                                  In / Zalo
                                 </button>
-                                {(isDraft || isPending) && perms.has("inbound.confirm") && (
-                                  <button className="btn btn-emerald btn-sm" onClick={() => handleConfirmInbound(doc.id)}>
-                                    Xác nhận nhập
-                                  </button>
-                                )}
-                                {canEditOrDelete && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="btn btn-outline btn-sm"
-                                      onClick={() => openDocEditModal("INBOUND", doc)}
-                                    >
-                                      Sửa
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn btn-danger-outline btn-sm"
-                                      onClick={() => void handleDeleteDoc("INBOUND", doc)}
-                                    >
-                                      Xóa
-                                    </button>
-                                  </>
-                                )}
-                                {isConfirmed && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-outline btn-sm"
-                                    disabled={!within1Month}
-                                    title={lockHint}
-                                    onClick={() => openRetroactiveForDoc("INBOUND", doc)}
-                                  >
-                                    Sửa/Hủy hồi tố
-                                  </button>
-                                )}
-                                {!canEditOrDelete && !isConfirmed && (
-                                  <button type="button" className="btn btn-outline btn-sm" disabled title={lockHint}>
-                                    Sửa
-                                  </button>
-                                )}
-                                {perms.has("inbound.slip_export") && (
-                                  <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "INBOUND", doc, fileBase: `PN_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
-                                    In / Zalo
-                                  </button>
-                                )}
-                              </div>
+                              ) : (
+                                <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -3133,11 +3123,11 @@ export function WebAdminApp({
                     onChange={(e) => setOutboundFilter((f) => ({ ...f, status: e.target.value }))}
                   >
                     <option value="">Trạng thái: Tất cả</option>
-                    <option value="DRAFT">Nháp (DRAFT)</option>
-                    <option value="NEW">Mới (NEW)</option>
-                    <option value="PENDING">Chờ duyệt (PENDING)</option>
-                    <option value="CONFIRMED">Đã xác nhận (CONFIRMED)</option>
-                    <option value="CANCELLED">Đã hủy (CANCELLED)</option>
+                    {DOC_STATUS_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                   <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <input
@@ -3170,7 +3160,6 @@ export function WebAdminApp({
                         <th>Đơn tham chiếu</th>
                         <th>Người nhận</th>
                         <th>Ngày xuất</th>
-                        <th>Chi tiết</th>
                         <th>Trạng thái</th>
                         <th className="num">Thao tác</th>
                       </tr>
@@ -3178,7 +3167,7 @@ export function WebAdminApp({
                     <tbody>
                       {outboundList.length === 0 ? (
                         <tr>
-                          <td colSpan={8} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
+                          <td colSpan={7} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
                             Không có phiếu xuất kho nào khớp bộ lọc hiện tại.
                           </td>
                         </tr>
@@ -3188,23 +3177,6 @@ export function WebAdminApp({
                           const reasonBadge = formatOutboundReasonBadge(doc.outbound_reason, isDisp);
                           const badge = formatDocStatusBadge(doc.doc_status);
                           const sourceOrderCode = doc.source_order_code ?? doc.ref_order_code;
-                          const isDraft = doc.doc_status === "NEW" || doc.doc_status === "DRAFT";
-                          const isPending = doc.doc_status === "PENDING";
-                          const isConfirmed = doc.doc_status === "CONFIRMED";
-                          const isCancelled = doc.doc_status === "CANCELLED";
-                          const canEditOrDelete =
-                            (isDraft && (perms.has("outbound.create") || perms.has("outbound.cancel_approve"))) ||
-                            (isPending && perms.has("outbound.cancel_approve"));
-                          const within1Month = isWithinOneMonthClient(doc.doc_date);
-                          const lockHint = isCancelled
-                            ? "Chứng từ đã hủy (CANCELLED) chỉ được xem chi tiết."
-                            : isConfirmed
-                              ? within1Month
-                                ? "Phiếu đã xác nhận không thể sửa/xóa trực tiếp — hãy gửi yêu cầu hồi tố (<= 1 tháng)."
-                                : "Chứng từ đã quá 1 tháng — bị khóa sửa/hủy hồi tố."
-                              : isPending
-                                ? "Phiếu chờ duyệt yêu cầu quyền outbound.cancel_approve."
-                                : "Thiếu quyền thao tác phiếu xuất.";
                           return (
                             <tr key={doc.id}>
                               <td style={{ fontWeight: 700, fontFamily: "monospace" }}>
@@ -3213,7 +3185,7 @@ export function WebAdminApp({
                                 </button>
                               </td>
                               <td>
-                                <span className={`badge ${reasonBadge.cls}`}>
+                                <span className={`badge ${reasonBadge.cls}`} style={{ whiteSpace: "nowrap" }}>
                                   {reasonBadge.label}
                                 </span>
                               </td>
@@ -3233,62 +3205,19 @@ export function WebAdminApp({
                               </td>
                               <td>{doc.receiver_name ?? "—"}</td>
                               <td className="tabular">{doc.doc_date}</td>
-                              <td className="tabular">{doc.items.map((i) => `${i.sku_code} (${i.qty}${i.unit})`).join(", ")}</td>
-                              <td><span className={`badge ${badge.cls}`}>{badge.label}</span></td>
+                              <td><span className={`badge ${badge.cls}`} style={{ whiteSpace: "nowrap" }}>{badge.label}</span></td>
                               <td className="num">
-                                <div style={{ display: "inline-flex", justifyContent: "flex-end", gap: 6, flexWrap: "nowrap" }}>
+                                {perms.has("outbound.slip_export") ? (
                                   <button
                                     type="button"
                                     className="btn btn-outline btn-sm"
-                                    onClick={() => void openDocDetail("OUTBOUND", doc)}
+                                    onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}
                                   >
-                                    Xem chi tiết
+                                    In / Zalo
                                   </button>
-                                  {(isDraft || isPending) && perms.has("outbound.confirm") && (
-                                    <button className="btn btn-primary btn-sm" onClick={() => openConfirmOutboundFlow(doc)}>
-                                      {isDisp ? "Xác nhận hủy (B2)" : "Xác nhận xuất"}
-                                    </button>
-                                  )}
-                                  {canEditOrDelete && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="btn btn-outline btn-sm"
-                                        onClick={() => openDocEditModal("OUTBOUND", doc)}
-                                      >
-                                        Sửa
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="btn btn-danger-outline btn-sm"
-                                        onClick={() => void handleDeleteDoc("OUTBOUND", doc)}
-                                      >
-                                        Xóa
-                                      </button>
-                                    </>
-                                  )}
-                                  {isConfirmed && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-outline btn-sm"
-                                      disabled={!within1Month}
-                                      title={lockHint}
-                                      onClick={() => openRetroactiveForDoc("OUTBOUND", doc)}
-                                    >
-                                      Sửa/Hủy hồi tố
-                                    </button>
-                                  )}
-                                  {!canEditOrDelete && !isConfirmed && (
-                                    <button type="button" className="btn btn-outline btn-sm" disabled title={lockHint}>
-                                      Sửa
-                                    </button>
-                                  )}
-                                  {perms.has("outbound.slip_export") && (
-                                    <button className="btn btn-outline btn-sm" onClick={() => setSlipPreview({ kind: "OUTBOUND", doc, fileBase: `PX_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}` })}>
-                                      In / Zalo
-                                    </button>
-                                  )}
-                                </div>
+                                ) : (
+                                  <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                                )}
                               </td>
                             </tr>
                           );
@@ -3308,7 +3237,7 @@ export function WebAdminApp({
                 <div>
                   <h2 style={{ margin: 0, fontSize: 20 }}>Khu chờ hủy &amp; Báo cáo xuất hủy</h2>
                   <p style={{ margin: "4px 0 0", fontSize: 12, color: "#4B5563" }}>
-                    Theo dõi quy tắc bán mét nguyên <code>FLOOR_METER</code>, đề xuất xuất hủy vải lẻ (&lt; 1m) và quy trình gộp duyệt xuất hủy 2 bước (<code>IS_DISPOSAL = TRUE</code>).
+                    {DISPOSAL_HEADER_DESCRIPTION}
                   </p>
                 </div>
                 {perms.has("outbound.view") && menuVisibility.outbound && (
@@ -3371,7 +3300,7 @@ export function WebAdminApp({
                         Đề xuất xuất hủy vải lẻ (&lt; 1m) ({oddLotOverview.suggestions.length})
                       </strong>
                       <div style={{ fontSize: 12, color: "#713f12" }}>
-                        Phát hiện tự động phần lẻ <code>qty - FLOOR(qty)</code>. Bước 1: Tạo phiếu xuất hủy (<code>IS_DISPOSAL = TRUE</code>) → Bước 2: Xác nhận xuất hủy tại danh sách phiếu xuất bên dưới.
+                        Phát hiện tự động phần vải lẻ (&lt; 1m). Bước 1: Tạo phiếu xuất hủy → Bước 2: Mở chi tiết phiếu tại mục Phiếu xuất kho để xác nhận hủy.
                       </div>
                     </div>
                   </div>
@@ -4317,7 +4246,7 @@ export function WebAdminApp({
               <div><label style={{ fontSize: 11.5 }}>Nhân viên phụ trách</label><input className="input" value={orderForm.salesperson_name} onChange={(e) => setOrderForm((f) => ({ ...f, salesperson_name: e.target.value }))} /></div>
               <div style={{ gridColumn: "1 / -1" }}><label style={{ fontSize: 11.5 }}>Tài khoản thanh toán</label><input className="input" value={orderForm.bank_account_info} onChange={(e) => setOrderForm((f) => ({ ...f, bank_account_info: e.target.value }))} /></div>
               <div style={{ gridColumn: "1 / -1" }}>
-                <label style={{ fontSize: 11.5 }}>Tìm nhanh SKU (debounce 250ms)</label>
+                <label style={{ fontSize: 11.5 }}>Tìm nhanh mã vải hoặc tên màu</label>
                 <input className="input" value={orderSkuSearch} onChange={(e) => setOrderSkuSearch(e.target.value)} placeholder="Gõ mã vải hoặc tên màu..." />
               </div>
               <div style={{ gridColumn: "1 / -1" }}>
@@ -4331,8 +4260,7 @@ export function WebAdminApp({
                 </select>
               </div>
               <div><label style={{ fontSize: 11.5 }}>Quy cách</label><input className="input" value={orderForm.pack_spec} onChange={(e) => setOrderForm((f) => ({ ...f, pack_spec: e.target.value }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>Số bộ</label><input type="number" className="input" value={orderForm.sets_qty} onChange={(e) => setOrderForm((f) => ({ ...f, sets_qty: Number(e.target.value) }))} /></div>
-              <div><label style={{ fontSize: 11.5 }}>Số lượng (SL)</label><input type="number" step="0.01" className="input" value={orderForm.qty} onChange={(e) => setOrderForm((f) => ({ ...f, qty: Number(e.target.value) }))} /></div>
+              <div><label style={{ fontSize: 11.5 }}>Số lượng</label><input type="number" step="0.01" className="input" value={orderForm.qty} onChange={(e) => setOrderForm((f) => ({ ...f, qty: Number(e.target.value) }))} /></div>
               <div><label style={{ fontSize: 11.5 }}>Đơn giá</label><input type="number" className="input" value={orderForm.unit_price} onChange={(e) => setOrderForm((f) => ({ ...f, unit_price: Number(e.target.value) }))} /></div>
               <div><label style={{ fontSize: 11.5 }}>CK (%)</label><input type="number" step="0.01" className="input" value={orderForm.discount_pct} onChange={(e) => setOrderForm((f) => ({ ...f, discount_pct: Number(e.target.value) }))} /></div>
               <div><label style={{ fontSize: 11.5 }}>GTGT (%)</label><input type="number" step="0.01" className="input" value={orderForm.vat_pct} onChange={(e) => setOrderForm((f) => ({ ...f, vat_pct: Number(e.target.value) }))} /></div>
@@ -4705,7 +4633,7 @@ export function WebAdminApp({
                   }}
                 >
                   {within1Month
-                    ? "Phiếu đã xác nhận (CONFIRMED) không thể sửa/xóa trực tiếp. Trong hạn <= 1 tháng, bạn có thể gửi yêu cầu sửa/hủy hồi tố để phê duyệt và ghi audit log."
+                    ? "Phiếu đã xác nhận không thể sửa/xóa trực tiếp. Trong hạn ≤ 1 tháng, bạn có thể gửi yêu cầu sửa/hủy hồi tố để phê duyệt và ghi nhật ký."
                     : "Chứng từ đã xác nhận quá 1 tháng — bị khóa cứng sửa/hủy hồi tố theo chính sách kế toán kho."}
                 </div>
               )}
@@ -4720,11 +4648,32 @@ export function WebAdminApp({
                     fontSize: 12.5,
                   }}
                 >
-                  Chứng từ đã hủy (CANCELLED) chỉ được phép xem chi tiết để bảo toàn dấu vết kiểm toán.
+                  Chứng từ đã hủy chỉ được phép xem chi tiết để bảo toàn dấu vết kiểm toán.
                 </div>
               )}
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                {(isDraft || isPending) && kind === "INBOUND" && perms.has("inbound.confirm") && (
+                  <button
+                    type="button"
+                    className="btn btn-emerald"
+                    onClick={() => void handleConfirmInbound(doc.id)}
+                  >
+                    Xác nhận nhập
+                  </button>
+                )}
+                {(isDraft || isPending) && kind === "OUTBOUND" && perms.has("outbound.confirm") && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setDetailDoc(null);
+                      openConfirmOutboundFlow(doc);
+                    }}
+                  >
+                    {Boolean(doc.is_disposal) || doc.outbound_reason === "DISPOSAL" ? "Xác nhận hủy" : "Xác nhận xuất"}
+                  </button>
+                )}
                 {canEditOrDelete && (
                   <>
                     <button
@@ -4737,7 +4686,7 @@ export function WebAdminApp({
                     <button
                       type="button"
                       className="btn btn-danger-outline"
-                      onClick={() => void handleDeleteDoc(kind, doc)}
+                      onClick={() => requestDeleteDoc(kind, doc)}
                     >
                       Xóa phiếu
                     </button>
@@ -4750,6 +4699,23 @@ export function WebAdminApp({
                     onClick={() => openRetroactiveForDoc(kind, doc)}
                   >
                     Gửi yêu cầu sửa/hủy hồi tố (≤ 1 tháng)
+                  </button>
+                )}
+                {((kind === "INBOUND" && perms.has("inbound.slip_export")) ||
+                  (kind === "OUTBOUND" && perms.has("outbound.slip_export"))) && (
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={() => {
+                      setDetailDoc(null);
+                      setSlipPreview({
+                        kind,
+                        doc,
+                        fileBase: `${kind === "INBOUND" ? "PN" : "PX"}_${doc.doc_date.replace(/-/g, "")}_${doc.document_no}`,
+                      });
+                    }}
+                  >
+                    In / Zalo
                   </button>
                 )}
                 <button type="button" className="btn btn-outline" onClick={() => setDetailDoc(null)}>
@@ -5123,7 +5089,7 @@ export function WebAdminApp({
                   <table className="slip-table">
                     <thead>
                       <tr>
-                        <th>Mã hàng</th><th>Tên hàng</th><th>ĐVT</th><th>Quy cách</th><th style={{ textAlign: "right" }}>Số bộ</th><th style={{ textAlign: "right" }}>SL</th><th style={{ textAlign: "right" }}>Đơn giá</th><th style={{ textAlign: "right" }}>Thành tiền</th>
+                        <th>Mã hàng</th><th>Tên hàng</th><th>ĐVT</th><th>Quy cách</th><th style={{ textAlign: "right" }}>Số lượng</th><th style={{ textAlign: "right" }}>Đơn giá</th><th style={{ textAlign: "right" }}>Thành tiền</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -5133,7 +5099,6 @@ export function WebAdminApp({
                           <td>{it.product_name}</td>
                           <td>{it.unit}</td>
                           <td>{it.pack_spec}</td>
-                          <td style={{ textAlign: "right" }}>{it.sets_qty}</td>
                           <td style={{ textAlign: "right", fontWeight: 700 }}>{it.qty}</td>
                           <td style={{ textAlign: "right" }}>{it.unit_price.toLocaleString("vi-VN")}</td>
                           <td style={{ textAlign: "right", fontWeight: 700 }}>{it.total_price.toLocaleString("vi-VN")}</td>
@@ -5161,7 +5126,7 @@ export function WebAdminApp({
                         <div>Số phiếu: {slipPreview.doc.document_no} • Ngày: {slipPreview.doc.doc_date}</div>
                       </div>
                     </div>
-                    <div style={{ fontWeight: 800 }}>{slipPreview.doc.doc_status}</div>
+                    <div style={{ fontWeight: 800 }}>{formatDocStatusBadge(slipPreview.doc.doc_status).label}</div>
                   </div>
                   <table className="slip-table">
                     <thead><tr><th>Mã SP</th><th>Tên & Màu</th><th>Quy cách</th><th style={{ textAlign: "right" }}>SL</th><th>ĐVT</th></tr></thead>
@@ -5183,6 +5148,29 @@ export function WebAdminApp({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmDialogState)}
+        title={confirmDialogState?.spec.title ?? ""}
+        itemLabel={confirmDialogState?.spec.itemLabel ?? ""}
+        description={confirmDialogState?.spec.description ?? ""}
+        confirmLabel={confirmDialogState?.spec.confirmLabel ?? "Xác nhận"}
+        blockedReason={confirmDialogState?.spec.blockedReason ?? null}
+        reasonInputLabel={
+          confirmDialogState?.spec.requireReasonInput
+            ? "Lý do hủy đơn (tùy chọn)"
+            : undefined
+        }
+        reasonValue={confirmDialogState?.reason ?? ""}
+        onReasonChange={(val) =>
+          setConfirmDialogState((prev) => (prev ? { ...prev, reason: val } : null))
+        }
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmDialogState(null);
+        }}
+        onConfirm={executeConfirmDialog}
+      />
 
       {toast && <div className="toast">{toast}</div>}
     </div>

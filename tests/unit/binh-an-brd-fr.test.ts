@@ -389,10 +389,10 @@ describe("BRD Approved Specs: FR-PROD, FR-AVAIL, FR-SYS-MENU & Login Visuals", (
     expect(webAdminUi).toContain("TỔNG CỘNG");
     expect(webAdminUi).toContain('title="Sẽ mở ở Phase 2"');
 
-    // FR-GRN & FR-GIN: Xem chi tiết on both Inbound and Outbound rows
+    // FR-GRN & FR-GIN: Clicking document code opens detail modal (no standalone "Xem chi tiết" button in list rows)
     expect(webAdminUi).toContain('openDocDetail("INBOUND", doc)');
     expect(webAdminUi).toContain('openDocDetail("OUTBOUND", doc)');
-    expect(webAdminUi).toContain("Xem chi tiết");
+    expect(webAdminUi).not.toContain("Xem chi tiết");
 
     // FR-PROD UI: Products section omits Tem gốc and Vị trí kho mặc định columns/inputs
     const prodSectionStart = webAdminUi.indexOf('{section === "products" && !selectedProduct');
