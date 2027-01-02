@@ -35,7 +35,7 @@ import type {
 } from "@connector-platform/inventory";
 import type { SlipPreviewState } from "./sections/SlipPreviewModal";
 import type { RbacMetadataPayload } from "./sections/UsersRbacSection";
-import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
+import { InlineUpdatingIndicator } from "./InlineUpdatingIndicator";
 import {
   CLIENT_CACHE_WIPE_STORAGE_KEY,
   buildClientCacheKey,
@@ -43,8 +43,12 @@ import {
   type ClientCacheScope,
 } from "@/lib/client-list-cache";
 
-function SectionSkeleton({ label }: { label: string }) {
-  return <TableSkeleton title={label} columns={8} rows={6} showHeader showToolbar={false} />;
+function SectionLoadingNotice({ label }: { label: string }) {
+  return (
+    <div className="card" style={{ padding: 14 }}>
+      <InlineUpdatingIndicator label={`Đang tải ${label}...`} />
+    </div>
+  );
 }
 
 const SlipPreviewModal = dynamic(() => import("./sections/SlipPreviewModal"), {
@@ -52,7 +56,7 @@ const SlipPreviewModal = dynamic(() => import("./sections/SlipPreviewModal"), {
   loading: () => (
     <div className="modal-backdrop">
       <div className="modal-box" style={{ maxWidth: 420, textAlign: "center", padding: 24 }}>
-        Đang tải bản xem trước phiếu...
+        <InlineUpdatingIndicator label="Đang tải bản xem trước phiếu..." />
       </div>
     </div>
   ),
@@ -60,17 +64,17 @@ const SlipPreviewModal = dynamic(() => import("./sections/SlipPreviewModal"), {
 
 const DisposalSection = dynamic(() => import("./sections/DisposalSection"), {
   ssr: false,
-  loading: () => <SectionSkeleton label="Khu chờ hủy & Báo cáo xuất hủy" />,
+  loading: () => <SectionLoadingNotice label="Khu chờ hủy & Báo cáo xuất hủy" />,
 });
 
 const EodRetroactiveSection = dynamic(() => import("./sections/EodRetroactiveSection"), {
   ssr: false,
-  loading: () => <SectionSkeleton label="Duyệt hồi tố & Chốt sổ NXT 22h" />,
+  loading: () => <SectionLoadingNotice label="Duyệt hồi tố & Chốt sổ NXT 22h" />,
 });
 
 const UsersRbacSection = dynamic(() => import("./sections/UsersRbacSection"), {
   ssr: false,
-  loading: () => <SectionSkeleton label="Tài khoản & Phân quyền" />,
+  loading: () => <SectionLoadingNotice label="Tài khoản & Phân quyền" />,
 });
 import {
   CLIENT_MENU_DEFINITIONS as MENU_DEFINITIONS,
@@ -232,7 +236,6 @@ export function WebAdminApp({
   >({});
 
   // Data states
-  const [loadedTabs, setLoadedTabs] = useState<Partial<Record<MenuKey, boolean>>>({});
   const [fetchingTabs, setFetchingTabs] = useState<Partial<Record<MenuKey, boolean>>>({});
   const [nxtRows, setNxtRows] = useState<NxtRow[]>([]);
   const [products, setProducts] = useState<ProductMasterDto[]>([]);
@@ -585,17 +588,11 @@ export function WebAdminApp({
 
   const endTabFetch = useCallback((tab: MenuKey) => {
     setFetchingTabs((prev) => (prev[tab] ? { ...prev, [tab]: false } : prev));
-    setLoadedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
   }, []);
 
-  const isTabFirstLoad = useCallback(
-    (tab: MenuKey): boolean => !loadedTabs[tab] && Boolean(fetchingTabs[tab] || !permsLoaded || !isActorReady),
-    [fetchingTabs, isActorReady, loadedTabs, permsLoaded],
-  );
-
   const isTabUpdating = useCallback(
-    (tab: MenuKey): boolean => Boolean(loadedTabs[tab] && fetchingTabs[tab]),
-    [fetchingTabs, loadedTabs],
+    (tab: MenuKey): boolean => Boolean(fetchingTabs[tab]),
+    [fetchingTabs],
   );
 
   // Per-tab isolated SWR loaders (instant cached tab switches + background revalidation when stale)
@@ -610,7 +607,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<NxtRow[]>(cacheKey);
     if (cached) {
       setNxtRows(cached.data);
-      setLoadedTabs((prev) => (prev.nxt ? prev : { ...prev, nxt: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("nxt");
@@ -645,7 +641,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<ProductMasterDto[]>(cacheKey);
     if (cached) {
       setProducts(cached.data);
-      setLoadedTabs((prev) => (prev.products ? prev : { ...prev, products: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("products");
@@ -675,7 +670,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<OrderRecord[]>(cacheKey);
     if (cached) {
       setOrders(cached.data);
-      setLoadedTabs((prev) => (prev.orders ? prev : { ...prev, orders: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("orders");
@@ -708,7 +702,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<InventoryDocumentRecord[]>(cacheKey);
     if (cached) {
       setInboundList(cached.data);
-      setLoadedTabs((prev) => (prev.inbound ? prev : { ...prev, inbound: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("inbound");
@@ -739,7 +732,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<InventoryDocumentRecord[]>(cacheKey);
     if (cached) {
       setOutboundList(cached.data);
-      setLoadedTabs((prev) => (prev.outbound ? prev : { ...prev, outbound: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("outbound");
@@ -776,7 +768,6 @@ export function WebAdminApp({
     if (cached) {
       setOddLotOverview(cached.data.oddLots);
       setDisposalHoldReport(cached.data.holds);
-      setLoadedTabs((prev) => (prev.disposal ? prev : { ...prev, disposal: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("disposal");
@@ -811,7 +802,6 @@ export function WebAdminApp({
       setDailySnapshots(cached.data.snaps);
       setJobRuns(cached.data.jobs);
       setRetroRequests(cached.data.retros);
-      setLoadedTabs((prev) => (prev.eod ? prev : { ...prev, eod: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("eod");
@@ -847,7 +837,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<RbacMetadataPayload>(cacheKey);
     if (cached) {
       setRbacMeta(cached.data);
-      setLoadedTabs((prev) => (prev.users ? prev : { ...prev, users: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("users");
@@ -869,7 +858,6 @@ export function WebAdminApp({
     if (cached) {
       setNotificationsList(cached.data.items ?? []);
       setUnreadNotiCount(Number(cached.data.unread_count ?? 0));
-      setLoadedTabs((prev) => (prev.notifications ? prev : { ...prev, notifications: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     beginTabFetch("notifications");
@@ -952,7 +940,6 @@ export function WebAdminApp({
     const cached = inventoryListCache.get<AvailableStockPage>(cacheKey);
     if (cached) {
       setAvailableStockPage(cached.data);
-      setLoadedTabs((prev) => (prev.available_stock ? prev : { ...prev, available_stock: true }));
       if (!cached.isStale && !opts?.force) return;
     }
     setAvailableStockLoading(true);
@@ -2591,16 +2578,12 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {isTabFirstLoad("available_stock") && !availableStockPage ? (
-                        Array.from({ length: 6 }).map((_, rIdx) => (
-                          <tr key={`avail-skel-${rIdx}`} aria-hidden="true">
-                            {Array.from({ length: 12 }).map((__, cIdx) => (
-                              <td key={cIdx}>
-                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 4 ? "85%" : "68%" }} />
-                              </td>
-                            ))}
-                          </tr>
-                        ))
+                      {availableStockLoading && !availableStockPage ? (
+                        <tr>
+                          <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
+                            Đang tải dữ liệu tồn khả dụng...
+                          </td>
+                        </tr>
                       ) : (availableStockPage?.items.length ?? 0) === 0 ? (
                         <tr>
                           <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
@@ -2812,9 +2795,6 @@ export function WebAdminApp({
                 </div>
               </div>
 
-              {isTabFirstLoad("nxt") ? (
-                <TableSkeleton columns={13} rows={8} showHeader={false} showToolbar={false} />
-              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -2873,7 +2853,6 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
-              )}
             </div>
           )}
 
@@ -2940,17 +2919,7 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {isTabFirstLoad("orders") ? (
-                        Array.from({ length: 6 }).map((_, rIdx) => (
-                          <tr key={`ord-skel-${rIdx}`} aria-hidden="true">
-                            {Array.from({ length: 10 }).map((__, cIdx) => (
-                              <td key={cIdx}>
-                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 1 ? "86%" : "70%" }} />
-                              </td>
-                            ))}
-                          </tr>
-                        ))
-                      ) : orders.map((o) => {
+                      {orders.map((o) => {
                         const ordBadge = formatOrderStatusBadge(o.order_status);
                         const fulBadge = formatFulfillmentBadge(o.fulfillment_status);
                         const payBadge = formatPaymentStatusBadge(o.payment_status);
@@ -3464,17 +3433,7 @@ export function WebAdminApp({
                       </tr>
                     </thead>
                     <tbody>
-                      {isTabFirstLoad("products") ? (
-                        Array.from({ length: 6 }).map((_, rIdx) => (
-                          <tr key={`prod-skel-${rIdx}`} aria-hidden="true">
-                            {Array.from({ length: 8 }).map((__, cIdx) => (
-                              <td key={cIdx}>
-                                <div className="animate-pulse skeleton-bar-soft" style={{ height: 13, width: cIdx === 1 ? "86%" : "68%" }} />
-                              </td>
-                            ))}
-                          </tr>
-                        ))
-                      ) : products
+                      {products
                         .filter((p) => productFilter.status === "ALL" || p.status === productFilter.status)
                         .map((p) => {
                           const hasTx = (p.tx_count ?? 0) > 0;
@@ -3632,9 +3591,6 @@ export function WebAdminApp({
                 </div>
               </div>
 
-              {isTabFirstLoad("inbound") ? (
-                <TableSkeleton columns={6} rows={6} showHeader={false} showToolbar={false} />
-              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -3688,7 +3644,6 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
-              )}
             </div>
           )}
 
@@ -3773,9 +3728,6 @@ export function WebAdminApp({
               </div>
 
               {/* Single Unified Outbound Slips Table */}
-              {isTabFirstLoad("outbound") ? (
-                <TableSkeleton columns={7} rows={6} showHeader={false} showToolbar={false} />
-              ) : (
               <div className="card-table">
                 <div className="table-scroll">
                   <table className="data-table">
@@ -3859,7 +3811,6 @@ export function WebAdminApp({
                   </table>
                 </div>
               </div>
-              )}
             </div>
           )}
 
@@ -3871,35 +3822,31 @@ export function WebAdminApp({
                   <InlineUpdatingIndicator />
                 </div>
               )}
-              {isTabFirstLoad("disposal") ? (
-                <TableSkeleton title="Khu chờ hủy & Báo cáo xuất hủy" columns={9} rows={6} showToolbar={false} />
-              ) : (
-                <DisposalSection
-                  headerDescription={DISPOSAL_HEADER_DESCRIPTION}
-                  oddLotOverview={oddLotOverview}
-                  disposalHoldReport={disposalHoldReport}
-                  holdFilter={holdFilter}
-                  selectedHoldIds={selectedHoldIds}
-                  canSeeCost={canSeeCost}
-                  lang={lang}
-                  perms={perms}
-                  menuVisibility={menuVisibility}
-                  onOpenOutboundDisposal={() => {
-                    setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
-                    setSection("outbound");
-                    if (typeof window !== "undefined") {
-                      window.history.replaceState(null, "", "/?tab=outbound");
-                    }
-                  }}
-                  onCreateOddLotDisposal={(productId, skuCode, oddLotQty) =>
-                    void handleCreateOddLotDisposal(productId, skuCode, oddLotQty)
+              <DisposalSection
+                headerDescription={DISPOSAL_HEADER_DESCRIPTION}
+                oddLotOverview={oddLotOverview}
+                disposalHoldReport={disposalHoldReport}
+                holdFilter={holdFilter}
+                selectedHoldIds={selectedHoldIds}
+                canSeeCost={canSeeCost}
+                lang={lang}
+                perms={perms}
+                menuVisibility={menuVisibility}
+                onOpenOutboundDisposal={() => {
+                  setOutboundFilter((f) => ({ ...f, reason: "DISPOSAL" }));
+                  setSection("outbound");
+                  if (typeof window !== "undefined") {
+                    window.history.replaceState(null, "", "/?tab=outbound");
                   }
-                  onCreateBatchDisposalFromHolds={() => void handleCreateBatchDisposalFromHolds()}
-                  onApplyHoldDatePreset={applyHoldDatePreset}
-                  onChangeHoldFilter={setHoldFilter}
-                  onChangeSelectedHoldIds={setSelectedHoldIds}
-                />
-              )}
+                }}
+                onCreateOddLotDisposal={(productId, skuCode, oddLotQty) =>
+                  void handleCreateOddLotDisposal(productId, skuCode, oddLotQty)
+                }
+                onCreateBatchDisposalFromHolds={() => void handleCreateBatchDisposalFromHolds()}
+                onApplyHoldDatePreset={applyHoldDatePreset}
+                onChangeHoldFilter={setHoldFilter}
+                onChangeSelectedHoldIds={setSelectedHoldIds}
+              />
             </div>
           )}
 
@@ -3942,9 +3889,6 @@ export function WebAdminApp({
                 </div>
               </div>
 
-              {isTabFirstLoad("notifications") ? (
-                <TableSkeleton columns={4} rows={5} showHeader={false} showToolbar={false} />
-              ) : (
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {(() => {
                   const visibleNotis = notiUnreadOnly
@@ -4018,7 +3962,6 @@ export function WebAdminApp({
                   ));
                 })()}
               </div>
-              )}
             </div>
           )}
 
@@ -4030,24 +3973,20 @@ export function WebAdminApp({
                   <InlineUpdatingIndicator />
                 </div>
               )}
-              {isTabFirstLoad("eod") ? (
-                <TableSkeleton title="Duyệt hồi tố & Chốt sổ NXT 22h" columns={8} rows={6} showToolbar={false} />
-              ) : (
-                <EodRetroactiveSection
-                  retroRequests={retroRequests}
-                  dailySnapshots={dailySnapshots}
-                  jobRuns={jobRuns}
-                  retroForm={retroForm}
-                  lastApprovalLink={lastApprovalLink}
-                  canSeeCost={canSeeCost}
-                  lang={lang}
-                  perms={perms}
-                  onRunEodJob={() => void handleRunEodJob()}
-                  onSubmitRetroRequest={() => void handleSubmitRetroRequest()}
-                  onReviewRetroRequest={(id, decision) => void handleReviewRetroRequest(id, decision)}
-                  onChangeRetroForm={setRetroForm}
-                />
-              )}
+              <EodRetroactiveSection
+                retroRequests={retroRequests}
+                dailySnapshots={dailySnapshots}
+                jobRuns={jobRuns}
+                retroForm={retroForm}
+                lastApprovalLink={lastApprovalLink}
+                canSeeCost={canSeeCost}
+                lang={lang}
+                perms={perms}
+                onRunEodJob={() => void handleRunEodJob()}
+                onSubmitRetroRequest={() => void handleSubmitRetroRequest()}
+                onReviewRetroRequest={(id, decision) => void handleReviewRetroRequest(id, decision)}
+                onChangeRetroForm={setRetroForm}
+              />
             </div>
           )}
 
@@ -4059,54 +3998,50 @@ export function WebAdminApp({
                   <InlineUpdatingIndicator />
                 </div>
               )}
-              {isTabFirstLoad("users") ? (
-                <TableSkeleton title="Tài khoản & Phân quyền" columns={7} rows={6} showToolbar={false} />
-              ) : (
-                <UsersRbacSection
-                  role={role}
-                  rbacMeta={rbacMeta}
-                  usersTab={usersTab}
-                  roleOptions={ROLE_OPTIONS}
-                  getPendingDraft={getPendingDraft}
-                  onChangeUsersTab={setUsersTab}
-                  onOpenCreateUser={() => setShowUserModal(true)}
-                  onChangePendingDraft={(userId, next) =>
-                    setPendingDrafts((prev) => ({ ...prev, [userId]: next }))
-                  }
-                  onApprovePendingUser={(u) => void handleApprovePendingUser(u)}
-                  onRejectPendingUser={(u) => void handleRejectPendingUser(u)}
-                  onUpdateUserRole={(userId, nextRole) => {
-                    void (async () => {
-                      await apiFetch(`/api/inventory/users/${userId}/role`, {
-                        method: "PATCH",
-                        body: JSON.stringify({ role: nextRole }),
-                      });
-                      showToast("Đã đổi vai trò & thu hồi phiên real-time.");
-                      await refreshData();
-                    })();
-                  }}
-                  onToggleUserStatus={(u) => {
-                    void (async () => {
-                      await apiFetch(`/api/inventory/users/${u.id}/status`, {
-                        method: "PATCH",
-                        body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
-                      });
-                      showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
-                      await refreshData();
-                    })();
-                  }}
-                  onToggleRolePermission={(roleKey, roleLabelVi, permCode, granted) => {
-                    void (async () => {
-                      await apiFetch(`/api/inventory/roles/${roleKey}/permissions`, {
-                        method: "PATCH",
-                        body: JSON.stringify({ permission_code: permCode, granted }),
-                      });
-                      showToast(`Đã cập nhật quyền ${permCode} cho ${roleLabelVi}.`);
-                      await refreshData();
-                    })();
-                  }}
-                />
-              )}
+              <UsersRbacSection
+                role={role}
+                rbacMeta={rbacMeta}
+                usersTab={usersTab}
+                roleOptions={ROLE_OPTIONS}
+                getPendingDraft={getPendingDraft}
+                onChangeUsersTab={setUsersTab}
+                onOpenCreateUser={() => setShowUserModal(true)}
+                onChangePendingDraft={(userId, next) =>
+                  setPendingDrafts((prev) => ({ ...prev, [userId]: next }))
+                }
+                onApprovePendingUser={(u) => void handleApprovePendingUser(u)}
+                onRejectPendingUser={(u) => void handleRejectPendingUser(u)}
+                onUpdateUserRole={(userId, nextRole) => {
+                  void (async () => {
+                    await apiFetch(`/api/inventory/users/${userId}/role`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ role: nextRole }),
+                    });
+                    showToast("Đã đổi vai trò & thu hồi phiên real-time.");
+                    await refreshData();
+                  })();
+                }}
+                onToggleUserStatus={(u) => {
+                  void (async () => {
+                    await apiFetch(`/api/inventory/users/${u.id}/status`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ status: u.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE" }),
+                    });
+                    showToast(u.status === "ACTIVE" ? "Đã tạm khóa & thu hồi phiên ngay." : "Đã mở khóa tài khoản.");
+                    await refreshData();
+                  })();
+                }}
+                onToggleRolePermission={(roleKey, roleLabelVi, permCode, granted) => {
+                  void (async () => {
+                    await apiFetch(`/api/inventory/roles/${roleKey}/permissions`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ permission_code: permCode, granted }),
+                    });
+                    showToast(`Đã cập nhật quyền ${permCode} cho ${roleLabelVi}.`);
+                    await refreshData();
+                  })();
+                }}
+              />
             </div>
           )}
         </main>

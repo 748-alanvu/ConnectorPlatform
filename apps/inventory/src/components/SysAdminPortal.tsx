@@ -23,7 +23,7 @@ import type {
   SysConfigEntry,
   WarehouseSummary,
 } from "@connector-platform/inventory";
-import { InlineUpdatingIndicator, TableSkeleton } from "./TableSkeleton";
+import { InlineUpdatingIndicator } from "./InlineUpdatingIndicator";
 import { inventoryListCache } from "@/lib/client-list-cache";
 
 type SysAdminSection = "users" | "menu" | "config" | "demo" | "audit" | "security";
@@ -1252,20 +1252,10 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
             </div>
           </div>
 
-          {loading && !rbac ? (
-            <TableSkeleton
-              title="Tài khoản & Phân quyền"
-              columns={6}
-              rows={6}
-              showHeader={false}
-              showToolbar
-            />
-          ) : null}
-
-          {((loading && Boolean(rbac)) ||
-            (section === "menu" && fetchingMenu && menuSectionLoaded) ||
-            (section === "audit" && fetchingAudit && auditSectionLoaded) ||
-            (section === "demo" && loadingDemoPreview && Boolean(demoPreview))) && (
+          {(loading ||
+            (section === "menu" && fetchingMenu) ||
+            (section === "audit" && fetchingAudit) ||
+            (section === "demo" && loadingDemoPreview)) && (
             <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
               <InlineUpdatingIndicator />
             </div>
@@ -1938,16 +1928,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION: FR-SYS-MENU & FR-NOTI WITH EXPLICIT SAVE ("Lưu cấu hình") */}
-          {section === "menu" && !menuSectionLoaded && (
-            <TableSkeleton
-              title="Cấu hình Menu trái & Thông báo nội bộ"
-              columns={5}
-              rows={6}
-              showHeader
-              showToolbar={false}
-            />
-          )}
-          {section === "menu" && menuSectionLoaded && (
+          {section === "menu" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {/* Explicit Save Toolbar */}
               <div
@@ -2415,16 +2396,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION 3: READ-ONLY AUDIT LOGS (WITH ACTOR_TYPE, IP, UTC+7) & JOB RUNS */}
-          {section === "audit" && !auditSectionLoaded && (
-            <TableSkeleton
-              title="Nhật ký kiểm toán & Job cuối ngày"
-              columns={5}
-              rows={6}
-              showHeader
-              showToolbar
-            />
-          )}
-          {section === "audit" && auditSectionLoaded && (
+          {section === "audit" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -2675,16 +2647,7 @@ export function SysAdminPortal({ initialActor }: { initialActor: InitialSysAdmin
           )}
 
           {/* SECTION 3.5: FR-SYS-DEMO — DEMO DATA MANAGEMENT & SAFE CLEANUP (SYSADMIN ONLY) */}
-          {section === "demo" && isStrictSysAdmin && !demoSectionLoaded && !demoPreview && (
-            <TableSkeleton
-              title="Quản lý dữ liệu Demo"
-              columns={4}
-              rows={6}
-              showHeader
-              showToolbar={false}
-            />
-          )}
-          {section === "demo" && isStrictSysAdmin && (demoSectionLoaded || Boolean(demoPreview)) && (
+          {section === "demo" && isStrictSysAdmin && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <section
                 style={{

@@ -102,32 +102,27 @@ describe("Phase 2 Performance Optimizations — Indexes, Safe Short-TTL Config C
     expect(pwaSrc).toContain("include_items=true");
   });
 
-  it("provides shared TableSkeleton, route-level streaming loading.tsx files, and non-flashing tab/mutation states", () => {
-    const skeletonPath = path.resolve(
+  it("keeps layout/tables mounted with lightweight InlineUpdatingIndicator and no route-level loading.tsx or TableSkeleton", () => {
+    const indicatorPath = path.resolve(
       __dirname,
-      "../../apps/inventory/src/components/TableSkeleton.tsx",
+      "../../apps/inventory/src/components/InlineUpdatingIndicator.tsx",
     );
-    const skeletonSrc = fs.readFileSync(skeletonPath, "utf8");
-    expect(skeletonSrc).toContain("columns = 6");
-    expect(skeletonSrc).toContain("rows = 6");
-    expect(skeletonSrc).toContain("showToolbar = true");
-    expect(skeletonSrc).toContain("showHeader = true");
-    expect(skeletonSrc).toContain("animate-pulse");
-    expect(skeletonSrc).toContain("InlineUpdatingIndicator");
-    expect(skeletonSrc).toContain("Đang cập nhật...");
+    const indicatorSrc = fs.readFileSync(indicatorPath, "utf8");
+    expect(indicatorSrc).toContain("InlineUpdatingIndicator");
+    expect(indicatorSrc).toContain("Đang cập nhật...");
 
-    const loadingRoutes = [
-      { rel: "../../apps/inventory/src/app/loading.tsx", expectCols: "columns={13}" },
-      { rel: "../../apps/inventory/src/app/available-stock/loading.tsx", expectCols: "columns={12}" },
-      { rel: "../../apps/inventory/src/app/disposal/loading.tsx", expectCols: "columns={9}" },
-      { rel: "../../apps/inventory/src/app/notifications/loading.tsx", expectCols: "columns={4}" },
-      { rel: "../../apps/inventory/src/app/sysadmin/loading.tsx", expectCols: "columns={6}" },
-      { rel: "../../apps/inventory/src/app/pwa/loading.tsx", expectCols: 'variant="mobile-cards"' },
+    // Route-level loading.tsx and full-table TableSkeleton have been removed
+    const removedPaths = [
+      "../../apps/inventory/src/components/TableSkeleton.tsx",
+      "../../apps/inventory/src/app/loading.tsx",
+      "../../apps/inventory/src/app/available-stock/loading.tsx",
+      "../../apps/inventory/src/app/disposal/loading.tsx",
+      "../../apps/inventory/src/app/notifications/loading.tsx",
+      "../../apps/inventory/src/app/sysadmin/loading.tsx",
+      "../../apps/inventory/src/app/pwa/loading.tsx",
     ];
-    for (const r of loadingRoutes) {
-      const src = fs.readFileSync(path.resolve(__dirname, r.rel), "utf8");
-      expect(src).toContain("<TableSkeleton");
-      expect(src).toContain(r.expectCols);
+    for (const rel of removedPaths) {
+      expect(fs.existsSync(path.resolve(__dirname, rel))).toBe(false);
     }
 
     const webAdminSrc = fs.readFileSync(
@@ -138,12 +133,20 @@ describe("Phase 2 Performance Optimizations — Indexes, Safe Short-TTL Config C
       path.resolve(__dirname, "../../apps/inventory/src/components/SysAdminPortal.tsx"),
       "utf8",
     );
-    expect(webAdminSrc).toContain("isTabFirstLoad");
+    const globalsCss = fs.readFileSync(
+      path.resolve(__dirname, "../../apps/inventory/src/app/globals.css"),
+      "utf8",
+    );
+
+    expect(webAdminSrc).not.toContain("TableSkeleton");
+    expect(webAdminSrc).not.toContain("animate-pulse");
     expect(webAdminSrc).toContain("isTabUpdating");
-    expect(webAdminSrc).toContain("<TableSkeleton");
     expect(webAdminSrc).toContain("<InlineUpdatingIndicator");
 
-    expect(sysAdminSrc).toContain("<TableSkeleton");
+    expect(sysAdminSrc).not.toContain("TableSkeleton");
     expect(sysAdminSrc).toContain("<InlineUpdatingIndicator");
+
+    expect(globalsCss).not.toContain(".animate-pulse");
+    expect(globalsCss).toContain(".inline-updating-status");
   });
 });

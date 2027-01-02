@@ -713,94 +713,14 @@ body {
   }
 }
 
-/* Instant Skeleton / Streaming UX (warm cream & neutral light palette) */
-@keyframes skeleton-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.48;
-  }
-}
-
-@keyframes skeleton-spin {
+/* Compact inline updating indicator for SWR background revalidation & fetches */
+@keyframes inline-updating-spin {
   to {
     transform: rotate(360deg);
   }
 }
 
-.animate-pulse {
-  animation: skeleton-pulse 1.55s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-.skeleton-container {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.skeleton-header-row {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-}
-
-.skeleton-title-text {
-  font-size: 19px;
-  font-weight: 800;
-  color: var(--text);
-  letter-spacing: -0.01em;
-}
-
-.skeleton-toolbar-card {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px 14px;
-}
-
-.skeleton-toolbar-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px;
-}
-
-.skeleton-bar {
-  background: #e6e2d9;
-  border-radius: 6px;
-}
-
-.skeleton-bar-soft {
-  background: #f0ede6;
-  border-radius: 6px;
-}
-
-.skeleton-table th,
-.skeleton-table td {
-  padding-top: 13px;
-  padding-bottom: 13px;
-}
-
-.skeleton-mobile-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.skeleton-mobile-card {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.skeleton-inline-status {
+.inline-updating-status {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -814,21 +734,18 @@ body {
   white-space: nowrap;
 }
 
-.skeleton-spinner {
+.inline-updating-spinner {
   width: 11px;
   height: 11px;
   border-radius: 50%;
   border: 2px solid #cbd5e1;
   border-top-color: var(--navy);
-  animation: skeleton-spin 0.75s linear infinite;
+  animation: inline-updating-spin 0.75s linear infinite;
   flex-shrink: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-pulse {
-    animation: none;
-  }
-  .skeleton-spinner {
+  .inline-updating-spinner {
     animation: none;
   }
 }
